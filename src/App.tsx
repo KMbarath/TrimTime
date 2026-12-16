@@ -1,12 +1,14 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   getCountries,
   getCountryCallingCode,
   getExampleNumber,
   parsePhoneNumberFromString,
+  validatePhoneNumberLength,
   type CountryCode,
-} from "libphonenumber-js";
+} from "libphonenumber-js/mobile";
 import mobileExamples from "libphonenumber-js/examples.mobile.json";
+import phoneMetadata from "libphonenumber-js/metadata.mobile.json";
 import {
   ArrowLeft,
   ArrowRight,
@@ -54,7 +56,7 @@ import {
   type SalonService,
 } from "./api";
 
-type Screen = "home" | "salon" | "service" | "barber" | "time" | "review" | "confirmed" | "bookings" | "profile" | "auth" | "owner";
+type Screen = "landing" | "account-type" | "home" | "salon" | "service" | "barber" | "time" | "review" | "confirmed" | "bookings" | "profile" | "auth" | "owner";
 type IconType = typeof Home;
 
 function dateKey(date: Date, timezone = Intl.DateTimeFormat().resolvedOptions().timeZone) {
@@ -114,12 +116,28 @@ function openingTimeLabel(value: string) {
 const weekDays = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const countryDisplayNames = new Intl.DisplayNames(["en"], { type: "region" });
 const phoneCountries = getCountries()
-  .map((country) => ({
-    country,
-    name: countryDisplayNames.of(country) ?? country,
-    callingCode: getCountryCallingCode(country),
-    exampleLength: getExampleNumber(country, mobileExamples)?.nationalNumber.length ?? 10,
-  }))
+  .map((country) => {
+    const callingCode = getCountryCallingCode(country);
+    const exampleLength = getExampleNumber(country, mobileExamples)?.nationalNumber.length;
+    const typePlans = phoneMetadata.countries[country]?.[11];
+    const mobilePlan = Array.isArray(typePlans) ? typePlans[1] : undefined;
+    const metadataLengths = Array.isArray(mobilePlan) ? mobilePlan[1] : undefined;
+    const possibleLengths = Array.isArray(metadataLengths)
+      ? metadataLengths.filter((length): length is number => typeof length === "number" && Number.isInteger(length) && length > 0)
+      : [];
+    const fallbackLength = exampleLength ?? Math.max(1, 15 - callingCode.length);
+    const numberLengths = possibleLengths.length
+      ? possibleLengths.sort((left, right) => left - right)
+      : [fallbackLength];
+    return {
+      country,
+      name: countryDisplayNames.of(country) ?? country,
+      callingCode,
+      exampleLength: exampleLength ?? fallbackLength,
+      numberLengths,
+      maxNumberLength: Math.max(...numberLengths),
+    };
+  })
   .sort((left, right) => left.name.localeCompare(right.name));
 
 function getDefaultPhoneCountry(): CountryCode {
@@ -142,7 +160,7 @@ function DigitBoxes({
   maxLength: number;
   autoComplete?: string;
 }) {
-  const visibleLength = Math.min(maxLength, Math.max(expectedLength, value.length + 1));
+  const visibleLength = Math.min(maxLength, Math.max(expectedLength, value.length));
   const focusCell = (index: number) => {
     const inputs = document.querySelectorAll<HTMLInputElement>(`[data-digit-group="${label}"] input`);
     inputs[index]?.focus();
@@ -223,7 +241,7 @@ function DropletIcon({ size = 22 }: { size?: number }) {
 function App() {
   const [screen, setScreen] = useState<Screen>(() => {
     const user = getStoredUser();
-    return user?.role === "owner" ? "owner" : user?.role === "customer" ? "home" : "auth";
+    return user?.role === "owner" ? "owner" : user?.role === "customer" ? "home" : "landing";
   });
   const [previousScreen, setPreviousScreen] = useState<Screen>("home");
   const [search, setSearch] = useState("");
@@ -266,6 +284,7 @@ function App() {
   const [createBookingKey, setCreateBookingKey] = useState(() => crypto.randomUUID());
   const [activeTab, setActiveTab] = useState("Home");
   const [authRole, setAuthRole] = useState<"customer" | "owner">("customer");
+  const [authIntent, setAuthIntent] = useState<"register" | "login">("login");
   const [ownerSalons, setOwnerSalons] = useState<OwnerSalon[]>([]);
   const [ownerLoading, setOwnerLoading] = useState(false);
   const [ownerError, setOwnerError] = useState("");
@@ -273,7 +292,7 @@ function App() {
   const [ownerBookingsLoading, setOwnerBookingsLoading] = useState(false);
   const [ownerBookingsError, setOwnerBookingsError] = useState("");
   const [ownerRefresh, setOwnerRefresh] = useState(0);
-  const [saved, setSaved] = useState(false);
+  const [savedSalonIds, setSavedSalonIds] = useState<Set<string>>(() => new Set());
   const [menuOpen, setMenuOpen] = useState(false);
   const [notice, setNotice] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
@@ -294,7 +313,7 @@ function App() {
     const storedUser = getStoredUser();
     if (!storedUser) {
       setSessionUser(null);
-      setScreen("auth");
+      setScreen("landing");
       setSessionReady(true);
       return () => { active = false; };
     }
@@ -359,6 +378,7 @@ function App() {
     let active = true;
     setServicesLoading(true);
     setServicesError("");
+    setServiceOptions([]);
     apiRequest<{ services: SalonService[] }>(
       `/salons/${encodeURIComponent(selectedSalon.slug)}/services?branchId=${encodeURIComponent(selectedBranchId)}`,
     ).then(({ services }) => {
@@ -471,7 +491,7 @@ function App() {
 
   const go = (next: Screen) => {
     let target = next;
-    if (!sessionUser && target !== "auth") target = "auth";
+    if (!sessionUser && !["home", "salon", "auth"].includes(target)) target = "auth";
     if (sessionUser?.role === "owner" && target !== "owner" && target !== "auth" && target !== "profile") target = "owner";
     if (sessionUser?.role === "customer" && target === "owner") target = "auth";
     if (sessionUser && !["customer", "owner"].includes(sessionUser.role)) target = "auth";
@@ -486,7 +506,14 @@ function App() {
   };
   const back = () => {
     if (!sessionUser) {
-      setScreen("auth");
+      const guestReturnScreen = previousScreen === "home" || previousScreen === "salon"
+        ? previousScreen
+        : "landing";
+      if (screen === "auth" && authIntent === "register") setScreen("account-type");
+      else if (screen === "salon") setScreen("home");
+      else if (screen === "auth" || screen === "account-type") setScreen(guestReturnScreen);
+      else setScreen("landing");
+      setNotice("");
       return;
     }
     if (screen === "confirmed") return go("home");
@@ -525,8 +552,9 @@ function App() {
       clearSession();
       setSessionUser(null);
       setAuthRole("customer");
+      setAuthIntent("login");
       setPreviousScreen("home");
-      setScreen("auth");
+      setScreen("landing");
     }
   };
   const toggleService = (id: string) => {
@@ -597,6 +625,14 @@ function App() {
       setBookingBusy(false);
     }
   };
+  const setSalonSaved = (salonId: string, isSaved: boolean) => {
+    setSavedSalonIds((current) => {
+      const next = new Set(current);
+      if (isSaved) next.add(salonId);
+      else next.delete(salonId);
+      return next;
+    });
+  };
   const cancelBooking = async (booking: Booking) => {
     setBookingBusy(true);
     setBookingsError("");
@@ -633,6 +669,8 @@ function App() {
     go("time");
   };
   const title = {
+    landing: "TrimTime",
+    "account-type": "Create your account",
     home: "Find your next look",
     salon: "Salon details",
     service: "Select service",
@@ -655,25 +693,33 @@ function App() {
 
   return (
     <main className="app-backdrop">
-      <div className="phone-shell">
-        <header className="topbar">
-          {screen === "home" ? (
+      <div className={`phone-shell ${screen === "landing" ? "landing-shell" : ""}`}>
+        <header className={`topbar ${screen === "landing" ? "landing-topbar" : ""}`}>
+          {screen === "landing" ? (
+            <>
+              <button className="brand-lockup" aria-label="TrimTime home" onClick={() => setScreen("landing")}><span className="brand-mark"><Scissors size={21} strokeWidth={2.2} /></span><span>Trim<span>Time</span></span></button>
+              <nav className="landing-links" aria-label="Landing page"><a href="#how-it-works">How it works</a><a href="#for-salons">For salons</a></nav>
+              <div className="landing-actions"><button className="landing-signin" onClick={() => { setPreviousScreen("landing"); setAuthIntent("login"); setScreen("auth"); }}>Sign in</button><button className="landing-create" onClick={() => { setPreviousScreen("landing"); setScreen("account-type"); }}>Create account <ArrowRight size={15} /></button></div>
+            </>
+          ) : screen === "home" ? (
             <>
               <button className="brand-lockup" aria-label="TrimTime home" onClick={() => go("home")}><span className="brand-mark"><Scissors size={21} strokeWidth={2.2} /></span><span>Trim<span>Time</span></span></button>
               <button className="avatar-button" onClick={() => go(sessionUser ? "profile" : "auth")} aria-label={sessionUser ? "Open profile" : "Sign in"}><UserRound size={20} /><span className="online-dot" /></button>
             </>
           ) : (
             <>
-              <button className="icon-button" aria-label="Go back" disabled={screen === "auth" && !sessionUser} onClick={back}><ArrowLeft size={21} /></button>
+              <button className="icon-button" aria-label="Go back" onClick={back}><ArrowLeft size={21} /></button>
               <div className="topbar-title">{title}</div>
-              <button className="icon-button" aria-label="More options" onClick={() => setMenuOpen((open) => !open)}><Menu size={21} /></button>
+              {screen === "auth" || screen === "account-type" ? <span className="topbar-end-spacer" /> : <button className="icon-button" aria-label="More options" onClick={() => setMenuOpen((open) => !open)}><Menu size={21} /></button>}
             </>
           )}
         </header>
 
         <section className="page-content" key={screen}>
-          {screen === "home" && <HomeScreen search={search} setSearch={setSearch} category={category} setCategory={setCategory} chooseSalon={chooseSalon} salons={salons} loading={salonsLoading} error={salonsError} retry={() => setSalonRefresh((value) => value + 1)} saved={saved} setSaved={setSaved} searchOpen={searchOpen} setSearchOpen={setSearchOpen} locationLabel={location ? "Current location" : "Choose a city or use location"} locationLoading={locationLoading} locationError={locationError} hasCoordinates={Boolean(location)} onLocationAction={requestLocation} />}
-          {screen === "salon" && selectedSalon && <SalonScreen salon={selectedSalon} branch={selectedBranch} setBranchId={(id) => { setSelectedBranchId(id); setSelectedServices([]); setSelectedSlot(null); setCreateBookingKey(crypto.randomUUID()); }} services={serviceOptions} servicesLoading={servicesLoading} servicesError={servicesError} go={go} saved={saved} setSaved={setSaved} />}
+          {screen === "landing" && <WelcomeScreen onSignIn={() => { setPreviousScreen("landing"); setAuthIntent("login"); setScreen("auth"); }} onCreateAccount={() => { setPreviousScreen("landing"); setScreen("account-type"); }} onBrowse={() => setScreen("home")} />}
+          {screen === "account-type" && <AccountTypeScreen onSelect={(role) => { setAuthRole(role); setAuthIntent("register"); setScreen("auth"); }} />}
+          {screen === "home" && <HomeScreen search={search} setSearch={setSearch} category={category} setCategory={setCategory} chooseSalon={chooseSalon} salons={salons} loading={salonsLoading} error={salonsError} retry={() => setSalonRefresh((value) => value + 1)} savedSalonIds={savedSalonIds} setSalonSaved={setSalonSaved} searchOpen={searchOpen} setSearchOpen={setSearchOpen} locationLabel={location ? "Current location" : "Choose a city or use location"} locationLoading={locationLoading} locationError={locationError} hasCoordinates={Boolean(location)} onLocationAction={requestLocation} />}
+          {screen === "salon" && selectedSalon && <SalonScreen salon={selectedSalon} branch={selectedBranch} setBranchId={(id) => { setSelectedBranchId(id); setSelectedServices([]); setSelectedSlot(null); setCreateBookingKey(crypto.randomUUID()); }} services={serviceOptions} servicesLoading={servicesLoading} servicesError={servicesError} go={go} saved={savedSalonIds.has(selectedSalon.id)} setSaved={(value) => setSalonSaved(selectedSalon.id, value)} />}
           {screen === "service" && <ServiceScreen serviceOptions={serviceOptions} loading={servicesLoading} error={servicesError} selectedServices={selectedServices} toggleService={toggleService} total={total} duration={duration} go={go} />}
           {screen === "barber" && <BarberScreen selectedBarber={selectedBarber} setSelectedBarber={(id) => { setSelectedBarber(id); setSelectedSlot(null); setCreateBookingKey(crypto.randomUUID()); }} slots={availabilitySlots} loading={availabilityLoading} loaded={availabilityLoaded} error={availabilityError} go={go} />}
           {screen === "time" && <TimeScreen
@@ -699,7 +745,7 @@ function App() {
           />}
           {screen === "review" && <ReviewScreen salon={selectedSalon} branch={selectedBranch} selected={selected} total={total} duration={duration} selectedBarber={selectedBarberName} selectedSlot={selectedSlot} selectedDate={selectedDate} timezone={selectedBranch?.timezone ?? "UTC"} bookingError={bookingError} go={go} onConfirm={confirmBooking} busy={bookingBusy} />}
           {screen === "confirmed" && <ConfirmedScreen booking={selectedBooking} go={go} />}
-          {screen === "auth" && <AuthScreen role={authRole} setRole={setAuthRole} onAuthenticated={(session) => { storeSession(session); setSessionUser(session.user); setScreen(session.user.role === "owner" ? "owner" : previousScreen); }} />}
+          {screen === "auth" && <AuthScreen role={authRole} setRole={setAuthRole} intent={authIntent} onCreateAccount={() => setScreen("account-type")} onSignIn={() => setAuthIntent("login")} onAuthenticated={(session) => { storeSession(session); setSessionUser(session.user); setScreen(session.user.role === "owner" ? "owner" : previousScreen); }} />}
           {screen === "bookings" && <BookingsScreen bookings={bookings} loading={bookingsLoading} error={bookingsError} tab={bookingTab} setTab={setBookingTab} signedIn={Boolean(sessionUser)} busy={bookingBusy} go={go} onCancel={cancelBooking} onReschedule={(booking) => { void startReschedule(booking).catch((error: unknown) => setBookingsError(error instanceof Error ? error.message : "Could not start rescheduling")); }} />}
           {screen === "owner" && sessionUser?.role === "owner" && <OwnerDashboard
             salons={ownerSalons}
@@ -716,7 +762,7 @@ function App() {
           {screen === "profile" && <ProfileScreen user={sessionUser} onSignOut={() => { void signOut(); }} />}
         </section>
 
-        {screen !== "service" && screen !== "barber" && screen !== "time" && screen !== "review" && screen !== "confirmed" && screen !== "auth" && screen !== "owner" && (
+        {screen !== "landing" && screen !== "account-type" && screen !== "service" && screen !== "barber" && screen !== "time" && screen !== "review" && screen !== "confirmed" && screen !== "auth" && screen !== "owner" && (
           <nav className="bottom-nav" aria-label="Main navigation">
             {([
               ["Home", Home, "home"],
@@ -735,10 +781,10 @@ function App() {
   );
 }
 
-function HomeScreen({ search, setSearch, category, setCategory, chooseSalon, salons, loading, error, retry, saved, setSaved, searchOpen, setSearchOpen, locationLabel, locationLoading, locationError, hasCoordinates, onLocationAction }: {
+function HomeScreen({ search, setSearch, category, setCategory, chooseSalon, salons, loading, error, retry, savedSalonIds, setSalonSaved, searchOpen, setSearchOpen, locationLabel, locationLoading, locationError, hasCoordinates, onLocationAction }: {
   search: string; setSearch: (value: string) => void; category: string; setCategory: (value: string) => void;
   chooseSalon: (salon: Salon) => void; salons: Salon[]; loading: boolean; error: string; retry: () => void;
-  saved: boolean; setSaved: (value: boolean) => void; searchOpen: boolean; setSearchOpen: (value: boolean) => void;
+  savedSalonIds: ReadonlySet<string>; setSalonSaved: (salonId: string, isSaved: boolean) => void; searchOpen: boolean; setSearchOpen: (value: boolean) => void;
   locationLabel: string; locationLoading: boolean; locationError: string; hasCoordinates: boolean; onLocationAction: () => void;
 }) {
   const filteredSalons = salons;
@@ -769,11 +815,12 @@ function HomeScreen({ search, setSearch, category, setCategory, chooseSalon, sal
     <div className="salon-list">
       {loading && <div className="empty-search" role="status">Finding nearby salons…</div>}
       {error && <div className="empty-search" role="alert"><strong>Salons could not be loaded</strong><span>{error}</span><button className="text-link" onClick={retry}>Try again</button></div>}
-      {filteredSalons.map((salon, index) => {
+      {filteredSalons.map((salon) => {
         const branch = salon.branches[0];
         const distance = branch?.distanceMeters == null ? branch?.city ?? "" : `${(branch.distanceMeters / 1000).toFixed(1)} km`;
+        const isSaved = savedSalonIds.has(salon.id);
         return <article className="salon-card" key={salon.id} onClick={() => chooseSalon(salon)}>
-        <div className="salon-image">{salon.imageUrl ? <img src={getAssetUrl(salon.imageUrl)!} alt={`${salon.name} salon`} /> : <div className="salon-placeholder"><Scissors size={32} /></div>}<span className="salon-badge">{salon.rating ? `${salon.rating.toFixed(1)} RATED` : "SALON"}</span><button className={`save-button ${saved && index === 0 ? "saved" : ""}`} aria-label={saved && index === 0 ? "Remove from saved" : "Save salon"} onClick={(event) => { event.stopPropagation(); setSaved(!saved); }}><Heart size={17} fill={saved && index === 0 ? "currentColor" : "none"} /></button></div>
+        <div className="salon-image">{salon.imageUrl ? <img src={getAssetUrl(salon.imageUrl)!} alt={`${salon.name} salon`} /> : <div className="salon-placeholder"><Scissors size={32} /></div>}<span className="salon-badge">{salon.rating ? `${salon.rating.toFixed(1)} RATED` : "SALON"}</span><button className={`save-button ${isSaved ? "saved" : ""}`} aria-label={isSaved ? `Remove ${salon.name} from saved` : `Save ${salon.name}`} onClick={(event) => { event.stopPropagation(); setSalonSaved(salon.id, !isSaved); }}><Heart size={17} fill={isSaved ? "currentColor" : "none"} /></button></div>
         <div className="salon-info"><div className="salon-title-row"><h3>{salon.name}</h3><span className="rating"><Star size={13} fill="currentColor" /> {salon.rating ? salon.rating.toFixed(1) : "New"} <small>({salon.reviewCount})</small></span></div><p className="salon-location">{[branch?.locality, branch?.city].filter(Boolean).join(" · ")} {distance && `· ${distance}`}</p><div className="salon-meta"><span><MapPin size={13} /> {salon.branches.length} {salon.branches.length === 1 ? "branch" : "branches"}</span><span className="meta-divider" /><span><Star size={13} /> {salon.reviewCount} reviews</span></div>
         </div>
       </article>;
@@ -788,8 +835,9 @@ function SalonScreen({ salon, branch, setBranchId, services, servicesLoading, se
   salon: Salon; branch: SalonBranch | undefined; setBranchId: (id: string) => void; services: SalonService[];
   servicesLoading: boolean; servicesError: string; go: (screen: Screen) => void; saved: boolean; setSaved: (value: boolean) => void;
 }) {
+  const canBook = !servicesLoading && !servicesError && services.length > 0;
   return <>
-    <div className="salon-cover">{salon.imageUrl ? <img src={getAssetUrl(salon.imageUrl)!} alt={`${salon.name} salon`} /> : <div className="salon-placeholder"><Scissors size={40} /></div>}<span className="cover-shade" /><span className="cover-verified"><ShieldCheck size={14} /> VERIFIED SALON</span><button className="cover-save" aria-label="Save salon" onClick={() => setSaved(!saved)}><Heart size={19} fill={saved ? "currentColor" : "none"} /></button></div>
+    <div className="salon-cover">{salon.imageUrl ? <img src={getAssetUrl(salon.imageUrl)!} alt={`${salon.name} salon`} /> : <div className="salon-placeholder"><Scissors size={40} /></div>}<span className="cover-shade" /><span className="cover-verified"><ShieldCheck size={14} /> VERIFIED SALON</span><button className="cover-save" aria-label={saved ? `Remove ${salon.name} from saved` : `Save ${salon.name}`} onClick={() => setSaved(!saved)}><Heart size={19} fill={saved ? "currentColor" : "none"} /></button></div>
     <div className="salon-detail-title"><div><h1>{salon.name}</h1><p><MapPin size={14} /> {[branch?.addressLine1, branch?.locality, branch?.city].filter(Boolean).join(", ")}</p></div><span className="rating-pill"><Star size={14} fill="currentColor" /> {salon.rating ? salon.rating.toFixed(1) : "New"} <small>({salon.reviewCount})</small></span></div>
     {salon.branches.length > 1 && <label className="branch-select">Choose branch<select value={branch?.id ?? ""} onChange={(event) => setBranchId(event.target.value)}>{salon.branches.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.city}</option>)}</select></label>}
     <div className="salon-highlights"><span><MapPin size={16} /> {branch?.locality}, {branch?.city}</span><span><UsersRound size={16} /> {salon.branches.length} {salon.branches.length === 1 ? "location" : "locations"}</span><span><Star size={16} /> {salon.reviewCount} reviews</span></div>
@@ -802,8 +850,9 @@ function SalonScreen({ salon, branch, setBranchId, services, servicesLoading, se
     {servicesLoading && <div className="empty-search" role="status">Loading services…</div>}
     {servicesError && <div className="empty-search" role="alert">{servicesError}</div>}
     <div className="mini-service-list">{services.slice(0, 3).map((service) => <div className="mini-service" key={service.id}><div className="mini-service-icon"><Scissors size={18} /></div><div><strong>{service.name}</strong><span>{service.durationMinutes} min</span></div><b>{service.currency} {service.price}</b></div>)}</div>
+    {!servicesLoading && !servicesError && !services.length && <div className="empty-search"><strong>No services listed yet</strong><span>This salon hasn’t added any bookable services.</span></div>}
     <div className="salon-about"><p className="eyebrow">ABOUT US</p><p>{salon.description || "Explore available services and appointment times at this salon."}</p></div>
-    <div className="sticky-cta"><button className="primary-button" onClick={() => go("service")}>Book Service <ArrowRight size={17} /></button>{branch?.phone && <a className="round-outline" href={`tel:${branch.phone}`} aria-label={`Call ${salon.name}`}><Phone size={19} /></a>}</div>
+    <div className="sticky-cta"><button className="primary-button" disabled={!canBook} onClick={() => go("service")}>{servicesLoading ? "Loading services…" : servicesError ? "Services unavailable" : services.length ? "Book Service" : "No services available"} {canBook && <ArrowRight size={17} />}</button>{branch?.phone && <a className="round-outline" href={`tel:${branch.phone}`} aria-label={`Call ${salon.name}`}><Phone size={19} /></a>}</div>
   </>;
 }
 
@@ -840,11 +889,11 @@ function BarberScreen({ selectedBarber, setSelectedBarber, slots, loading, loade
     <p className="flow-caption">AVAILABLE BARBERS <span>·</span> STEP 2 OF 4</p><h1 className="flow-title">Who’s your barber?</h1><p className="flow-subtitle">Pick someone available for your selected services or let us choose.</p>
     <button className={`barber-card any-barber ${selectedBarber === null ? "selected" : ""}`} onClick={() => setSelectedBarber(null)}><span className="any-avatar"><Sparkles size={20} /></span><span className="barber-copy"><strong>Anyone available</strong><small>Choose from current availability</small></span><span className="radio-check">{selectedBarber === null && <Check size={13} />}</span></button>
     <div className="list-label">AVAILABLE FOR YOUR SERVICES <span>{barbers.length}</span></div>
-    {loading && <div className="empty-search" role="status">Checking barber schedules…</div>}
+    {loading && <div className="empty-search" role="status">Checking salon availability…</div>}
     {error && <div className="empty-search" role="alert">{error}</div>}
     {loaded && !loading && !barbers.length && <div className="empty-search">No barbers have available times for this date and service selection.</div>}
     <div className="barber-list">{barbers.map((barber) => <button className={`barber-card ${selectedBarber === barber.barberId ? "selected" : ""}`} key={barber.barberId} onClick={() => setSelectedBarber(barber.barberId)}><span className="barber-avatar barber-avatar-placeholder"><UserRound size={22} /></span><span className="barber-copy"><strong>{barber.barberName}</strong><small>Available for selected services</small></span><span className="radio-check">{selectedBarber === barber.barberId && <Check size={13} />}</span></button>)}</div>
-    <div className="barber-note"><ShieldCheck size={16} /><span>Availability is checked against salon hours, staff schedules, breaks and chairs.</span></div>
+    <div className="barber-note"><ShieldCheck size={16} /><span>Availability is checked against salon hours, barber breaks and chairs.</span></div>
     <div className="sticky-cta"><div className="sticky-total"><small>{loading ? "Checking live barber availability…" : slots.length ? "Available times are ready" : "No available barber for these services and date"}</small></div><button className="primary-button" disabled={loading || !loaded || !slots.length} onClick={() => go("time")}>Choose time <ArrowRight size={17} /></button></div>
   </>;
 }
@@ -989,15 +1038,92 @@ function BookingsScreen({ bookings, loading, error, tab, setTab, signedIn, busy,
   </>;
 }
 
-function AuthScreen({ role, setRole, onAuthenticated }: {
+function WelcomeScreen({ onSignIn, onCreateAccount, onBrowse }: {
+  onSignIn: () => void;
+  onCreateAccount: () => void;
+  onBrowse: () => void;
+}) {
+  return <div className="landing-page">
+    <section className="landing-hero">
+      <div className="landing-hero-copy">
+        <span className="landing-eyebrow"><Sparkles size={14} /> GOOD HAIR DAYS START HERE</span>
+        <h1>Your next great haircut is <em>closer than you think.</em></h1>
+        <p>Discover the right salon, choose a service you love, and book a time that works for you. Your next look, without the back-and-forth.</p>
+        <div className="landing-hero-actions">
+          <button className="landing-create landing-primary-cta" onClick={onCreateAccount}>Get started <ArrowRight size={17} /></button>
+          <button className="landing-secondary-cta" onClick={onBrowse}>Explore salons</button>
+        </div>
+        <div className="landing-proof"><span className="landing-proof-icon"><Check size={15} /></span><span>Easy booking · Local salons · Your time</span></div>
+      </div>
+      <div className="landing-art" aria-label="An example TrimTime appointment">
+        <div className="landing-art-orbit landing-orbit-one" />
+        <div className="landing-art-orbit landing-orbit-two" />
+        <span className="landing-art-spark landing-spark-one">✦</span><span className="landing-art-spark landing-spark-two">✳</span>
+        <div className="landing-art-brand"><span className="landing-art-mark"><Scissors size={19} /></span><span>THE GOOD HAIR CLUB</span></div>
+        <div className="landing-appointment-card">
+          <div className="landing-appointment-heading"><span className="landing-appointment-icon"><CalendarDays size={17} /></span><span><small>YOUR NEXT APPOINTMENT</small><strong>Looking sharp is on the calendar.</strong></span></div>
+          <div className="landing-appointment-detail"><span className="landing-studio-icon"><Store size={19} /></span><span><small>YOUR LOCAL STUDIO</small><strong>A great cut, close by</strong></span><ChevronRight size={17} /></div>
+          <div className="landing-appointment-time"><Clock3 size={15} /><span>Pick a time that works for you</span></div>
+        </div>
+        <div className="landing-art-note"><span className="landing-note-check"><Check size={13} /></span> A little trim. A lot of confidence.</div>
+      </div>
+    </section>
+
+    <section className="landing-benefits" id="how-it-works">
+      <div className="landing-section-intro"><span className="landing-kicker">YOUR CHAIR IS WAITING</span><h2>Make time for a look you love.</h2><p>All the details, sorted before you step through the door.</p></div>
+      <div className="landing-benefit-grid">
+        <article className="landing-benefit-card"><span className="landing-benefit-icon benefit-violet"><MapPin size={20} /></span><span className="landing-step">01 / DISCOVER</span><h3>Find your place</h3><p>Explore local salons and the services they do best.</p></article>
+        <article className="landing-benefit-card"><span className="landing-benefit-icon benefit-yellow"><Scissors size={20} /></span><span className="landing-step">02 / MAKE IT YOURS</span><h3>Choose your service</h3><p>See the menu, pick your barber, and make it your style.</p></article>
+        <article className="landing-benefit-card"><span className="landing-benefit-icon benefit-pink"><CalendarDays size={20} /></span><span className="landing-step">03 / BOOK</span><h3>Own your time</h3><p>Find an available appointment and book in a few taps.</p></article>
+      </div>
+    </section>
+
+    <section className="landing-owner-banner" id="for-salons">
+      <span className="landing-owner-icon"><Store size={22} /></span>
+      <div><span className="landing-kicker">FOR THE PEOPLE BEHIND THE CHAIR</span><h2>Great salons deserve to be discovered.</h2><p>Bring your services, schedule, and bookings together in one place.</p></div>
+      <button className="landing-owner-button" onClick={onCreateAccount}>Join as a salon owner <ArrowRight size={16} /></button>
+    </section>
+    <footer className="landing-footer"><span className="landing-footer-brand">Trim<span>Time</span></span><span>Good hair days, right on time.</span><button onClick={onSignIn}>Already have an account? <strong>Sign in</strong></button></footer>
+  </div>;
+}
+
+function AccountTypeScreen({ onSelect }: {
+  onSelect: (role: "customer" | "owner") => void;
+}) {
+  return <div className="account-type-page">
+    <span className="landing-eyebrow"><Sparkles size={14} /> YOUR TRIMTIME STARTS HERE</span>
+    <h1 className="flow-title">How will you use TrimTime?</h1>
+    <p className="flow-subtitle">Choose the option that best describes you. We’ll tailor your account setup from there.</p>
+    <div className="account-type-options">
+      <button className="account-type-card" onClick={() => onSelect("customer")}>
+        <span className="account-type-icon account-customer-icon"><UserRound size={23} /></span>
+        <span className="account-type-copy"><strong>I’m looking for a salon</strong><small>Discover nearby salons and book your next appointment.</small></span>
+        <ArrowRight size={19} />
+      </button>
+      <button className="account-type-card" onClick={() => onSelect("owner")}>
+        <span className="account-type-icon account-owner-icon"><Store size={23} /></span>
+        <span className="account-type-copy"><strong>I run a salon</strong><small>Showcase your salon, manage services, and handle bookings.</small></span>
+        <ArrowRight size={19} />
+      </button>
+    </div>
+    <p className="account-type-note"><ShieldCheck size={15} /> Secure phone verification helps protect your account.</p>
+  </div>;
+}
+
+function AuthScreen({ role, setRole, intent, onCreateAccount, onSignIn, onAuthenticated }: {
   role: "customer" | "owner";
   setRole: (role: "customer" | "owner") => void;
+  intent: "register" | "login";
+  onCreateAccount: () => void;
+  onSignIn: () => void;
   onAuthenticated: (session: CustomerSession) => void;
 }) {
-  const [intent, setIntent] = useState<"register" | "login">("login");
   const [phone, setPhone] = useState("");
   const [phoneDigits, setPhoneDigits] = useState("");
   const [country, setCountry] = useState<CountryCode>(getDefaultPhoneCountry);
+  const [countryOpen, setCountryOpen] = useState(false);
+  const [countrySearch, setCountrySearch] = useState("");
+  const countryPickerRef = useRef<HTMLDivElement>(null);
   const [fullName, setFullName] = useState("");
   const [code, setCode] = useState("");
   const [challengeId, setChallengeId] = useState("");
@@ -1010,6 +1136,28 @@ function AuthScreen({ role, setRole, onAuthenticated }: {
     return () => window.clearTimeout(timer);
   }, [resendRemaining]);
   const selectedCountry = phoneCountries.find((item) => item.country === country)!;
+  const matchingCountries = phoneCountries.filter(({ name, country: code, callingCode }) =>
+    `${name} ${code} +${callingCode}`.toLocaleLowerCase().includes(countrySearch.trim().toLocaleLowerCase()));
+  const chooseCountry = (nextCountry: CountryCode) => {
+    if (nextCountry !== country) {
+      setCountry(nextCountry);
+      setPhoneDigits("");
+      setError("");
+    }
+    setCountrySearch("");
+    setCountryOpen(false);
+  };
+  useEffect(() => {
+    if (!countryOpen) return;
+    const closeOnOutsideClick = (event: PointerEvent) => {
+      if (event.target instanceof Node && !countryPickerRef.current?.contains(event.target)) {
+        setCountryOpen(false);
+        setCountrySearch("");
+      }
+    };
+    document.addEventListener("pointerdown", closeOnOutsideClick);
+    return () => document.removeEventListener("pointerdown", closeOnOutsideClick);
+  }, [countryOpen]);
   const sendCode = async (phoneToVerify = phone) => {
     const challenge = await apiRequest<{ challengeId: string; resendAfterSeconds: number }>("/auth/otp/request", {
       method: "POST",
@@ -1022,9 +1170,18 @@ function AuthScreen({ role, setRole, onAuthenticated }: {
   const requestCode = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setError("");
+    if (!selectedCountry.numberLengths.includes(phoneDigits.length)) {
+      setError(`Enter a mobile number for ${selectedCountry.name} using ${selectedCountry.numberLengths.join(" or ")} digits.`);
+      return;
+    }
     const parsedPhone = parsePhoneNumberFromString(phoneDigits, country);
     if (!parsedPhone?.isValid()) {
-      setError(`Enter a valid mobile number for ${selectedCountry.name}.`);
+      const lengthError = validatePhoneNumberLength(phoneDigits, country);
+      setError(lengthError === "TOO_SHORT"
+        ? `This number is too short for ${selectedCountry.name}.`
+        : lengthError === "TOO_LONG"
+          ? `This number is too long for ${selectedCountry.name}.`
+          : `Enter a valid mobile number for ${selectedCountry.name}.`);
       return;
     }
     setBusy(true);
@@ -1073,21 +1230,63 @@ function AuthScreen({ role, setRole, onAuthenticated }: {
       {!challengeId ? <form onSubmit={requestCode}>
         {intent === "register" && <label className="auth-field">Full name<input required minLength={1} maxLength={120} value={fullName} onChange={(event) => setFullName(event.target.value)} autoComplete="name" /></label>}
         <div className="auth-field">
-          <label htmlFor="phone-country">Country or region</label>
-          <select
-            id="phone-country"
-            className="phone-country-select"
-            value={country}
-            onChange={(event) => {
-              setCountry(event.target.value as CountryCode);
-              setPhoneDigits("");
-              setError("");
-            }}
-          >
-            {phoneCountries.map((item) => (
-              <option key={item.country} value={item.country}>{item.name} (+{item.callingCode})</option>
-            ))}
-          </select>
+          <span id="phone-country-label">Country or region</span>
+          <div className="phone-country-picker" ref={countryPickerRef}>
+            <button
+              id="phone-country"
+              type="button"
+              className="phone-country-trigger"
+              aria-label={`Country or region: ${selectedCountry.name} (+${selectedCountry.callingCode})`}
+              aria-haspopup="listbox"
+              aria-expanded={countryOpen}
+              aria-controls="phone-country-options"
+              onClick={() => {
+                setCountrySearch("");
+                setCountryOpen((isOpen) => !isOpen);
+              }}
+            >
+              <span>{selectedCountry.name} (+{selectedCountry.callingCode})</span>
+              <ChevronDown size={16} aria-hidden="true" />
+            </button>
+            {countryOpen && <div className="phone-country-dropdown">
+              <div className="phone-country-search-wrap">
+                <Search size={15} aria-hidden="true" />
+                <input
+                  type="search"
+                  aria-label="Search country or calling code"
+                  placeholder="Search countries..."
+                  autoComplete="off"
+                  autoFocus
+                  value={countrySearch}
+                  onChange={(event) => setCountrySearch(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      setCountryOpen(false);
+                      setCountrySearch("");
+                    } else if (event.key === "Enter") {
+                      event.preventDefault();
+                      if (matchingCountries[0]) chooseCountry(matchingCountries[0].country);
+                    }
+                  }}
+                />
+              </div>
+              {matchingCountries.length ? <div id="phone-country-options" className="phone-country-options" role="listbox" aria-label="Countries">
+                {matchingCountries.map((item) => (
+                  <button
+                    key={item.country}
+                    type="button"
+                    role="option"
+                    aria-selected={item.country === country}
+                    className={item.country === country ? "selected" : ""}
+                    onClick={() => chooseCountry(item.country)}
+                  >
+                    <span className="phone-country-option-name">{item.name}<small>{item.country}</small></span>
+                    <span className="phone-country-option-code">+{item.callingCode}{item.country === country && <Check size={14} aria-hidden="true" />}</span>
+                  </button>
+                ))}
+              </div> : <p className="phone-country-empty" role="status">No countries match your search.</p>}
+            </div>}
+          </div>
         </div>
         <div className="auth-field">
           <span>Mobile number</span>
@@ -1098,12 +1297,15 @@ function AuthScreen({ role, setRole, onAuthenticated }: {
               value={phoneDigits}
               onChange={(value) => { setPhoneDigits(value); setError(""); }}
               expectedLength={selectedCountry.exampleLength}
-              maxLength={Math.max(1, 15 - selectedCountry.callingCode.length)}
+              maxLength={selectedCountry.maxNumberLength}
               autoComplete="tel-national"
             />
           </div>
+          <small className="phone-length-hint">
+            Valid local-number lengths for {selectedCountry.name}: {selectedCountry.numberLengths.join(", ")} digits.
+          </small>
         </div>
-        <button className="primary-button full-button" disabled={busy}>{busy ? "Sending…" : "Send verification code"} <ArrowRight size={17} /></button>
+        <button className="primary-button full-button" disabled={busy || !selectedCountry.numberLengths.includes(phoneDigits.length)}>{busy ? "Sending…" : "Send verification code"} <ArrowRight size={17} /></button>
       </form> : <form onSubmit={verifyCode}>
         <div className="auth-field">
           <span>Verification code</span>
@@ -1121,12 +1323,20 @@ function AuthScreen({ role, setRole, onAuthenticated }: {
         <button type="button" className="quiet-button" onClick={() => { setChallengeId(""); setCode(""); setResendRemaining(0); }}>Change phone number</button>
       </form>}
       {error && <p className="api-error" role="alert">{error}</p>}
-      <button className="quiet-button" onClick={() => { setIntent(intent === "login" ? "register" : "login"); setChallengeId(""); setCode(""); setResendRemaining(0); setError(""); }}>
+      <button className="quiet-button" onClick={() => { setChallengeId(""); setCode(""); setResendRemaining(0); setError(""); intent === "login" ? onCreateAccount() : onSignIn(); }}>
         {intent === "login" ? "New to TrimTime? Create an account" : "Already have an account? Sign in"}
       </button>
     </div>
   </>;
 }
+
+const servicePresets = [
+  { name: "Classic haircut", category: "Hair cut", description: "A haircut tailored to your style.", durationMinutes: 30 },
+  { name: "Beard trim", category: "Beard", description: "A tidy trim and beard shape.", durationMinutes: 20 },
+  { name: "Haircut + beard", category: "Hair cut", description: "A haircut and beard trim together.", durationMinutes: 45 },
+  { name: "Hair colour", category: "Colour", description: "Hair colouring service.", durationMinutes: 90 },
+  { name: "Hair spa", category: "Spa", description: "A relaxing hair and scalp treatment.", durationMinutes: 60 },
+] as const;
 
 function OwnerDashboard({ salons, loading, error, bookings, bookingsLoading, bookingsError, onRefresh, onSalonCreated, onBookingsChanged, onSignOut }: {
   salons: OwnerSalon[];
@@ -1150,6 +1360,10 @@ function OwnerDashboard({ salons, loading, error, bookings, bookingsLoading, boo
   const [slotIntervalMinutes, setSlotIntervalMinutes] = useState("15");
   const [salonLocationBusy, setSalonLocationBusy] = useState(false);
   const [salonLocationError, setSalonLocationError] = useState("");
+  const [salonSetupStep, setSalonSetupStep] = useState<1 | 2 | 3>(1);
+  const [openingTime, setOpeningTime] = useState("09:00");
+  const [closingTime, setClosingTime] = useState("18:00");
+  const [selectedScheduleDays, setSelectedScheduleDays] = useState([1, 2, 3, 4, 5]);
   const [imageBusy, setImageBusy] = useState(false);
   const [dashboardError, setDashboardError] = useState("");
   const [success, setSuccess] = useState("");
@@ -1161,14 +1375,12 @@ function OwnerDashboard({ salons, loading, error, bookings, bookingsLoading, boo
     appointmentSlotIntervalMinutes: "15",
   });
   const [schedule, setSchedule] = useState(() => ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
-    .map((label, dayOfWeek) => ({ label, dayOfWeek, isClosed: false, opensAt: "", closesAt: "" })));
+    .map((label, dayOfWeek) => ({ label, dayOfWeek, isClosed: true, opensAt: "", closesAt: "" })));
   const [serviceForm, setServiceForm] = useState({
     branchId: "", name: "", category: "", description: "",
     price: "", currency: "INR", durationMinutes: "", bufferMinutes: "0",
   });
   const [barberForm, setBarberForm] = useState({ displayName: "", phone: "", serviceIds: [] as string[] });
-  const [barberSchedule, setBarberSchedule] = useState(() => ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
-    .map((label, dayOfWeek) => ({ label, dayOfWeek, isAvailable: false, startsAt: "", endsAt: "" })));
   const selectedSalon = salons.find(({ id }) => id === selectedSalonId) ?? salons[0];
 
   useEffect(() => {
@@ -1212,6 +1424,47 @@ function OwnerDashboard({ salons, loading, error, bookings, bookingsLoading, boo
   const changeSalonField = (field: keyof typeof salonForm, value: string) => {
     setSalonForm((current) => ({ ...current, [field]: value }));
   };
+  const toggleScheduleDaySelection = (dayOfWeek: number) => {
+    setSelectedScheduleDays((current) => current.includes(dayOfWeek)
+      ? current.filter((day) => day !== dayOfWeek)
+      : [...current, dayOfWeek]);
+  };
+  const applyHoursToDays = (days: number[]) => {
+    if (!openingTime || !closingTime || openingTime >= closingTime) {
+      setDashboardError("Choose a closing time later than the opening time.");
+      return;
+    }
+    if (!days.length) {
+      setDashboardError("Select at least one day to apply these hours.");
+      return;
+    }
+    setSchedule((current) => current.map((day) => days.includes(day.dayOfWeek)
+      ? { ...day, isClosed: false, opensAt: openingTime, closesAt: closingTime }
+      : day));
+    setDashboardError("");
+    setSuccess(days.length === weekDays.length ? "Hours applied to every day." : "Hours applied to the selected days.");
+  };
+  const toggleScheduleDayOpen = (dayOfWeek: number) => {
+    const day = schedule.find((item) => item.dayOfWeek === dayOfWeek);
+    if (!day) return;
+    if (!day.isClosed) {
+      setSchedule((current) => current.map((item) => item.dayOfWeek === dayOfWeek ? { ...item, isClosed: true } : item));
+      setDashboardError("");
+      setSuccess("");
+      return;
+    }
+    const opensAt = day.opensAt || openingTime;
+    const closesAt = day.closesAt || closingTime;
+    if (!opensAt || !closesAt || opensAt >= closesAt) {
+      setDashboardError("Choose a valid opening and closing time before opening this day.");
+      return;
+    }
+    setSchedule((current) => current.map((item) => item.dayOfWeek === dayOfWeek
+      ? { ...item, isClosed: false, opensAt, closesAt }
+      : item));
+    setDashboardError("");
+    setSuccess("");
+  };
   const useSalonLocation = () => {
     if (!navigator.geolocation) {
       setSalonLocationError("Location is unavailable in this browser. You can enter coordinates manually.");
@@ -1251,6 +1504,11 @@ function OwnerDashboard({ salons, loading, error, bookings, bookingsLoading, boo
       }
       if (longitude !== undefined && (!Number.isFinite(longitude) || longitude < -180 || longitude > 180)) {
         throw new Error("Enter a valid longitude between -180 and 180.");
+      }
+      const openDays = schedule.filter(({ isClosed }) => !isClosed);
+      if (!openDays.length) throw new Error("Apply opening hours to at least one day before creating your salon.");
+      if (openDays.some(({ opensAt, closesAt }) => !opensAt || !closesAt || opensAt >= closesAt)) {
+        throw new Error("Set a valid opening and closing time for every open day.");
       }
       const salon = await apiRequest<OwnerSalon>("/owner/salons", {
         method: "POST",
@@ -1377,17 +1635,11 @@ function OwnerDashboard({ salons, loading, error, bookings, bookingsLoading, boo
           displayName: barberForm.displayName,
           phone: barberForm.phone,
           serviceIds: barberForm.serviceIds,
-          schedule: barberSchedule.map(({ dayOfWeek, isAvailable, startsAt, endsAt }) => ({
-            dayOfWeek,
-            isAvailable,
-            startsAt: isAvailable ? startsAt : null,
-            endsAt: isAvailable ? endsAt : null,
-          })),
         }),
       }, true);
       setBarbers((current) => [...current, barber]);
       setBarberForm({ displayName: "", phone: "", serviceIds: [] });
-      setSuccess("Barber added with the selected service skills and weekly schedule.");
+      setSuccess("Barber added. Their availability follows the salon opening hours.");
     } catch (cause) {
       setDashboardError(cause instanceof Error ? cause.message : "Could not add this barber");
     } finally {
@@ -1419,10 +1671,16 @@ function OwnerDashboard({ salons, loading, error, bookings, bookingsLoading, boo
     {salons.length > 0 && <section className="owner-section">
       <label className="auth-field">Select salon<select value={selectedSalon?.id ?? ""} onChange={(event) => setSelectedSalonId(event.target.value)}>{salons.map((salon) => <option key={salon.id} value={salon.id}>{salon.name} · {salon.verificationStatus}</option>)}</select></label>
       {selectedSalon && <div className="owner-salon-summary">
-        {selectedSalon.imageUrl ? <img src={getAssetUrl(selectedSalon.imageUrl)!} alt={`${selectedSalon.name} cover`} /> : <div className="salon-placeholder owner-cover-placeholder"><Scissors size={25} /></div>}
-        <div><strong>{selectedSalon.name}</strong><span>{selectedSalon.branches.map(({ city }) => city).join(", ")}</span><small>{selectedSalon.verificationStatus}{selectedSalon.isActive ? " · accepting customers" : " · awaiting approval"}</small></div>
+        <div className="owner-profile-photo">
+          {selectedSalon.imageUrl ? <img src={getAssetUrl(selectedSalon.imageUrl)!} alt={`${selectedSalon.name} cover`} /> : <div className="salon-placeholder owner-cover-placeholder"><Scissors size={25} /></div>}
+          <label className="owner-photo-upload" aria-label={imageBusy ? "Uploading shop photo" : "Add shop photo"}>
+            <Upload size={13} /> {imageBusy ? "Uploading…" : selectedSalon.imageUrl ? "Change photo" : "Add photo"}
+            <input aria-label="Upload salon profile photo" type="file" accept="image/jpeg,image/png,image/webp" disabled={imageBusy} onChange={(event) => { void uploadImage(event.target.files?.[0]); event.currentTarget.value = ""; }} />
+          </label>
+          <span className="owner-photo-help">JPEG, PNG or WebP · 5 MB max</span>
+        </div>
+        <div><span className="owner-profile-label">SALON PROFILE</span><strong>{selectedSalon.name}</strong><span>{selectedSalon.branches.map(({ city }) => city).join(", ")}</span><small>{selectedSalon.verificationStatus}{selectedSalon.isActive ? " · accepting customers" : " · awaiting approval"}</small></div>
       </div>}
-      {selectedSalon && <label className="upload-field"><Upload size={17} /> {imageBusy ? "Uploading image…" : "Upload salon photo (JPEG, PNG or WebP; up to 5 MB)"}<input type="file" accept="image/jpeg,image/png,image/webp" disabled={imageBusy} onChange={(event) => { void uploadImage(event.target.files?.[0]); event.currentTarget.value = ""; }} /></label>}
       {selectedSalon?.branches[0] && <form className="owner-form booking-settings-form" onSubmit={(event) => void saveBookingSettings(event)}>
         <div className="owner-section-heading"><Clock3 size={18} /><h2>Appointment timing</h2></div>
         <p className="owner-muted">Choose the stable slot grid for {selectedSalon.branches[0].name}. The default is 15 minutes; 30-minute and custom intervals are supported.</p>
@@ -1433,38 +1691,106 @@ function OwnerDashboard({ salons, loading, error, bookings, bookingsLoading, boo
 
     {!salons.length && !loading && <section className="owner-section">
       <div className="owner-section-heading"><Store size={18} /><h2>Add your salon</h2></div>
-      <form className="owner-form" onSubmit={(event) => void createSalon(event)}>
-        <label className="auth-field">Salon name<input required minLength={2} maxLength={160} value={salonForm.name} onChange={(event) => changeSalonField("name", event.target.value)} /></label>
-        <label className="auth-field">About your salon<textarea maxLength={4000} value={salonForm.description} onChange={(event) => changeSalonField("description", event.target.value)} /></label>
-        <label className="auth-field">Number of service chairs<input required type="number" min="1" max="100" step="1" value={salonForm.chairCount} onChange={(event) => changeSalonField("chairCount", event.target.value)} /></label>
-        <label className="auth-field">Branch name<input required value={salonForm.branchName} onChange={(event) => changeSalonField("branchName", event.target.value)} /></label>
-        <label className="auth-field">Branch phone (optional)<input type="tel" placeholder="+919876543210" value={salonForm.phone} onChange={(event) => changeSalonField("phone", event.target.value)} /></label>
-        <label className="auth-field">Street address<input required value={salonForm.addressLine1} onChange={(event) => changeSalonField("addressLine1", event.target.value)} /></label>
-        <div className="owner-form-grid"><label className="auth-field">Locality<input required value={salonForm.locality} onChange={(event) => changeSalonField("locality", event.target.value)} /></label><label className="auth-field">City<input required value={salonForm.city} onChange={(event) => changeSalonField("city", event.target.value)} /></label></div>
-        <div className="owner-form-grid"><label className="auth-field">Region / state<input required value={salonForm.region} onChange={(event) => changeSalonField("region", event.target.value)} /></label><label className="auth-field">Postal code<input required value={salonForm.postalCode} onChange={(event) => changeSalonField("postalCode", event.target.value)} /></label></div>
-        <div className="owner-form-grid"><label className="auth-field">Latitude (optional)<input type="number" min="-90" max="90" step="any" value={salonForm.latitude} onChange={(event) => changeSalonField("latitude", event.target.value)} /></label><label className="auth-field">Longitude (optional)<input type="number" min="-180" max="180" step="any" value={salonForm.longitude} onChange={(event) => changeSalonField("longitude", event.target.value)} /></label></div>
-        <button type="button" className="quiet-button" disabled={salonLocationBusy} onClick={useSalonLocation}>{salonLocationBusy ? "Getting location…" : "Use this device’s location"}</button>
-        {salonLocationError && <p className="api-error" role="alert">{salonLocationError}</p>}
-        <label className="auth-field">IANA timezone<input required value={salonForm.timezone} onChange={(event) => changeSalonField("timezone", event.target.value)} placeholder="Asia/Kolkata" /></label>
-        <label className="auth-field">Appointment slot interval (minutes)<input required type="number" min="5" max="60" step="1" value={salonForm.appointmentSlotIntervalMinutes} onChange={(event) => changeSalonField("appointmentSlotIntervalMinutes", event.target.value)} /><small>15 minutes by default. Choose 30 or a custom interval from 5 to 60 minutes.</small></label>
-        <div className="hours-editor"><strong>Weekly opening hours</strong>{schedule.map((day) => <div className="hours-row" key={day.dayOfWeek}>
-          <span>{day.label}</span><label className="hours-closed"><input type="checkbox" checked={day.isClosed} onChange={(event) => setSchedule((current) => current.map((item) => item.dayOfWeek === day.dayOfWeek ? { ...item, isClosed: event.target.checked } : item))} /> Closed</label>
-          <input aria-label={`${day.label} opening time`} type="time" required={!day.isClosed} disabled={day.isClosed} value={day.opensAt} onChange={(event) => setSchedule((current) => current.map((item) => item.dayOfWeek === day.dayOfWeek ? { ...item, opensAt: event.target.value } : item))} />
-          <input aria-label={`${day.label} closing time`} type="time" required={!day.isClosed} disabled={day.isClosed} value={day.closesAt} onChange={(event) => setSchedule((current) => current.map((item) => item.dayOfWeek === day.dayOfWeek ? { ...item, closesAt: event.target.value } : item))} />
-        </div>)}</div>
-        <button className="primary-button full-button" disabled={formBusy}>{formBusy ? "Creating…" : "Create salon listing"} <ArrowRight size={17} /></button>
+      <form className="owner-form salon-setup-form" onSubmit={(event) => {
+        if (salonSetupStep < 3) {
+          event.preventDefault();
+          setSalonSetupStep(salonSetupStep === 1 ? 2 : 3);
+          setDashboardError("");
+          setSuccess("");
+          return;
+        }
+        void createSalon(event);
+      }}>
+        <div className="salon-setup-progress" aria-label={`Step ${salonSetupStep} of 3`}>
+          <div className="salon-setup-progress-label"><span>STEP 0{salonSetupStep} OF 03</span><strong>{["Salon details", "Location", "Hours & appointments"][salonSetupStep - 1]}</strong></div>
+          <div className="salon-setup-progress-track"><span style={{ width: `${salonSetupStep / 3 * 100}%` }} /></div>
+          <div className="salon-setup-step-names"><span className={salonSetupStep === 1 ? "active" : ""}>Details</span><span className={salonSetupStep === 2 ? "active" : ""}>Location</span><span className={salonSetupStep === 3 ? "active" : ""}>Hours</span></div>
+        </div>
+
+        {salonSetupStep === 1 && <div className="salon-setup-fields">
+          <p className="owner-muted">Start with the basics. You can update these details later.</p>
+          <label className="auth-field">Salon name<input required minLength={2} maxLength={160} value={salonForm.name} onChange={(event) => changeSalonField("name", event.target.value)} placeholder="e.g. TrimTime Studio" /></label>
+          <label className="auth-field">About your salon <span className="optional-label">Optional</span><textarea maxLength={4000} value={salonForm.description} onChange={(event) => changeSalonField("description", event.target.value)} placeholder="What makes your salon special?" /></label>
+          <label className="auth-field">Number of service chairs<input required type="number" min="1" max="100" step="1" value={salonForm.chairCount} onChange={(event) => changeSalonField("chairCount", event.target.value)} placeholder="e.g. 4" /></label>
+        </div>}
+
+        {salonSetupStep === 2 && <div className="salon-setup-fields">
+          <p className="owner-muted">Add your first branch so customers can find and visit you.</p>
+          <label className="auth-field">Branch name<input required value={salonForm.branchName} onChange={(event) => changeSalonField("branchName", event.target.value)} placeholder="e.g. City Centre" /></label>
+          <label className="auth-field">Branch phone <span className="optional-label">Optional</span><input type="tel" placeholder="+919876543210" value={salonForm.phone} onChange={(event) => changeSalonField("phone", event.target.value)} /></label>
+          <label className="auth-field">Street address<input required value={salonForm.addressLine1} onChange={(event) => changeSalonField("addressLine1", event.target.value)} placeholder="Building and street" /></label>
+          <div className="owner-form-grid"><label className="auth-field">Locality<input required value={salonForm.locality} onChange={(event) => changeSalonField("locality", event.target.value)} /></label><label className="auth-field">City<input required value={salonForm.city} onChange={(event) => changeSalonField("city", event.target.value)} /></label></div>
+          <div className="owner-form-grid"><label className="auth-field">Region / state<input required value={salonForm.region} onChange={(event) => changeSalonField("region", event.target.value)} /></label><label className="auth-field">Postal code<input required value={salonForm.postalCode} onChange={(event) => changeSalonField("postalCode", event.target.value)} /></label></div>
+          <label className="auth-field">Time zone<input required value={salonForm.timezone} onChange={(event) => changeSalonField("timezone", event.target.value)} placeholder="Asia/Kolkata" /><small>Pre-filled from your device; used for appointment times.</small></label>
+          <button type="button" className="location-picker-button" disabled={salonLocationBusy} onClick={useSalonLocation}><MapPin size={16} /> {salonLocationBusy ? "Getting location…" : "Use my current location"} <span>Optional</span></button>
+          {salonLocationError && <p className="api-error" role="alert">{salonLocationError}</p>}
+          <details className="salon-advanced-fields"><summary>Add exact map coordinates <span>Optional</span></summary>
+            <p className="owner-muted">Only needed if you want to pin the salon precisely on the map.</p>
+            <div className="owner-form-grid"><label className="auth-field">Latitude<input type="number" min="-90" max="90" step="any" value={salonForm.latitude} onChange={(event) => changeSalonField("latitude", event.target.value)} placeholder="e.g. 12.9716" /></label><label className="auth-field">Longitude<input type="number" min="-180" max="180" step="any" value={salonForm.longitude} onChange={(event) => changeSalonField("longitude", event.target.value)} placeholder="e.g. 77.5946" /></label></div>
+          </details>
+        </div>}
+
+        {salonSetupStep === 3 && <div className="salon-setup-fields">
+          <p className="owner-muted">Set your usual hours once, then apply them to the days you’re open.</p>
+          <label className="auth-field">Appointment slot interval<input required type="number" min="5" max="60" step="1" value={salonForm.appointmentSlotIntervalMinutes} onChange={(event) => changeSalonField("appointmentSlotIntervalMinutes", event.target.value)} /><small>How often customers can book a start time. Most salons choose 15 or 30 minutes.</small></label>
+          <div className="salon-hours-setup">
+            <div className="salon-hours-setup-heading"><div><strong>Opening hours</strong><span>Choose a time range, then apply it to days.</span></div><Clock3 size={19} /></div>
+            <div className="salon-shared-hours">
+              <label className="auth-field">Opens at<input aria-label="Opening time to apply" type="time" value={openingTime} onChange={(event) => setOpeningTime(event.target.value)} /></label>
+              <label className="auth-field">Closes at<input aria-label="Closing time to apply" type="time" value={closingTime} onChange={(event) => setClosingTime(event.target.value)} /></label>
+            </div>
+            <div className="salon-day-picker-heading"><strong>Choose days</strong><span>{selectedScheduleDays.length} selected</span></div>
+            <div className="salon-day-picker" aria-label="Days to apply opening hours">
+              {schedule.map((day) => <button key={day.dayOfWeek} type="button" aria-pressed={selectedScheduleDays.includes(day.dayOfWeek)} className={selectedScheduleDays.includes(day.dayOfWeek) ? "selected" : ""} onClick={() => toggleScheduleDaySelection(day.dayOfWeek)}>{day.label.slice(0, 3)}</button>)}
+            </div>
+            <div className="salon-hours-actions">
+              <button type="button" className="salon-apply-selected" disabled={!selectedScheduleDays.length} onClick={() => applyHoursToDays(selectedScheduleDays)}>Apply to selected days</button>
+              <button type="button" className="salon-apply-all" onClick={() => applyHoursToDays(weekDays.map((_, day) => day))}>Apply to all days</button>
+            </div>
+            <div className="salon-hours-summary">
+              {schedule.map((day) => <div className="salon-hours-summary-row" key={day.dayOfWeek}>
+                <strong>{day.label}</strong>
+                <span className={day.isClosed ? "closed" : ""}>{day.isClosed ? "Closed" : day.opensAt && day.closesAt ? `${openingTimeLabel(day.opensAt)} – ${openingTimeLabel(day.closesAt)}` : "Set hours"}</span>
+                <button type="button" aria-label={day.isClosed ? `Open ${day.label}` : `Close ${day.label}`} onClick={() => toggleScheduleDayOpen(day.dayOfWeek)}>{day.isClosed ? "Open" : "Mark closed"}</button>
+              </div>)}
+            </div>
+          </div>
+        </div>}
+
+        <div className="salon-setup-actions">
+          {salonSetupStep > 1 && <button type="button" className="salon-setup-back" onClick={() => { setSalonSetupStep(salonSetupStep === 3 ? 2 : 1); setDashboardError(""); setSuccess(""); }}><ArrowLeft size={16} /> Back</button>}
+          <button className="primary-button full-button" disabled={formBusy}>{formBusy ? "Creating…" : salonSetupStep === 3 ? "Create salon listing" : "Continue"} <ArrowRight size={17} /></button>
+        </div>
       </form>
     </section>}
 
     {selectedSalon && <section className="owner-section">
       <div className="owner-section-heading"><Scissors size={18} /><h2>Add a service</h2></div>
-      <form className="owner-form" onSubmit={(event) => void addService(event)}>
+      <form className="owner-form service-form" onSubmit={(event) => void addService(event)}>
         {selectedSalon.branches.length > 1 && <label className="auth-field">Branch<select required value={serviceForm.branchId} onChange={(event) => changeServiceField("branchId", event.target.value)}>{selectedSalon.branches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name} · {branch.city}</option>)}</select></label>}
+        <div className="service-presets">
+          <strong>Start with a popular service</strong>
+          <span>Pick a starting point, then set your price.</span>
+          <div className="service-preset-list">
+            {servicePresets.map((preset) => <button key={preset.name} type="button" disabled={formBusy} onClick={() => setServiceForm((current) => ({
+              ...current,
+              name: preset.name,
+              category: preset.category,
+              description: preset.description,
+              durationMinutes: String(preset.durationMinutes),
+            }))}>{preset.name}</button>)}
+          </div>
+        </div>
         <label className="auth-field">Service name<input required minLength={2} maxLength={120} value={serviceForm.name} onChange={(event) => changeServiceField("name", event.target.value)} placeholder="e.g. Classic haircut" /></label>
-        <label className="auth-field">Category<input required maxLength={100} value={serviceForm.category} onChange={(event) => changeServiceField("category", event.target.value)} placeholder="e.g. Hair cut" /></label>
-        <label className="auth-field">Description<textarea maxLength={1000} value={serviceForm.description} onChange={(event) => changeServiceField("description", event.target.value)} /></label>
-        <div className="owner-form-grid"><label className="auth-field">Price<input required type="number" min="0" max="1000000" step="0.01" value={serviceForm.price} onChange={(event) => changeServiceField("price", event.target.value)} /></label><label className="auth-field">Currency<input required minLength={3} maxLength={3} pattern="[A-Za-z]{3}" value={serviceForm.currency} onChange={(event) => changeServiceField("currency", event.target.value.toUpperCase())} /></label></div>
-        <div className="owner-form-grid"><label className="auth-field">Duration (minutes)<input required type="number" min="5" max="480" step="1" value={serviceForm.durationMinutes} onChange={(event) => changeServiceField("durationMinutes", event.target.value)} /></label><label className="auth-field">Buffer (minutes)<input required type="number" min="0" max="120" step="1" value={serviceForm.bufferMinutes} onChange={(event) => changeServiceField("bufferMinutes", event.target.value)} /></label></div>
+        <label className="auth-field">Category<input required list="service-category-options" maxLength={100} value={serviceForm.category} onChange={(event) => changeServiceField("category", event.target.value)} placeholder="Choose or type a category" /><datalist id="service-category-options"><option value="Hair cut" /><option value="Beard" /><option value="Colour" /><option value="Spa" /></datalist></label>
+        <label className="auth-field">Price<input required type="number" min="0" max="1000000" step="0.01" value={serviceForm.price} onChange={(event) => changeServiceField("price", event.target.value)} placeholder="e.g. 500" /></label>
+        <label className="auth-field">Duration (minutes)<input required type="number" min="5" max="480" step="1" value={serviceForm.durationMinutes} onChange={(event) => changeServiceField("durationMinutes", event.target.value)} placeholder="Choose a template or enter minutes" /></label>
+        <details className="service-advanced-fields">
+          <summary>Optional details</summary>
+          <label className="auth-field">Currency code<input required minLength={3} maxLength={3} pattern="[A-Za-z]{3}" value={serviceForm.currency} onChange={(event) => changeServiceField("currency", event.target.value.toUpperCase())} /><small>INR by default. Change only if needed.</small></label>
+          <label className="auth-field">Description<textarea maxLength={1000} value={serviceForm.description} onChange={(event) => changeServiceField("description", event.target.value)} placeholder="Describe what the service includes" /></label>
+          <label className="auth-field">Buffer time (minutes)<input required type="number" min="0" max="120" step="1" value={serviceForm.bufferMinutes} onChange={(event) => changeServiceField("bufferMinutes", event.target.value)} /><small>Extra time reserved after the service. Zero by default.</small></label>
+        </details>
         <button className="primary-button full-button" disabled={formBusy || !serviceForm.branchId}>{formBusy ? "Saving…" : "Add service to menu"} <Plus size={17} /></button>
       </form>
       <div className="owner-service-list">
@@ -1476,17 +1802,26 @@ function OwnerDashboard({ salons, loading, error, bookings, bookingsLoading, boo
 
     {selectedSalon && <section className="owner-section">
       <div className="owner-section-heading"><UsersRound size={18} /><h2>Add a barber</h2></div>
-      <p className="owner-muted">Add staff phone, service qualifications and weekly working hours so customers see real available times.</p>
+      <p className="owner-muted">Barbers follow this salon’s opening hours, so you only need to add their details and services.</p>
       <form className="owner-form" onSubmit={(event) => void addBarber(event)}>
         <label className="auth-field">Barber name<input required minLength={1} maxLength={120} value={barberForm.displayName} onChange={(event) => setBarberForm((current) => ({ ...current, displayName: event.target.value }))} /></label>
-        <label className="auth-field">Barber phone<input required type="tel" placeholder="+919876543210" pattern="\+[1-9][0-9]{7,14}" value={barberForm.phone} onChange={(event) => setBarberForm((current) => ({ ...current, phone: event.target.value }))} /></label>
-        <div className="owner-service-select"><strong>Services this barber can perform</strong>{services.map((service) => <label key={service.id}><input type="checkbox" checked={barberForm.serviceIds.includes(service.id)} onChange={(event) => setBarberForm((current) => ({ ...current, serviceIds: event.target.checked ? [...current.serviceIds, service.id] : current.serviceIds.filter((id) => id !== service.id) }))} /> {service.name}</label>)}{!services.length && <span>Add a service before adding a barber.</span>}</div>
-        <div className="hours-editor"><strong>Weekly working hours</strong>{barberSchedule.map((day) => <div className="hours-row" key={day.dayOfWeek}>
-          <span>{day.label}</span><label className="hours-closed"><input type="checkbox" checked={day.isAvailable} onChange={(event) => setBarberSchedule((current) => current.map((item) => item.dayOfWeek === day.dayOfWeek ? { ...item, isAvailable: event.target.checked } : item))} /> Works</label>
-          <input aria-label={`${day.label} barber start`} type="time" required={day.isAvailable} disabled={!day.isAvailable} value={day.startsAt} onChange={(event) => setBarberSchedule((current) => current.map((item) => item.dayOfWeek === day.dayOfWeek ? { ...item, startsAt: event.target.value } : item))} />
-          <input aria-label={`${day.label} barber end`} type="time" required={day.isAvailable} disabled={!day.isAvailable} value={day.endsAt} onChange={(event) => setBarberSchedule((current) => current.map((item) => item.dayOfWeek === day.dayOfWeek ? { ...item, endsAt: event.target.value } : item))} />
-        </div>)}</div>
-        <button className="primary-button full-button" disabled={formBusy || servicesLoading || !services.length || !barberForm.serviceIds.length || !selectedSalon.branches[0]}>{formBusy ? "Saving…" : "Add barber and schedule"} <Plus size={17} /></button>
+        <label className="auth-field">Barber phone (with country code)<input required type="tel" placeholder="+919876543210" pattern="\+[1-9][0-9]{7,14}" value={barberForm.phone} onChange={(event) => setBarberForm((current) => ({ ...current, phone: event.target.value }))} /><small>Required to create the barber’s staff account.</small></label>
+        <div className="owner-service-select">
+          <strong>Services this barber can perform</strong>
+          <span>Select at least one service.</span>
+          <div className="barber-service-options">
+            {services.map((service) => {
+              const selected = barberForm.serviceIds.includes(service.id);
+              return <button key={service.id} type="button" className={selected ? "selected" : ""} aria-pressed={selected} onClick={() => setBarberForm((current) => ({
+                ...current,
+                serviceIds: selected ? current.serviceIds.filter((id) => id !== service.id) : [...current.serviceIds, service.id],
+              }))}>{service.name}</button>;
+            })}
+          </div>
+          {!services.length && <span>{servicesLoading ? "Loading services…" : "Add a service before adding a barber."}</span>}
+        </div>
+        <div className="barber-hours-note"><Clock3 size={17} /><span><strong>Uses salon opening hours</strong><small>To change barber availability, update the salon’s opening hours.</small></span></div>
+        <button className="primary-button full-button" disabled={formBusy || servicesLoading || !services.length || !barberForm.serviceIds.length || !selectedSalon.branches[0]}>{formBusy ? "Saving…" : "Add barber"} <Plus size={17} /></button>
       </form>
       <div className="owner-service-list">{barbers.map((barber) => <div className="owner-service-row" key={barber.id}><div><strong>{barber.displayName}</strong><span>{barber.phone} · {barber.serviceIds.length} service skills</span></div><b>{barber.isActive ? "Active" : "Inactive"}</b></div>)}</div>
     </section>}

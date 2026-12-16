@@ -68,17 +68,6 @@ const createBarberSchema = z.object({
   displayName: z.string().trim().min(1).max(120),
   phone: z.string().regex(/^\+[1-9]\d{7,14}$/),
   serviceIds: z.array(uuid).min(1).max(50),
-  schedule: z.array(z.object({
-    dayOfWeek: z.number().int().min(0).max(6),
-    isAvailable: z.boolean(),
-    startsAt: time.nullable(),
-    endsAt: time.nullable(),
-  }).strict()).length(7).refine(
-    (items) => new Set(items.map(({ dayOfWeek }) => dayOfWeek)).size === 7
-      && items.some(({ isAvailable }) => isAvailable)
-      && items.every(({ isAvailable, startsAt, endsAt }) =>
-        isAvailable ? startsAt !== null && endsAt !== null && startsAt < endsAt : startsAt === null && endsAt === null),
-  ),
 }).strict();
 
 function parse<T>(schema: z.ZodType<T>, value: unknown, code: string): T {
@@ -323,14 +312,6 @@ export function createOwnerRouter(pool: Pool, config: AppConfig) {
         "INSERT INTO barber_services (employee_id, service_id) SELECT $1, item.service_id FROM unnest($2::uuid[]) AS item(service_id)",
         [employeeId, input.serviceIds],
       );
-      for (const day of input.schedule) {
-        if (!day.isAvailable) continue;
-        await client.query(
-          `INSERT INTO barber_schedules (employee_id, day_of_week, starts_at, ends_at, is_available)
-           VALUES ($1, $2, $3, $4, true)`,
-          [employeeId, day.dayOfWeek, day.startsAt, day.endsAt],
-        );
-      }
       return {
         id: employeeId,
         userId: user.rows[0]!.id,

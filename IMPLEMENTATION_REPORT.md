@@ -8,7 +8,7 @@ This is an interim report for the phased implementation described in
 - Retained the existing PostgreSQL/PostGIS backend, OTP authentication,
   salon discovery/details/services, customer profile API, and booking APIs.
 - Availability and booking writes account for salon hours, holidays,
-  temporary closures, barber schedules/breaks/skills, chairs, service duration
+  temporary closures, barber breaks/skills, chairs, service duration
   and buffers, and existing bookings. Transactions, resource locks,
   idempotency, overlap constraints, and historical service snapshots remain.
 - The branch's configurable appointment interval was already present in
@@ -90,9 +90,9 @@ This is an interim report for the phased implementation described in
 
 - Customer maps, richer discovery filters, profile completion/settings, and
   verified geolocation-permission behavior remain.
-- Owner scheduling hours and barber schedules are currently configured during
-  salon/barber creation; editing those schedules, booking notice/advance-window
-  settings, holiday management, and service-combination policy remain.
+- Barber availability follows salon opening hours. Editing salon hours, booking
+  notice/advance-window settings, holiday management, and service-combination
+  policy remain.
 - Advanced owner operations, employee invitations and a barber application,
   live queue APIs/ETAs, service timers, WebSockets, and queue recovery remain.
 - Reviews, coupons/rewards, analytics, admin/support workflows, subscriptions,

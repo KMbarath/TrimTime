@@ -394,6 +394,23 @@ bookingDescribe("customer booking integration", () => {
     expect(localTimes.every((time) => Number(time.slice(-2)) % 30 === 0)).toBe(true);
   });
 
+  it("uses salon opening hours for barber availability without a separate barber schedule", async () => {
+    const scenario = await createScenario();
+    await adminPool.query("DELETE FROM barber_schedules WHERE employee_id = $1", [scenario.barberId]);
+
+    const response = await getAvailability(scenario, [scenario.serviceId], { barberId: scenario.barberId });
+    expect(response.status).toBe(200);
+    expect(response.body.data.slots.length).toBeGreaterThan(0);
+
+    const firstLocalTime = new Intl.DateTimeFormat("en-GB", {
+      timeZone: scenario.timezone,
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).format(new Date(response.body.data.slots[0].startsAt));
+    expect(firstLocalTime).toBe("09:00");
+  });
+
   it("returns branch phone and real weekly hours on salon details", async () => {
     const scenario = await createScenario();
     const response = await request(app).get(`/api/v1/salons/integration-${scenario.salonId}`);

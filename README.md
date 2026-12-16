@@ -17,12 +17,11 @@ Migrations run as `trimtime_admin`; the API connects as the separate
 non-owner `trimtime_app` role so row-level security is enforced.
 Only the migration command requires `MIGRATIONS_DATABASE_URL`; the running API
 uses `DATABASE_URL` and does not need the migration credentials.
-The current environment has no Docker installation and no PostGIS extension in
-its existing PostgreSQL 17 server. That instance was not modified. Migrations
-001–005 were applied and verified against a separate PostgreSQL 18/PostGIS 3.7
-development cluster on port 55432, including the runtime role's non-superuser,
-non-BYPASSRLS configuration. This isolated cluster is for validation only and
-is not the repository's Compose database.
+The Compose database uses PostgreSQL 17 with PostGIS and is separate from any
+PostgreSQL server already installed on the host. Migrations 001–005 have also
+been verified against a separate PostgreSQL 18/PostGIS 3.7 development cluster
+on port 55432, including the runtime role's non-superuser, non-BYPASSRLS
+configuration.
 
 ## Backend foundation
 
@@ -41,18 +40,20 @@ is not the repository's Compose database.
   `11111`; it is never accepted as a production OTP. Local development can
   auto-verify owner-created salons using `SALON_AUTO_VERIFY=true`; production
   rejects this setting and requires administrator verification.
-- Unauthenticated browser launches open sign-in; stored sessions are verified
-  against the API before opening customer or owner screens. Refresh rotation is
+- Unauthenticated browser launches open the welcome page, where visitors can
+  browse salons, sign in, or choose customer or salon-owner registration.
+  Stored sessions are verified against the API before opening customer or
+  owner screens. Refresh rotation is
   single-flight in the browser, logout revokes server sessions, and OTP resend
   follows the server-provided cooldown.
 - Owner tools to create salons and branches with weekly opening hours, set
   chair capacity, upload a salon cover image, create a service catalogue, add
-  barbers with service qualifications and weekly schedules, configure a stable
-  5–60 minute appointment interval, and manage bookings.
+  barbers with service qualifications who follow branch opening hours, configure
+  a stable 5–60 minute appointment interval, and manage bookings.
 - Salon cover images are stored on local disk under `UPLOADS_DIR` for local
   development. Use managed object storage before deploying multiple instances.
 - Timezone-aware appointment availability using branch hours, holidays,
-  temporary closures, barber schedules and breaks, service skills and buffers,
+  temporary closures, barber breaks, service skills and buffers,
   chair availability, existing reservations, and optional salon-local preferred
   time ranges. Availability uses a deterministic branch-configured slot grid
   and excludes past or conflicting appointments.

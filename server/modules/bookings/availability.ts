@@ -244,14 +244,6 @@ export async function findAvailableSlots(client: PoolClient, request: Availabili
        AND slot.starts_at AT TIME ZONE slot.timezone = slot.local_start
        AND (slot.resource_reserved_until AT TIME ZONE slot.timezone)::date = $3::date
        AND ($8::timestamptz IS NULL OR slot.starts_at = $8::timestamptz)
-       AND EXISTS (
-         SELECT 1 FROM barber_schedules schedule
-         WHERE schedule.employee_id = slot.barber_id
-           AND schedule.day_of_week = EXTRACT(DOW FROM $3::date)::smallint
-           AND schedule.is_available
-           AND schedule.starts_at <= slot.local_start::time
-           AND schedule.ends_at >= (slot.resource_reserved_until AT TIME ZONE slot.timezone)::time
-       )
        AND NOT EXISTS (
          SELECT 1 FROM barber_breaks pause
          WHERE pause.employee_id = slot.barber_id
