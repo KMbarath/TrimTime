@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgis/postgis:17-3.5
+    environment:
+      POSTGRES_DB: trimtime_dev
+      POSTGRES_USER: trimtime_admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in your local environment}
+      TRIMTIME_APP_PASSWORD: ${TRIMTIME_APP_PASSWORD:?Set TRIMTIME_APP_PASSWORD in your local environment}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - trimtime-postgres:/var/lib/postgresql/data
+      - ./server/db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trimtime_admin -d trimtime_dev"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  trimtime-postgres:
