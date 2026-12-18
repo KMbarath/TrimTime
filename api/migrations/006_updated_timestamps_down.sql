@@ -1,0 +1,9 @@
+ALTER TABLE salon_branches DROP COLUMN IF EXISTS updated_at;
+ALTER TABLE services DROP COLUMN IF EXISTS updated_at;
+ALTER TABLE barbers DROP COLUMN IF EXISTS updated_at;
+ALTER TABLE barber_schedules DROP COLUMN IF EXISTS updated_at;
+ALTER TABLE barber_breaks DROP COLUMN IF EXISTS updated_at;
+ALTER TABLE barber_leaves DROP COLUMN IF EXISTS updated_at;
+ALTER TABLE notifications DROP COLUMN IF EXISTS updated_at;
+ALTER TABLE reviews DROP COLUMN IF EXISTS updated_at;
+ALTER TABLE complaints DROP COLUMN IF EXISTS updated_at;

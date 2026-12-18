@@ -1,0 +1,12 @@
+{
+  "name": "trimtime",
+  "private": true,
+  "workspaces": ["api", "web"],
+  "scripts": {
+    "dev": "concurrently -k \"npm run dev -w api\" \"npm run dev -w web\"",
+    "build": "npm run build -w web"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

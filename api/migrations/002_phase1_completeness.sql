@@ -1,0 +1,24 @@
+ALTER TABLE appointments ADD COLUMN IF NOT EXISTS service_ids uuid[] NOT NULL DEFAULT '{}';
+ALTER TABLE appointments ADD COLUMN IF NOT EXISTS source_json jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE visits ADD COLUMN IF NOT EXISTS preferred_barber_id uuid REFERENCES barbers(id);
+ALTER TABLE visits ADD COLUMN IF NOT EXISTS arrival_classification varchar(32);
+ALTER TABLE visits ADD COLUMN IF NOT EXISTS started_at timestamptz;
+ALTER TABLE visits ADD COLUMN IF NOT EXISTS checked_in_at timestamptz;
+ALTER TABLE visits ADD COLUMN IF NOT EXISTS source_json jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS read_at timestamptz;
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE reviews ADD COLUMN IF NOT EXISTS source_json jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE complaints ADD COLUMN IF NOT EXISTS source_json jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS at timestamptz;
+
+CREATE INDEX IF NOT EXISTS idx_users_phone ON users(phone);
+CREATE INDEX IF NOT EXISTS idx_appointments_salon_status ON appointments(salon_id,status);
+CREATE INDEX IF NOT EXISTS idx_visits_assigned_barber ON visits(assigned_barber_id);
+CREATE INDEX IF NOT EXISTS idx_queue_entries_salon ON queue_entries(salon_id);
+CREATE INDEX IF NOT EXISTS idx_queue_events_salon_visit ON queue_events(salon_id,visit_id);
+CREATE INDEX IF NOT EXISTS idx_notifications_user_salon ON notifications(user_id,salon_id);
+CREATE INDEX IF NOT EXISTS idx_payments_salon_status ON payments(salon_id,status);
+CREATE INDEX IF NOT EXISTS idx_subscriptions_salon_status ON subscriptions(salon_id,status);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_salon_created ON audit_logs(salon_id,created_at);
