@@ -77,7 +77,8 @@ Previous local disposable-database backup/restore verification is documented in 
 
 - Full API/security/config/provider/scheduling/PostgreSQL suite: **65 passed, 0 failed, 0 skipped** with `TRIMTIME_PG_TEST_URL=postgres:///trimtime_pg_test` on 2026-12-20.
 - Frontend production build: passed after the final splash/reduced-motion adjustment. The largest initial JS chunk is 465.54 kB (128.45 kB gzip); the map is separately chunked. Vite emitted no chunk-size advisory.
-- Read-only migration check confirmed migrations `001`–`013` are applied to the disposable test DB. A fresh disposable database also completed apply plus reverse rollback/reapply for migrations `009`–`013`; this is local validation, not staging or production backup evidence.
+- Read-only migration check confirmed migrations `001`–`013` are applied to the disposable test DB. A fresh disposable database also completed apply plus reverse rollback/reapply for migrations `009`–`013`.
+- The Neon project `trimtime-staging` was identified. Its active staging branch was backed up with snapshot `trimtime-staging-pre-009-013-20261221`, migrations `009`–`013` were applied, and migrations `001`–`013` were verified by `schema_migrations`. A separate restored branch contained only migrations `001`–`008`, confirming the snapshot and restore point.
 - Local JSON snapshot: source and new snapshot hashes match; all supported arrays in this source contain zero records.
 - Read-only GET checks on 2026-12-20 returned HTTP 200 from `https://trimtime.pages.dev/` and `https://trimtime-api-staging.onrender.com/api/health`; the API reported PostgreSQL storage. An earlier 502/`no-deploy` observation is not current, but Render deployment history and cause were not available without dashboard access.
 - Production OTP delivery, production migration, live-data reconciliation, provider backups, and production restore have not been tested.

@@ -48,6 +48,7 @@ The API selects PostgreSQL only when `TRIMTIME_STORAGE=postgres`; default behavi
 - PostgreSQL routes and transactional operations were integration-tested against a database named `trimtime_pg_test`.
 - Full API and PostgreSQL test suite rerun on 2026-12-20 with `TRIMTIME_PG_TEST_URL=postgres:///trimtime_pg_test`: 65 passed, 0 failed, 0 skipped. This is disposable local test evidence only.
 - A fresh disposable database applied migrations `001` through `013`, then migrations `013` through `009` were rolled back and reapplied successfully. Rollback was tested in sequence after correcting migration `010` to remove the later payment FK dependency before dropping the composite branch key.
+- On 2026-12-21, the Neon project `trimtime-staging` was identified and migrations `001` through `013` were applied to its staging branch after a manual snapshot named `trimtime-staging-pre-009-013-20261221`. A separate restore-test branch contained migrations `001` through `008` and confirmed that `009`–`013` objects were absent at the snapshot point.
 - Existing JSON-backed scheduling tests remain intact and passing.
 - Fresh local preproduction snapshot created at `api/data/backups/trimtime-preproduction-snapshot-20261218T091939Z.json`; source and snapshot SHA-256 both equal `da2bb7930d5222a3fa1d0b8c51e42085417ff289bcb9427636ff0b918b432e56`. The source has zero records in its supported collections and is not verified as production data.
 

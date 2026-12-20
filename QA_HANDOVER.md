@@ -88,6 +88,14 @@ Open http://127.0.0.1:5181/ and check http://127.0.0.1:3301/api/health.
 
 - Frontend `https://trimtime.pages.dev/`: reachable, HTTP 200.
 - Backend `https://trimtime-api-staging.onrender.com/api/health`: reachable, HTTP 200, returned `{"status":"ok","storage":"postgres"}` on the latest read-only check. A previous 502/`no-deploy` observation is not current; its cause and deployment history were not inspected in Render, so no root cause or deployment change is claimed.
+- Hosted sign-in and sign-up states rendered and the create-account flow opened without runtime errors. The mobile auth layout had no horizontal overflow in the browser check.
+- Hosted discovery and public salons now return HTTP 200 after migrations 009–013 were applied. `/api/admin/workspace` and `/api/me/profile` return 401 when unauthenticated, and `/api/auth/dev-login` returns 404 because production mock authentication is disabled.
+- CORS preflight for `https://trimtime.pages.dev` against the Render API returned 204 with credentials and JSON authorization headers allowed.
+- Neon project `trimtime-staging` was identified. Its staging branch currently reports migrations 001–013. A pre-migration snapshot `trimtime-staging-pre-009-013-20261221` was created, and restore verification created a ready branch containing only migrations 001–008. The separate Neon project was not contacted or mutated.
+- The repository was pushed to `trimtime-clean-deploy` at commit `1fe156950fe2e24ac560ed7dcfc3ce4919c4a63e`. No GitHub Actions deployment workflow exists.
+- Cloudflare CLI authentication was unavailable (`wrangler whoami`: expired/no token), so a manual Cloudflare Pages deploy was not performed and latest-deployment provenance cannot be claimed from CLI evidence.
+- Render credentials/dashboard access were unavailable locally, so a Render deploy/restart and provider log inspection were not performed.
+- OTP delivery was not sent. The invalid staged OTP request was rejected with 400 before provider delivery; real staging email/SMS delivery and complete four-role hosted sessions remain external manual checks.
 - The repository contains no Cloudflare Worker, Render, Neon, Resend, or hosting deployment manifest/credential. The current backend exposes only a generic HTTPS OTP relay contract; previously configured relay/Resend staging-email settings were not independently confirmed in provider dashboards, and no OTP was sent.
 - Local QA preview remains available at `http://127.0.0.1:5181/` with API health at `http://127.0.0.1:3301/api/health`. A temporary visual-check frontend was stopped after testing; it did not alter the QA session or production.
 - No credentials were read, printed, changed or deployed.
