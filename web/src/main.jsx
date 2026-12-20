@@ -1,307 +1,396 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { refreshSession, request, setAccessToken } from "./api.js";
+import SignIn from "./components/SignIn.jsx";
+import {
+  AccountWorkspace,
+  AdminWorkspace,
+  BarberWorkspace,
+  CustomerWorkspace,
+  OwnerWorkspace
+} from "./components/Workspaces.jsx";
+import { Feedback } from "./components/ui.jsx";
+import { CustomerLanguage, translate } from "./locale.js";
 import "./styles.css";
 
-const API = import.meta.env.VITE_API_URL || "http://localhost:3001";
-let accessToken = null;
+const emptyData = {
+  salons: [],
+  services: [],
+  barbers: [],
+  visits: [],
+  appointments: [],
+  reviews: [],
+  payments: [],
+  notifications: [],
+  savedSalons: [],
+  complaints: [],
+  subscriptions: [],
+  serviceCategories: [],
+  barber: null,
+  admin: null
+};
 
-async function request(path, options = {}, retry = true) {
-  const { headers: requestHeaders, ...fetchOptions } = options;
-  const response = await fetch(`${API}${path}`, {
-    ...fetchOptions,
-    credentials: "include",
-    headers: {
-      "Content-Type": "application/json",
-      ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-      ...(requestHeaders || {})
-    }
-  });
-  if (response.status === 401 && retry && accessToken && !path.startsWith("/api/auth/")) {
-    const refreshed = await fetch(`${API}/api/auth/refresh`, { method: "POST", credentials: "include" });
-    if (refreshed.ok) {
-      accessToken = (await refreshed.json()).token;
-      return request(path, options, false);
-    }
-    accessToken = null;
-  }
-  if (!response.ok) throw new Error((await response.json()).error || "Request failed");
-  return response.status === 204 ? null : response.json();
+const customerNavigation = [
+  { id: "explore", label: "Explore" },
+  { id: "bookings", label: "Bookings" },
+  { id: "saved", label: "Saved" },
+  { id: "history", label: "History" },
+  { id: "profile", label: "Profile" }
+];
+
+const customerPageIds = new Set([
+  ...customerNavigation.map((item) => item.id),
+  "book",
+  "qr",
+  "notifications",
+  "reviews",
+  "onboarding"
+]);
+
+const customerPrimaryPage = (page) => page === "book" || page === "qr" ? "explore"
+  : page === "notifications" || page === "reviews" || page === "onboarding" ? "profile"
+    : page;
+const ownerPrimaryPage = (page) => ownerNavigation.some((item) => item.id === page)
+  ? page
+  : "owner-more";
+
+function NavigationIcon({ id }) {
+  const paths = {
+    explore: <><circle cx="12" cy="12" r="9" /><path d="m15.7 8.3-2.5 5.2-5.2 2.5 2.5-5.2 5.2-2.5Z" fill="currentColor" stroke="none" /></>,
+    bookings: <><rect x="4" y="5" width="16" height="15" rx="3" /><path d="M8 3v4M16 3v4M4 10h16M8 14h3M8 17h6" /></>,
+    saved: <path d="M20.8 8.6c0 5.3-9.8 11-9.8 11S1.2 13.9 1.2 8.6A4.6 4.6 0 0 1 10 6.4a4.6 4.6 0 0 1 10.8 2.2Z" />,
+    history: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2M4 5 2 7" /></>,
+    profile: <><circle cx="12" cy="8" r="3.5" /><path d="M5 20c.7-3.2 3.2-5 7-5s6.3 1.8 7 5" /></>
+  };
+  return <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">{paths[id]}</svg>;
 }
 
-function SignIn({ onSignedIn }) {
-  const [phone, setPhone] = useState("");
-  const [code, setCode] = useState("");
-  const [developmentCode, setDevelopmentCode] = useState("");
-  const [message, setMessage] = useState("");
+const ownerNavigation = [
+  { id: "owner-home", label: "Dashboard" },
+  { id: "owner-queue", label: "Queue" },
+  { id: "owner-appointments", label: "Bookings" },
+  { id: "owner-more", label: "More" }
+];
 
-  async function requestCode(event) {
-    event.preventDefault();
-    setMessage("");
-    try {
-      const result = await request("/api/auth/request-otp", {
-        method: "POST",
-        body: JSON.stringify({ phone })
-      });
-      setDevelopmentCode(result.developmentCode || "");
-      setMessage("If this number can sign in, a verification code has been sent.");
-    } catch (error) {
-      setMessage(error.message);
-    }
-  }
+const ownerPageIds = new Set([
+  ...ownerNavigation.map((item) => item.id),
+  "owner-team",
+  "owner-time-away",
+  "owner-policy",
+  "owner-salons",
+  "owner-reports",
+  "owner-schedules",
+  "owner-customers",
+  "owner-qr"
+]);
 
-  async function verifyCode(event) {
-    event.preventDefault();
-    setMessage("");
-    try {
-      const result = await request("/api/auth/verify-otp", {
-        method: "POST",
-        body: JSON.stringify({ phone, code })
-      });
-      accessToken = result.token;
-      onSignedIn(result.user);
-    } catch (error) {
-      setMessage(error.message);
-    }
-  }
+const staffNavigation = [
+  { id: "owner-queue", label: "Live queue" },
+  { id: "owner-appointments", label: "Appointments" },
+  { id: "owner-team", label: "Team & services" },
+  { id: "owner-time-away", label: "Time away" }
+];
 
-  return <section className="card">
-    <h1>Sign in to TrimTime</h1>
-    <form onSubmit={requestCode}>
-      <Field label="Phone number" type="tel" value={phone} onChange={(event) => setPhone(event.target.value)} required />
-      <button>Send verification code</button>
-    </form>
-    <form onSubmit={verifyCode}>
-      <Field label="Verification code" inputMode="numeric" value={code} onChange={(event) => setCode(event.target.value)} required />
-      <button>Verify and sign in</button>
-    </form>
-    {developmentCode && <p className="message">Development code: {developmentCode}</p>}
-    {message && <p className="message">{message}</p>}
-  </section>;
+const barberNavigation = [
+  { id: "barber-workboard", label: "Workboard" },
+  { id: "barber-service", label: "My service" },
+  { id: "barber-schedule", label: "Schedule" }
+];
+
+const adminNavigation = [
+  { id: "admin-overview", label: "Overview" },
+  { id: "admin-salons", label: "Salons" },
+  { id: "admin-people", label: "People" },
+  { id: "admin-operations", label: "Operations" },
+  { id: "admin-billing", label: "Billing" },
+  { id: "admin-support", label: "Support" },
+  { id: "admin-communications", label: "Communications" },
+  { id: "admin-settings", label: "Settings" }
+];
+
+const barberPageIds = new Set(barberNavigation.map((item) => item.id));
+const adminPageIds = new Set(adminNavigation.map((item) => item.id));
+
+function navigationFor(role) {
+  if (role === "customer") return customerNavigation;
+  if (role === "owner") return ownerNavigation;
+  if (role === "staff") return staffNavigation;
+  if (role === "barber") return barberNavigation;
+  if (role === "super_admin") return adminNavigation;
+  return [];
 }
 
-function Field({ label, ...props }) {
-  return <label>{label}<input {...props} /></label>;
-}
-
-function Empty({ text }) {
-  return <div class="empty">{text}</div>;
-}
-
-function Customer({ salons, services, barbers, refresh }) {
-  const [salonId, setSalonId] = useState("");
-  const [serviceId, setServiceId] = useState("");
-  const [barberId, setBarberId] = useState("");
-  const [customer, setCustomer] = useState("");
-  const [message, setMessage] = useState("");
-  const [startAt, setStartAt] = useState("");
-
-  async function bookAppointment(event) {
-    event.preventDefault();
-    setMessage("");
-    try {
-      await request("/api/appointments", {
-        method: "POST",
-        body: JSON.stringify({ customer, salonId, serviceId, barberId: barberId || null, startAt })
-      });
-      setMessage("Appointment request submitted.");
-      refresh();
-    } catch (error) {
-      setMessage(error.message);
-    }
-  }
-
-  async function joinQueue(event) {
-    event.preventDefault();
-    setMessage("");
-    try {
-      await request("/api/visits", {
-        method: "POST",
-        body: JSON.stringify({ type: "walk-in", salonId, serviceId, barberId: barberId || null, customer })
-      });
-      setMessage("Added to the live queue.");
-      refresh();
-    } catch (error) {
-      setMessage(error.message);
-    }
-  }
-
-  return (
-    <section>
-      <div className="hero">
-        <p className="eyebrow">Salon discovery & queue</p>
-        <h1>Find your next cut</h1>
-      </div>
-      {salons.length === 0 ? <Empty text="No salons are available yet." /> :
-        <div className="customer-actions">
-        <form className="card" onSubmit={joinQueue}>
-          <h2>Join walk-in queue</h2>
-          <Field label="Customer name" value={customer} onChange={(e) => setCustomer(e.target.value)} required />
-          <label>Salon<select value={salonId} onChange={(e) => setSalonId(e.target.value)} required>
-            <option value="">Select salon</option>
-            {salons.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-          </select></label>
-          <label>Service<select value={serviceId} onChange={(e) => setServiceId(e.target.value)} required>
-            <option value="">Select service</option>
-            {services.filter((item) => !salonId || item.salonId === salonId).map((item) =>
-              <option key={item.id} value={item.id}>{item.name}</option>)}
-          </select></label>
-          <label>Barber (optional)<select value={barberId} onChange={(e) => setBarberId(e.target.value)}>
-            <option value="">Any available barber</option>
-            {barbers.filter((item) => !salonId || item.salonId === salonId).map((item) =>
-              <option key={item.id} value={item.id}>{item.name}</option>)}
-          </select></label>
-          <button>Join walk-in queue</button>
-          {message && <p className="message">{message}</p>}
-        </form>
-        <form className="card" onSubmit={bookAppointment}>
-          <h2>Book appointment</h2>
-          <Field label="Customer name" value={customer} onChange={(e) => setCustomer(e.target.value)} required />
-          <label>Salon<select value={salonId} onChange={(e) => setSalonId(e.target.value)} required>
-            <option value="">Select salon</option>
-            {salons.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-          </select></label>
-          <label>Service<select value={serviceId} onChange={(e) => setServiceId(e.target.value)} required>
-            <option value="">Select service</option>
-            {services.filter((item) => !salonId || item.salonId === salonId).map((item) =>
-              <option key={item.id} value={item.id}>{item.name}</option>)}
-          </select></label>
-          <Field label="Date and time" type="datetime-local" value={startAt} onChange={(e) => setStartAt(e.target.value)} required />
-          <button>Request appointment</button>
-          {message && <p className="message">{message}</p>}
-        </form>
-        </div>}
-      <div className="grid">
-        {salons.map((salon) => <article className="card salon" key={salon.id}>
-          <h2>{salon.name}</h2><p>{salon.address || "Address not provided"}</p>
-        </article>)}
-      </div>
-    </section>
-  );
-}
-
-function Owner({ salons, services, barbers, refresh }) {
-  const [salon, setSalon] = useState({ name: "", address: "" });
-  const [service, setService] = useState({ salonId: "", name: "", duration: "", price: "" });
-  const [barber, setBarber] = useState({ salonId: "", name: "" });
-
-  async function create(path, body, reset) {
-    await request(path, { method: "POST", body: JSON.stringify(body) });
-    reset();
-    refresh();
-  }
-
-  return <section>
-    <h1>Salon management</h1>
-    <div className="grid">
-      <form className="card" onSubmit={(e) => { e.preventDefault(); create("/api/salons", salon, () => setSalon({ name: "", address: "" })); }}>
-        <h2>Add salon</h2>
-        <Field label="Name" value={salon.name} onChange={(e) => setSalon({ ...salon, name: e.target.value })} required />
-        <Field label="Address" value={salon.address} onChange={(e) => setSalon({ ...salon, address: e.target.value })} />
-        <button>Add salon</button>
-      </form>
-      <form className="card" onSubmit={(e) => { e.preventDefault(); create("/api/services", service, () => setService({ salonId: "", name: "", duration: "", price: "" })); }}>
-        <h2>Add service</h2>
-        <label>Salon<select value={service.salonId} onChange={(e) => setService({ ...service, salonId: e.target.value })} required>
-          <option value="">Select salon</option>{salons.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-        </select></label>
-        <Field label="Name" value={service.name} onChange={(e) => setService({ ...service, name: e.target.value })} required />
-        <Field label="Duration (minutes)" type="number" value={service.duration} onChange={(e) => setService({ ...service, duration: e.target.value })} required />
-        <Field label="Price" type="number" value={service.price} onChange={(e) => setService({ ...service, price: e.target.value })} required />
-        <button>Add service</button>
-      </form>
-      <form className="card" onSubmit={(e) => { e.preventDefault(); create("/api/barbers", barber, () => setBarber({ salonId: "", name: "" })); }}>
-        <h2>Add barber</h2>
-        <label>Salon<select value={barber.salonId} onChange={(e) => setBarber({ ...barber, salonId: e.target.value })} required>
-          <option value="">Select salon</option>{salons.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-        </select></label>
-        <Field label="Name" value={barber.name} onChange={(e) => setBarber({ ...barber, name: e.target.value })} required />
-        <button>Add barber</button>
-      </form>
-    </div>
-  </section>;
-}
-
-function Queue({ visits, refresh }) {
-  async function update(id, status) {
-    await request(`/api/visits/${id}/status`, { method: "PATCH", body: JSON.stringify({ status }) });
-    refresh();
-  }
-  return <section>
-    <h1>Live queue</h1>
-    {visits.length === 0 ? <Empty text="The queue is empty." /> :
-      <div className="list">{visits.map((visit) => <article className="card row" key={visit.id}>
-        <div><strong>{visit.customer}</strong><small>{visit.status}</small></div>
-        <div className="actions">
-          {["waiting", "serving", "completed", "cancelled"].map((status) =>
-            <button className="secondary" key={status} onClick={() => update(visit.id, status)}>{status}</button>)}
-        </div>
-      </article>)}</div>}
-  </section>;
+function roleLabel(role) {
+  return {
+    customer: "Customer",
+    owner: "Salon owner",
+    staff: "Salon staff",
+    barber: "Barber",
+    super_admin: "Super Admin"
+  }[role] || "Account";
 }
 
 function App() {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [data, setData] = useState({ salons: [], services: [], barbers: [], visits: [], appointments: [], reviews: [], payments: [] });
+  const [data, setData] = useState(emptyData);
+  const [dataLoaded, setDataLoaded] = useState(false);
+  const [overview, setOverview] = useState(null);
+  const [page, setPage] = useState("discover");
   const [error, setError] = useState("");
+  const [customerLocale, setCustomerLocale] = useState(() => {
+    try { return localStorage.getItem("trimtime.locale") === "ta" ? "ta" : "en"; }
+    catch { return "en"; }
+  });
+  const refreshPromise = useRef(null);
+  const refreshAgain = useRef(false);
 
   async function refresh() {
+    if (!user) return;
+    if (refreshPromise.current) {
+      refreshAgain.current = true;
+      return refreshPromise.current;
+    }
+
+    const operation = (async () => {
+      do {
+        refreshAgain.current = false;
+        try {
+          if (user.role === "customer") {
+            const [salons, services, barbers, visits, appointments, reviews, payments, notifications, savedSalons, complaints] = await Promise.all([
+              request("/api/salons"),
+              request("/api/services"),
+              request("/api/barbers"),
+              request("/api/visits"),
+              request("/api/appointments"),
+              request("/api/reviews"),
+              request("/api/payments"),
+              request("/api/notifications"),
+              request("/api/me/saved-salons"),
+              request("/api/complaints")
+            ]);
+            setData({ salons, services, barbers, visits, appointments, reviews, payments, notifications, savedSalons, complaints });
+          } else if (user.role === "owner" || user.role === "staff") {
+            const [salons, services, barbers, visits, appointments, payments, reviews, subscriptions, serviceCategories] = await Promise.all([
+              request("/api/me/salons"),
+              request("/api/services"),
+              request("/api/barbers"),
+              request("/api/visits"),
+              request("/api/appointments"),
+              request("/api/payments"),
+              request("/api/reviews"),
+              request("/api/subscriptions"),
+              request("/api/service-categories"),
+            ]);
+            setData({ ...emptyData, salons, services, barbers, visits, appointments, payments, reviews, subscriptions, serviceCategories });
+          } else if (user.role === "barber") {
+            const [salons, services, barbers, visits, appointments, payments, barber, serviceCategories] = await Promise.all([
+              request("/api/me/salons"),
+              request("/api/services"),
+              request("/api/barbers"),
+              request("/api/visits"),
+              request("/api/appointments"),
+              request("/api/payments"),
+              request("/api/me/barber"),
+              request("/api/service-categories"),
+            ]);
+            setData({ ...emptyData, salons, services, barbers, visits, appointments, payments, barber, serviceCategories });
+          } else if (user.role === "super_admin") {
+            const admin = await request("/api/admin/workspace");
+            setOverview(admin.overview);
+            setData({ ...emptyData, admin });
+          }
+          setError("");
+        } catch (requestError) {
+          setError(requestError.message);
+        } finally {
+          setDataLoaded(true);
+        }
+      } while (refreshAgain.current);
+    })();
+
+    refreshPromise.current = operation;
     try {
-      const [salons, services, barbers, visits, appointments, reviews, payments] = await Promise.all([
-        request("/api/salons"), request("/api/services"), request("/api/barbers"), request("/api/visits"),
-        request("/api/appointments"), request("/api/reviews"), request("/api/payments")
-      ]);
-      setData({ salons, services, barbers, visits, appointments, reviews, payments });
-      setError("");
-    } catch (error) {
-      setError(error.message);
+      await operation;
+    } finally {
+      refreshPromise.current = null;
     }
   }
 
   useEffect(() => {
-    fetch(`${API}/api/auth/refresh`, { method: "POST", credentials: "include" })
-      .then(async (response) => {
-        if (!response.ok) return;
-        const session = await response.json();
-        accessToken = session.token;
-        setUser(session.user);
+    let active = true;
+    let loadingTimer;
+    const startedAt = Date.now();
+    refreshSession()
+      .then((session) => {
+        if (active) setUser(session.user);
       })
-      .catch(() => {})
-      .finally(() => setLoading(false));
+      .catch((sessionError) => {
+        const normalSignedOutState = /authentication required|refresh token required|invalid refresh token|refresh session is invalid/i.test(sessionError.message);
+        if (active && !normalSignedOutState) setError(`Could not restore your session: ${sessionError.message}`);
+      })
+      .finally(() => {
+        if (!active) return;
+        const prefersReducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+        const minimumSplashTime = prefersReducedMotion ? 0 : 680;
+        const remainingSplashTime = Math.max(0, minimumSplashTime - (Date.now() - startedAt));
+        loadingTimer = window.setTimeout(() => {
+          if (active) setLoading(false);
+        }, remainingSplashTime);
+      });
+    return () => {
+      active = false;
+      if (loadingTimer) window.clearTimeout(loadingTimer);
+    };
   }, []);
 
   useEffect(() => {
-    if (user) refresh();
+    if (!user) {
+      setData(emptyData);
+      setOverview(null);
+      setDataLoaded(false);
+      return;
+    }
+    const navigation = navigationFor(user.role);
+    setPage(navigation[0]?.id || "account");
+    setDataLoaded(false);
+    void refresh();
   }, [user]);
 
+  useEffect(() => {
+    const shouldPoll = user?.role === "customer" && page === "bookings"
+      || user?.role === "barber" && page === "barber-queue";
+    if (!shouldPoll) return undefined;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refresh();
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [page, user]);
+
+  useEffect(() => {
+    const updateLocale = (event) => {
+      const locale = event.detail === "ta" ? "ta" : "en";
+      setCustomerLocale(locale);
+      document.documentElement.lang = locale;
+    };
+    window.addEventListener("trimtime:locale-changed", updateLocale);
+    document.documentElement.lang = customerLocale;
+    return () => window.removeEventListener("trimtime:locale-changed", updateLocale);
+  }, [customerLocale]);
+
   async function signOut() {
+    setError("");
     try {
       await request("/api/auth/logout", { method: "POST" });
-    } finally {
-      accessToken = null;
+      setAccessToken(null);
       setUser(null);
-      setData({ salons: [], services: [], barbers: [], visits: [], appointments: [], reviews: [], payments: [] });
+      setPage("explore");
+    } catch (logoutError) {
+      setError(`Could not end the server session: ${logoutError.message}`);
     }
   }
 
-  if (loading) return <div className="app"><main><p>Loading session…</p></main></div>;
-  if (!user) return <div className="app"><main><SignIn onSignedIn={setUser} /></main></div>;
+  function signedIn(nextUser, signInError = "") {
+    setError(signInError);
+    setUser(nextUser);
+  }
 
-  const role = user.role === "super_admin" ? "Admin" : user.role[0].toUpperCase() + user.role.slice(1);
+  if (loading) {
+    return (
+      <main className="loading-screen" role="status" aria-live="polite">
+        <div className="splash-lockup">
+          <span className="splash-scissors" aria-hidden="true">✂</span>
+          <strong>Trim<span>Time</span></strong>
+        </div>
+        <p>Preparing your TrimTime workspace…</p>
+      </main>
+    );
+  }
 
-  return <div className="app">
-    <header><strong>TrimTime</strong><nav><span>{role}</span><button onClick={signOut}>Sign out</button></nav></header>
-    <main>
-      {error && <div className="error">API unavailable: {error}. Start the API server.</div>}
-      {role === "Customer" && <Customer {...data} refresh={refresh} />}
-      {role === "Owner" && <Owner {...data} refresh={refresh} />}
-      {(role === "Barber" || role === "Staff") && <Queue visits={data.visits} refresh={refresh} />}
-      {role === "Admin" && <section><h1>Platform overview</h1><div className="stats">
-        {Object.entries({ salons: data.salons.length, services: data.services.length, barbers: data.barbers.length, visits: data.visits.length, appointments: data.appointments.length, reviews: data.reviews.length, payments: data.payments.length }).map(([key, value]) =>
-          <article className="card" key={key}><strong>{value}</strong><span>{key}</span></article>)}
-      </div></section>}
-    </main>
-  </div>;
+  if (!user) {
+    return <div className="app-shell signed-out"><Feedback error={error} /><SignIn onSignedIn={signedIn} /></div>;
+  }
+
+  const navigation = navigationFor(user.role);
+  const currentPage = user.role === "customer"
+    ? customerPageIds.has(page) ? page : customerNavigation[0].id
+    : user.role === "owner"
+      ? ownerPageIds.has(page) ? page : ownerNavigation[0].id
+      : user.role === "barber"
+        ? barberPageIds.has(page) ? page : barberNavigation[0].id
+        : user.role === "super_admin"
+          ? adminPageIds.has(page) ? page : adminNavigation[0].id
+          : navigation.some((item) => item.id === page) ? page : navigation[0]?.id;
+  const activeNavigationPage = user.role === "customer"
+    ? customerPrimaryPage(currentPage)
+    : user.role === "owner" ? ownerPrimaryPage(currentPage) : currentPage;
+  const initial = (user.displayName || user.name || "T").trim().slice(0, 1).toUpperCase();
+  let workspace;
+
+  if (user.role === "customer") {
+    workspace = <CustomerWorkspace page={currentPage} data={data} user={user} refresh={refresh} setPage={setPage} signOut={signOut} dataLoading={!dataLoaded} />;
+  } else if (user.role === "owner" || user.role === "staff") {
+    workspace = <OwnerWorkspace page={currentPage} data={data} user={user} refresh={refresh} setPage={setPage} dataLoading={!dataLoaded} />;
+  } else if (user.role === "barber") {
+    workspace = <BarberWorkspace page={currentPage} data={data} user={user} refresh={refresh} setPage={setPage} dataLoading={!dataLoaded} />;
+  } else if (user.role === "super_admin") {
+    workspace = <AdminWorkspace page={currentPage} overview={overview} data={data.admin} refresh={refresh} setPage={setPage} dataLoading={!dataLoaded} />;
+  } else {
+    workspace = <section className="workspace"><h1>Role not supported</h1><p>Contact your administrator to review this account.</p></section>;
+  }
+
+  return (
+    <CustomerLanguage.Provider value={customerLocale}>
+    <div className={`app-shell${user.role === "customer" && ["explore", "book", "qr"].includes(currentPage) ? " customer-explore-shell" : ""}${user.role === "customer" && currentPage === "book" ? " customer-booking-shell" : ""}${user.role === "customer" && currentPage === "bookings" ? " customer-bookings-shell" : ""}`}>
+      <aside className="sidebar">
+        <button className="brand-lockup brand-button" onClick={() => setPage(navigation[0]?.id || "profile")} aria-label="TrimTime home">
+          <span className="brand-mark">T</span><span>TrimTime</span>
+        </button>
+        <div className="sidebar-section-label">Workspace</div>
+        <nav className="side-nav" aria-label="Main navigation">
+          {navigation.map((item, index) => (
+            <button
+              className={`side-link ${activeNavigationPage === item.id ? "active" : ""}`}
+              key={item.id}
+              onClick={() => setPage(item.id)}
+              aria-current={activeNavigationPage === item.id ? "page" : undefined}
+            >
+              <span className="nav-index">{user.role === "customer" ? <NavigationIcon id={item.id} /> : String(index + 1).padStart(2, "0")}</span>
+              <span>{user.role === "customer" ? translate(customerLocale, item.label) : item.label}</span>
+            </button>
+          ))}
+        </nav>
+        <div className="sidebar-footer">
+          <div className="user-chip"><span className="avatar">{initial}</span><span><strong>{roleLabel(user.role)}</strong><small>{user.phone || "Signed in"}</small></span></div>
+          <button className="signout-button" onClick={signOut}>Sign out</button>
+        </div>
+      </aside>
+      <div className="main-column">
+        <header className="topbar">
+          <div className="mobile-brand"><span className="brand-mark">T</span><strong>TrimTime</strong></div>
+          <div className="topbar-context"><span className="status-dot" /> Connected workspace</div>
+          <div className="topbar-actions"><span>{roleLabel(user.role)}</span><button className="mobile-signout" onClick={signOut}>Sign out</button></div>
+        </header>
+        {error && <div className="global-error" role="alert"><Feedback error={error} /><button onClick={() => setError("")} aria-label="Dismiss error">×</button></div>}
+        <main className="main-content">
+          {workspace}
+        </main>
+        <nav className={`mobile-nav ${user.role === "customer" ? "customer-bottom-nav" : ""}`} aria-label="Mobile navigation">
+          {navigation.map((item, index) => (
+            <button
+              className={activeNavigationPage === item.id ? "active" : ""}
+              key={item.id}
+              onClick={() => setPage(item.id)}
+              aria-current={activeNavigationPage === item.id ? "page" : undefined}
+            >
+              <span>{user.role === "customer" ? <NavigationIcon id={item.id} /> : String(index + 1).padStart(2, "0")}</span>{user.role === "customer" ? translate(customerLocale, item.label) : item.label}
+            </button>
+          ))}
+        </nav>
+      </div>
+    </div>
+    </CustomerLanguage.Provider>
+  );
 }
 
 createRoot(document.getElementById("root")).render(<App />);

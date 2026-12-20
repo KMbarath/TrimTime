@@ -19,6 +19,204 @@ export function createRepositories(databaseUrl, options = {}) {
     }
   }
 
+  async function requireBranchOwner(client, salonId, actorId, branchId = null, { create = false } = {}) {
+    const membership = await client.query(
+      `SELECT branch_id FROM salon_members
+       WHERE salon_id=$1 AND user_id=$2 AND role='owner'
+       ${create ? "AND branch_id IS NULL" : ""}
+       FOR SHARE`,
+      [salonId, actorId],
+    );
+    if (!membership.rowCount || (membership.rows[0].branch_id && membership.rows[0].branch_id !== branchId)) {
+      const error = new Error("Forbidden for branch");
+      error.status = 403;
+      throw error;
+    }
+  }
+
+  async function availableAppointmentSlots(executor, {
+    salonId, branchId = null, serviceIds, barberId = null, date, excludeAppointmentId = null,
+  }) {
+    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    const parsedDate = new Date(`${date || ""}T00:00:00.000Z`);
+    if (!uuidPattern.test(salonId) || !Array.isArray(serviceIds) || serviceIds.length === 0
+      || serviceIds.some((id) => !uuidPattern.test(id)) || !/^\d{4}-\d{2}-\d{2}$/.test(date || "")
+      || Number.isNaN(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== date) {
+      const error = new Error("salonId, serviceIds and a valid date are required");
+      error.status = 400;
+      throw error;
+    }
+    if (new Set(serviceIds).size !== serviceIds.length) {
+      const error = new Error("Duplicate services are not allowed");
+      error.status = 400;
+      throw error;
+    }
+
+    const services = await executor.query(
+      "SELECT id,duration_minutes,branch_id FROM services WHERE salon_id=$1 AND id=ANY($2::uuid[]) AND active=true",
+      [salonId, serviceIds],
+    );
+    if (services.rowCount !== serviceIds.length) {
+      const error = new Error("Service not found or inactive in salon");
+      error.status = 400;
+      throw error;
+    }
+    const serviceBranches = [...new Set(services.rows.map((service) => service.branch_id).filter(Boolean))];
+    if (serviceBranches.length > 1 || (serviceBranches.length && services.rows.some((service) => !service.branch_id))) {
+      const error = new Error("Services span multiple branches");
+      error.status = 400;
+      throw error;
+    }
+    if (branchId && serviceBranches.length && serviceBranches[0] !== branchId) {
+      const error = new Error("Service is not available at this branch");
+      error.status = 400;
+      throw error;
+    }
+    const effectiveBranchId = branchId || serviceBranches[0] || null;
+    if (effectiveBranchId && !uuidPattern.test(effectiveBranchId)) {
+      const error = new Error("Invalid branch");
+      error.status = 400;
+      throw error;
+    }
+    if (barberId && !uuidPattern.test(barberId)) {
+      const error = new Error("Invalid barber");
+      error.status = 400;
+      throw error;
+    }
+    const context = await executor.query(
+      `SELECT CASE WHEN $2::uuid IS NULL THEN salon.timezone
+                   WHEN branch.id IS NOT NULL THEN branch.timezone
+                   ELSE NULL END AS timezone
+       FROM salons salon
+       LEFT JOIN salon_branches branch ON branch.id=$2 AND branch.salon_id=salon.id
+       WHERE salon.id=$1`,
+      [salonId, effectiveBranchId],
+    );
+    if (!context.rowCount || (effectiveBranchId && !context.rows[0].timezone)) {
+      const error = new Error("Salon or branch not found");
+      error.status = 404;
+      throw error;
+    }
+    const durationMinutes = services.rows.reduce((total, service) => total + Number(service.duration_minutes), 0);
+    const result = await executor.query(
+      `WITH request AS (
+         SELECT $1::uuid AS salon_id,$2::uuid AS branch_id,$3::date AS booking_date,
+                $4::uuid[] AS service_ids,$5::integer AS duration_minutes,$6::uuid AS barber_id,
+                $7::text AS timezone,$8::uuid AS exclude_appointment_id
+       ),
+      operating_hours AS (
+        SELECT request.salon_id,request.branch_id,hours.opens_at,hours.closes_at
+        FROM request
+        JOIN salon_working_hours hours
+          ON hours.salon_id=request.salon_id
+         AND hours.weekday=EXTRACT(DOW FROM request.booking_date)::integer
+        WHERE hours.branch_id IS NOT DISTINCT FROM request.branch_id
+           OR (hours.branch_id IS NULL AND request.branch_id IS NOT NULL AND NOT EXISTS (
+             SELECT 1 FROM salon_working_hours branch_hours
+             WHERE branch_hours.salon_id=request.salon_id
+               AND branch_hours.branch_id=request.branch_id
+           ))
+        UNION ALL
+        SELECT request.salon_id,request.branch_id,time '00:00',time '23:59'
+        FROM request
+        WHERE NOT EXISTS (
+          SELECT 1 FROM salon_working_hours hours
+          WHERE hours.salon_id=request.salon_id
+            AND (
+              hours.branch_id IS NOT DISTINCT FROM request.branch_id
+              OR (hours.branch_id IS NULL AND request.branch_id IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM salon_working_hours branch_hours
+                WHERE branch_hours.salon_id=request.salon_id
+                  AND branch_hours.branch_id=request.branch_id
+              ))
+            )
+        )
+      ),
+       candidates AS (
+         SELECT barber.id AS barber_id,barber.name AS barber_name,
+               (request.booking_date+GREATEST(sched.starts_at,operating_hours.opens_at)) AT TIME ZONE request.timezone AS opens_at,
+               (request.booking_date+LEAST(sched.ends_at,operating_hours.closes_at)) AT TIME ZONE request.timezone AS closes_at,
+                request.duration_minutes,request.service_ids
+         FROM request
+        JOIN operating_hours ON true
+         JOIN barbers barber ON barber.salon_id=request.salon_id AND barber.active=true
+         JOIN barber_schedules sched ON sched.barber_id=barber.id
+         WHERE sched.weekday=EXTRACT(DOW FROM request.booking_date)::integer
+           AND (request.branch_id IS NULL OR barber.branch_id IS NULL OR barber.branch_id=request.branch_id)
+           AND (request.barber_id IS NULL OR barber.id=request.barber_id)
+           AND (
+             NOT EXISTS (SELECT 1 FROM barber_services skill WHERE skill.barber_id=barber.id)
+             OR NOT EXISTS (
+               SELECT 1 FROM unnest(request.service_ids) wanted(service_id)
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM barber_services skill
+                 WHERE skill.barber_id=barber.id AND skill.service_id=wanted.service_id
+               )
+             )
+           )
+       ),
+       slots AS (
+         SELECT candidate.*,
+                slot.start_at,
+                slot.start_at+candidate.duration_minutes*interval '1 minute' AS end_at
+         FROM candidates candidate
+         CROSS JOIN LATERAL generate_series(
+           candidate.opens_at,
+           candidate.closes_at-candidate.duration_minutes*interval '1 minute',
+           interval '15 minutes'
+         ) AS slot(start_at)
+       )
+       SELECT slots.barber_id,slots.barber_name,slots.start_at,slots.end_at,slots.duration_minutes
+       FROM slots
+       WHERE slots.start_at>=now()
+         AND NOT EXISTS (
+           SELECT 1 FROM appointments appointment
+           WHERE appointment.id IS DISTINCT FROM (SELECT exclude_appointment_id FROM request)
+             AND appointment.barber_id=slots.barber_id
+             AND appointment.status NOT IN ('cancelled','no_show','completed')
+             AND appointment.starts_at<slots.end_at
+             AND COALESCE(appointment.ends_at,appointment.starts_at+interval '30 minutes')>slots.start_at
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM visits visit
+           WHERE visit.assigned_barber_id=slots.barber_id
+             AND visit.status IN ('assigned','serving','paused')
+             AND COALESCE(visit.started_at,visit.appointment_at,visit.created_at)<slots.end_at
+             AND COALESCE(visit.started_at,visit.appointment_at,visit.created_at)
+                 +(COALESCE((SELECT SUM(service.duration_minutes)
+                             FROM visit_services link
+                             JOIN services service ON service.id=link.service_id
+                             WHERE link.visit_id=visit.id),30)
+                   +visit.duration_extension_minutes)*interval '1 minute'>slots.start_at
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM barber_breaks period
+           WHERE period.barber_id=slots.barber_id
+             AND period.starts_at<slots.end_at AND period.ends_at>slots.start_at
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM barber_leaves period
+           WHERE period.barber_id=slots.barber_id
+             AND period.starts_at<slots.end_at AND period.ends_at>slots.start_at
+         )
+       ORDER BY slots.start_at,slots.barber_name`,
+      [salonId, effectiveBranchId, date, serviceIds, durationMinutes, barberId, context.rows[0].timezone, excludeAppointmentId],
+    );
+    return {
+      salonId,
+      branchId: effectiveBranchId,
+      date,
+      durationMinutes,
+      slots: result.rows.map((slot) => ({
+        barberId: slot.barber_id,
+        barberName: slot.barber_name,
+        startAt: new Date(slot.start_at).toISOString(),
+        endAt: new Date(slot.end_at).toISOString(),
+        durationMinutes: Number(slot.duration_minutes),
+      })),
+    };
+  }
+
   return {
     pool,
     transaction,
@@ -38,8 +236,166 @@ export function createRepositories(databaseUrl, options = {}) {
          ON CONFLICT(id) DO NOTHING RETURNING *`,
         [record.id || "",record.name,record.address || null,record.timezone || "Asia/Kolkata",record.status || "active",record.createdAt || null]),
     },
+    savedSalons: {
+      listByUser: (userId) => pool.query(
+        `SELECT s.*, saved.created_at AS saved_at
+         FROM saved_salons saved
+         JOIN salons s ON s.id=saved.salon_id
+         WHERE saved.user_id=$1
+         ORDER BY saved.created_at DESC`,
+        [userId],
+      ),
+      saveForUser: (userId, salonId) => transaction(async (client) => {
+        const salon = await client.query("SELECT id FROM salons WHERE id=$1 FOR KEY SHARE", [salonId]);
+        if (!salon.rowCount) {
+          const error = new Error("Salon not found");
+          error.status = 404;
+          throw error;
+        }
+        await client.query(
+          "INSERT INTO saved_salons(user_id,salon_id) VALUES($1,$2) ON CONFLICT(user_id,salon_id) DO NOTHING",
+          [userId, salonId],
+        );
+      }),
+      removeForUser: (userId, salonId) => pool.query(
+        "DELETE FROM saved_salons WHERE user_id=$1 AND salon_id=$2",
+        [userId, salonId],
+      ),
+    },
     branches: {
       listBySalon: (salonId) => pool.query("SELECT * FROM salon_branches WHERE salon_id=$1 ORDER BY name", [salonId]),
+    },
+    discovery: {
+      list: () => pool.query(
+        `SELECT s.id::text AS "salonId",
+                b.id::text AS "branchId",
+                s.name,
+                COALESCE(b.name,s.name) AS "branchName",
+                COALESCE(b.address,s.address) AS address,
+                COALESCE(b.locality,s.locality) AS locality,
+                COALESCE(b.city,s.city) AS city,
+                COALESCE(b.pin_code,s.pin_code) AS "pinCode",
+                COALESCE(b.timezone,s.timezone) AS timezone,
+                COALESCE(b.latitude,s.latitude) AS latitude,
+                COALESCE(b.longitude,s.longitude) AS longitude,
+                COALESCE(b.image_url,s.image_url) AS "imageUrl",
+                COALESCE((
+                  SELECT jsonb_agg(jsonb_build_object(
+                    'id',service.id::text,
+                    'name',service.name,
+                    'price',service.price_inr,
+                    'duration',service.duration_minutes,
+                    'categoryName',category.name
+                  ) ORDER BY service.name)
+                  FROM services service
+                  LEFT JOIN service_categories category ON category.id=service.category_id
+                  WHERE service.salon_id=s.id AND service.active=true
+                    AND (service.branch_id IS NULL OR service.branch_id=b.id)
+                ),'[]'::jsonb) AS services,
+                (
+                  SELECT MIN(service.price_inr)
+                  FROM services service
+                  WHERE service.salon_id=s.id AND service.active=true
+                    AND (service.branch_id IS NULL OR service.branch_id=b.id)
+                ) AS "minimumPrice",
+                (
+                  SELECT MAX(service.price_inr)
+                  FROM services service
+                  WHERE service.salon_id=s.id AND service.active=true
+                    AND (service.branch_id IS NULL OR service.branch_id=b.id)
+                ) AS "maximumPrice",
+                (
+                  SELECT ROUND(AVG(review.rating)::numeric,1)
+                  FROM reviews review
+                  LEFT JOIN visits reviewed_visit ON reviewed_visit.id=review.visit_id
+                  WHERE review.salon_id=s.id AND review.verified=true
+                    AND (b.id IS NULL OR reviewed_visit.branch_id=b.id)
+                ) AS rating,
+                (
+                  SELECT COUNT(*)::integer
+                  FROM reviews review
+                  LEFT JOIN visits reviewed_visit ON reviewed_visit.id=review.visit_id
+                  WHERE review.salon_id=s.id AND review.verified=true
+                    AND (b.id IS NULL OR reviewed_visit.branch_id=b.id)
+                ) AS "verifiedReviewCount",
+                (
+                  SELECT CASE WHEN COUNT(*)=0 THEN NULL::boolean
+                    ELSE BOOL_OR(hours.opens_at <= local_clock.current_time
+                      AND hours.closes_at > local_clock.current_time)
+                    END
+                  FROM salon_working_hours hours
+                  CROSS JOIN LATERAL (
+                    SELECT (now() AT TIME ZONE COALESCE(b.timezone,s.timezone))::time AS current_time,
+                           EXTRACT(DOW FROM now() AT TIME ZONE COALESCE(b.timezone,s.timezone))::integer AS current_weekday
+                  ) local_clock
+                  WHERE hours.salon_id=s.id
+                    AND hours.weekday=local_clock.current_weekday
+                    AND (
+                      hours.branch_id=b.id
+                      OR (hours.branch_id IS NULL AND NOT EXISTS (
+                        SELECT 1 FROM salon_working_hours branch_hours
+                        WHERE branch_hours.salon_id=s.id AND branch_hours.branch_id=b.id
+                      ))
+                    )
+                ) AS "isOpen",
+                (
+                  SELECT COUNT(*)::integer
+                  FROM barbers barber
+                  WHERE barber.salon_id=s.id AND barber.active=true
+                    AND (b.id IS NULL OR barber.branch_id IS NULL OR barber.branch_id=b.id)
+                    AND EXISTS (
+                      SELECT 1 FROM barber_schedules schedule
+                      WHERE schedule.barber_id=barber.id
+                        AND schedule.weekday=EXTRACT(DOW FROM now() AT TIME ZONE COALESCE(b.timezone,s.timezone))::integer
+                        AND schedule.starts_at <= (now() AT TIME ZONE COALESCE(b.timezone,s.timezone))::time
+                        AND schedule.ends_at > (now() AT TIME ZONE COALESCE(b.timezone,s.timezone))::time
+                    )
+                    AND NOT EXISTS (
+                      SELECT 1 FROM barber_breaks break_period
+                      WHERE break_period.barber_id=barber.id AND break_period.starts_at<=now() AND break_period.ends_at>now()
+                    )
+                    AND NOT EXISTS (
+                      SELECT 1 FROM barber_leaves leave_period
+                      WHERE leave_period.barber_id=barber.id AND leave_period.starts_at<=now() AND leave_period.ends_at>now()
+                    )
+                    AND NOT EXISTS (
+                      SELECT 1 FROM visits active_visit
+                      WHERE active_visit.assigned_barber_id=barber.id
+                        AND active_visit.status IN ('assigned','serving','paused')
+                    )
+                ) AS "availableBarberCount",
+                (
+                  SELECT CASE WHEN COUNT(*)=0 THEN 0
+                    ELSE CEIL(
+                      SUM(GREATEST(
+                        0,
+                        COALESCE(service_time.minutes,30)+visit.duration_extension_minutes
+                        - CASE WHEN visit.status IN ('serving','paused') AND visit.started_at IS NOT NULL
+                          THEN GREATEST(0,EXTRACT(EPOCH FROM (now()-visit.started_at))/60)
+                          ELSE 0 END
+                      )) / GREATEST((
+                        SELECT COUNT(*) FROM barbers active_barber
+                        WHERE active_barber.salon_id=s.id AND active_barber.active=true
+                          AND (b.id IS NULL OR active_barber.branch_id IS NULL OR active_barber.branch_id=b.id)
+                      ),1)::numeric
+                    )::integer
+                    END
+                  FROM queue_entries queue
+                  JOIN visits visit ON visit.id=queue.visit_id
+                  LEFT JOIN LATERAL (
+                    SELECT SUM(service.duration_minutes)::integer AS minutes
+                    FROM visit_services visit_service
+                    JOIN services service ON service.id=visit_service.service_id
+                    WHERE visit_service.visit_id=visit.id
+                  ) service_time ON true
+                  WHERE visit.salon_id=s.id AND (b.id IS NULL OR visit.branch_id=b.id)
+                    AND visit.status IN ('checked_in','waiting','assigned','serving','paused')
+                ) AS "waitMinutes"
+         FROM salons s
+         LEFT JOIN salon_branches b ON b.salon_id=s.id
+         WHERE s.status='active'
+         ORDER BY s.name,COALESCE(b.name,s.name)`,
+      ),
     },
     services: {
       listBySalon: (salonId) => pool.query("SELECT * FROM services WHERE salon_id=$1 ORDER BY name", [salonId]),
@@ -49,6 +405,44 @@ export function createRepositories(databaseUrl, options = {}) {
         WHERE $3::uuid IS NULL OR EXISTS(SELECT 1 FROM salon_branches WHERE id=$3 AND salon_id=$2)
         ON CONFLICT(id) DO NOTHING RETURNING *`,
         [record.id || "",record.salonId,record.branchId||null,record.categoryId||null,record.name,Number(record.duration || record.durationMinutes || 30),Number(record.price || record.priceInr || 0)]),
+      update: (serviceId,updates,actorId) => transaction(async (client) => {
+        const service=await client.query("SELECT salon_id FROM services WHERE id=$1 FOR UPDATE",[serviceId]);
+        if (!service.rowCount) { const error=new Error("Service not found"); error.status=404; throw error; }
+        const salonId=service.rows[0].salon_id;
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",[`salon:${salonId}:queue`]);
+        if (updates.durationMinutes!==undefined) {
+          const futureBookings=await client.query(
+            `SELECT id FROM appointments
+             WHERE $1::uuid=ANY(service_ids)
+               AND starts_at>=now()
+               AND status NOT IN ('cancelled','no_show','completed')
+             LIMIT 1`,
+            [serviceId],
+          );
+          if (futureBookings.rowCount) {
+            const error=new Error("Service duration cannot change while it is used by a future appointment");
+            error.status=409;
+            throw error;
+          }
+        }
+        const result=await client.query(
+          `UPDATE services SET
+             name=COALESCE($2,name),
+             duration_minutes=COALESCE($3,duration_minutes),
+             price_inr=COALESCE($4,price_inr),
+             active=COALESCE($5,active),
+             category_id=CASE WHEN $6 THEN $7::uuid ELSE category_id END,
+             updated_at=now()
+           WHERE id=$1 RETURNING *`,
+          [serviceId,updates.name??null,updates.durationMinutes??null,updates.priceInr??null,updates.active??null,
+            Object.hasOwn(updates,"categoryId"),updates.categoryId??null],
+        );
+        await client.query(
+          "INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'service_updated','service',$3,$4)",
+          [salonId,actorId,serviceId,{changedFields:Object.keys(updates)}],
+        );
+        return result;
+      }),
     },
     barbers: {
       listBySalon: (salonId) => pool.query("SELECT * FROM barbers WHERE salon_id=$1 ORDER BY name", [salonId]),
@@ -64,17 +458,168 @@ export function createRepositories(databaseUrl, options = {}) {
       listBarber: (barberId) => pool.query("SELECT * FROM barber_schedules WHERE barber_id=$1 ORDER BY weekday,starts_at", [barberId]),
       breaks: (barberId) => pool.query("SELECT * FROM barber_breaks WHERE barber_id=$1", [barberId]),
       leaves: (barberId) => pool.query("SELECT * FROM barber_leaves WHERE barber_id=$1", [barberId]),
-      addLeave: (barberId,period) => pool.query("INSERT INTO barber_leaves(barber_id,starts_at,ends_at,reason) VALUES($1,$2,$3,$4) RETURNING *",
-        [barberId,period.start,period.end,period.reason||null]),
+      replaceWeekly: (barberId,periods,actorId=null) => transaction(async (client) => {
+        const barber=await client.query("SELECT salon_id,branch_id FROM barbers WHERE id=$1 FOR UPDATE",[barberId]);
+        if (!barber.rowCount) { const error=new Error("Barber not found"); error.status=404; throw error; }
+        const {salon_id:salonId,branch_id:branchId}=barber.rows[0];
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",[`salon:${salonId}:queue`]);
+        const conflicts=await client.query(
+          `WITH requested AS (
+             SELECT (entry->>'weekday')::integer AS weekday,
+                    (entry->>'startsAt')::time AS starts_at,
+                    (entry->>'endsAt')::time AS ends_at
+             FROM jsonb_array_elements($2::jsonb) entry
+           )
+           SELECT appointment.id
+           FROM appointments appointment
+           JOIN salons salon ON salon.id=appointment.salon_id
+           LEFT JOIN salon_branches branch ON branch.id=$3
+           WHERE appointment.barber_id=$1
+             AND appointment.status NOT IN ('cancelled','no_show','completed')
+             AND appointment.starts_at>=now()
+             AND NOT EXISTS(
+               SELECT 1 FROM requested period
+               WHERE period.weekday=EXTRACT(DOW FROM (appointment.starts_at AT TIME ZONE COALESCE(branch.timezone,salon.timezone)))::integer
+                 AND period.starts_at<=(appointment.starts_at AT TIME ZONE COALESCE(branch.timezone,salon.timezone))::time
+                 AND period.ends_at>=(COALESCE(appointment.ends_at,appointment.starts_at+interval '30 minutes') AT TIME ZONE COALESCE(branch.timezone,salon.timezone))::time
+                 AND (appointment.starts_at AT TIME ZONE COALESCE(branch.timezone,salon.timezone))::date
+                     =(COALESCE(appointment.ends_at,appointment.starts_at+interval '30 minutes') AT TIME ZONE COALESCE(branch.timezone,salon.timezone))::date
+             )
+           LIMIT 1`,
+          [barberId,JSON.stringify(periods),branchId],
+        );
+        if (conflicts.rowCount) { const error=new Error("Schedule change conflicts with a future appointment"); error.status=409; throw error; }
+        await client.query("DELETE FROM barber_schedules WHERE barber_id=$1",[barberId]);
+        for (const period of periods) {
+          await client.query(
+            "INSERT INTO barber_schedules(barber_id,weekday,starts_at,ends_at) VALUES($1,$2,$3,$4)",
+            [barberId,period.weekday,period.startsAt,period.endsAt],
+          );
+        }
+        await client.query(
+          "INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'barber_schedule_updated','barber',$3,$4)",
+          [salonId,actorId,barberId,{periodCount:periods.length}],
+        );
+        return (await client.query("SELECT * FROM barber_schedules WHERE barber_id=$1 ORDER BY weekday,starts_at",[barberId]));
+      }),
+      addLeave: (barberId,period,actorId=null) => transaction(async (client) => {
+        const barber=await client.query("SELECT salon_id FROM barbers WHERE id=$1 FOR UPDATE",[barberId]);
+        if (!barber.rowCount) { const error=new Error("Barber not found"); error.status=404; throw error; }
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",[`salon:${barber.rows[0].salon_id}:queue`]);
+        const result=await client.query("INSERT INTO barber_leaves(barber_id,starts_at,ends_at,reason) VALUES($1,$2,$3,$4) RETURNING *",
+          [barberId,period.start,period.end,period.reason||null]);
+        await client.query(
+          "INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'barber_unavailability_added','barber',$3,$4)",
+          [barber.rows[0].salon_id,actorId,barberId,{start:period.start,end:period.end,reason:period.reason||null}],
+        );
+        return result;
+      }),
     },
     salonPolicies: {
       get: (salonId) => pool.query("SELECT policy FROM salon_policies WHERE salon_id=$1",[salonId]),
       set: (salonId,policy) => pool.query("INSERT INTO salon_policies(salon_id,policy) VALUES($1,$2) ON CONFLICT(salon_id) DO UPDATE SET policy=EXCLUDED.policy,updated_at=now() RETURNING policy",
         [salonId,policy]),
     },
+    branches: {
+      listBySalon: (salonId, branchId = null) => pool.query(
+        `SELECT * FROM salon_branches
+         WHERE salon_id=$1 AND ($2::uuid IS NULL OR id=$2)
+         ORDER BY name`,
+        [salonId, branchId],
+      ),
+      create: (salonId, branch, actorId) => transaction(async (client) => {
+        await requireBranchOwner(client, salonId, actorId, null, { create: true });
+        const salon = await client.query("SELECT id FROM salons WHERE id=$1 FOR UPDATE", [salonId]);
+        if (!salon.rowCount) {
+          const error = new Error("Salon not found");
+          error.status = 404;
+          throw error;
+        }
+        const created = await client.query(
+          `INSERT INTO salon_branches(
+             id,salon_id,name,address,timezone,latitude,longitude,locality,city,pin_code
+           ) VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+          [salonId, branch.name, branch.address || null, branch.timezone,
+            branch.latitude ?? null, branch.longitude ?? null, branch.locality || null,
+            branch.city || null, branch.pinCode || null],
+        );
+        await client.query(
+          `INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details)
+           VALUES(gen_random_uuid(),$1,$2,'salon_branch_created','branch',$3,$4)`,
+          [salonId, actorId, created.rows[0].id, { name: branch.name }],
+        );
+        return created;
+      }),
+      update: (salonId, branchId, updates, actorId) => transaction(async (client) => {
+        await requireBranchOwner(client, salonId, actorId, branchId);
+        const updated = await client.query(
+          `UPDATE salon_branches
+           SET name=COALESCE($1,name),address=CASE WHEN $2 THEN $3 ELSE address END,
+               latitude=CASE WHEN $4 THEN $5 ELSE latitude END,
+               longitude=CASE WHEN $4 THEN $6 ELSE longitude END,
+               locality=CASE WHEN $7 THEN $8 ELSE locality END,
+               city=CASE WHEN $9 THEN $10 ELSE city END,
+               pin_code=CASE WHEN $11 THEN $12 ELSE pin_code END,
+               updated_at=now()
+           WHERE id=$13 AND salon_id=$14
+           RETURNING *`,
+          [updates.name || null, Object.hasOwn(updates, "address"), updates.address,
+            Object.hasOwn(updates, "latitude"), updates.latitude, updates.longitude,
+            Object.hasOwn(updates, "locality"), updates.locality,
+            Object.hasOwn(updates, "city"), updates.city,
+            Object.hasOwn(updates, "pinCode"), updates.pinCode, branchId, salonId],
+        );
+        if (!updated.rowCount) {
+          const error = new Error("Branch not found");
+          error.status = 404;
+          throw error;
+        }
+        await client.query(
+          `INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details)
+           VALUES(gen_random_uuid(),$1,$2,'salon_branch_updated','branch',$3,$4)`,
+          [salonId, actorId, branchId, { changedFields: Object.keys(updates) }],
+        );
+        return updated;
+      }),
+      listHours: (salonId, branchId) => pool.query(
+        `SELECT weekday,opens_at,closes_at FROM salon_working_hours
+         WHERE salon_id=$1 AND branch_id=$2 ORDER BY weekday,opens_at`,
+        [salonId, branchId],
+      ),
+      replaceHours: (salonId, branchId, periods, actorId) => transaction(async (client) => {
+        await requireBranchOwner(client, salonId, actorId, branchId);
+        const branch = await client.query(
+          "SELECT id FROM salon_branches WHERE id=$1 AND salon_id=$2 FOR UPDATE",
+          [branchId, salonId],
+        );
+        if (!branch.rowCount) {
+          const error = new Error("Branch not found");
+          error.status = 404;
+          throw error;
+        }
+        await client.query(
+          "DELETE FROM salon_working_hours WHERE salon_id=$1 AND branch_id=$2",
+          [salonId, branchId],
+        );
+        for (const period of periods) {
+          await client.query(
+            `INSERT INTO salon_working_hours(id,salon_id,branch_id,weekday,opens_at,closes_at)
+             VALUES(gen_random_uuid(),$1,$2,$3,$4::time,$5::time)`,
+            [salonId, branchId, period.weekday, period.opensAt, period.closesAt],
+          );
+        }
+        await client.query(
+          `INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details)
+           VALUES(gen_random_uuid(),$1,$2,'salon_branch_hours_updated','branch',$3,$4)`,
+          [salonId, actorId, branchId, { intervalCount: periods.length }],
+        );
+        return periods;
+      }),
+    },
     appointments: {
       listBySalon: (salonId) => pool.query("SELECT * FROM appointments WHERE salon_id=$1 ORDER BY starts_at", [salonId]),
       find: (id) => pool.query("SELECT * FROM appointments WHERE id=$1", [id]),
+      availableSlots: (options) => availableAppointmentSlots(pool, options),
       create: (record) => transaction(async (client) => {
         const salon = await client.query("SELECT id FROM salons WHERE id=$1", [record.salonId]);
         if (!salon.rowCount) { const error = new Error("Salon not found"); error.status=404; throw error; }
@@ -82,45 +627,68 @@ export function createRepositories(databaseUrl, options = {}) {
         const start = record.startAt || record.startsAt;
         if (!start || Number.isNaN(new Date(start).getTime())) { const error=new Error("Valid start time is required"); error.status=400; throw error; }
         const serviceIds=record.serviceIds || (record.serviceId ? [record.serviceId] : []);
-        if (serviceIds.some((serviceId)=>typeof serviceId!=="string")) { const error=new Error("Invalid service id"); error.status=400; throw error; }
+        if (!serviceIds.length || serviceIds.some((serviceId)=>typeof serviceId!=="string") || new Set(serviceIds).size !== serviceIds.length) {
+          const error=new Error("One or more unique service ids are required"); error.status=400; throw error;
+        }
         await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",[`salon:${record.salonId}:queue`]);
         let duration=0;
-        let branchId=null;
+        let branchId=record.branchId||null;
         if (serviceIds.length) {
-          const services=await client.query("SELECT id,duration_minutes,branch_id FROM services WHERE salon_id=$1 AND id=ANY($2::uuid[])",[record.salonId,serviceIds]);
+          const services=await client.query("SELECT id,duration_minutes,branch_id FROM services WHERE salon_id=$1 AND active=true AND id=ANY($2::uuid[])",[record.salonId,serviceIds]);
           if (services.rowCount!==new Set(serviceIds).size) { const error=new Error("Invalid service for salon"); error.status=400; throw error; }
           duration=services.rows.reduce((sum,item)=>sum+item.duration_minutes,0);
           const branches=[...new Set(services.rows.map((item)=>item.branch_id).filter(Boolean))];
           if (branches.length>1 || (branches.length && services.rows.some((item)=>!item.branch_id))) { const error=new Error("Services span multiple branches"); error.status=400; throw error; }
-          branchId=branches[0]||null;
+          if (branchId && branches.length && branchId!==branches[0]) { const error=new Error("Service is not available at this branch"); error.status=400; throw error; }
+          branchId=branchId||branches[0]||null;
         }
-        const endAt=new Date(new Date(start).getTime()+(duration||30)*60000);
-        if (record.barberId) {
-          await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",[`barber:${record.barberId}:appointment`]);
-          const barber=await client.query("SELECT id,branch_id FROM barbers WHERE id=$1 AND salon_id=$2 AND active=true",[record.barberId,record.salonId]);
-          if (!barber.rowCount) { const error=new Error("Barber not found in salon"); error.status=400; throw error; }
-          if (barber.rows[0].branch_id && branchId && barber.rows[0].branch_id!==branchId) { const error=new Error("Barber is assigned to another branch"); error.status=400; throw error; }
-          branchId=branchId||barber.rows[0].branch_id||null;
-          const overlap=await client.query(
-            `SELECT id FROM appointments WHERE barber_id=$1 AND status NOT IN ('cancelled','no_show')
-             AND starts_at < $3 AND COALESCE(ends_at,starts_at+interval '30 minutes') > $2 LIMIT 1`,
-            [record.barberId,start,endAt]);
-          if (overlap.rowCount) { const error=new Error("Appointment slot is no longer available"); error.status=409; throw error; }
+        const duplicate=await client.query(
+          `SELECT id FROM visits WHERE salon_id=$1
+           AND (($2::uuid IS NOT NULL AND customer_id=$2)
+             OR ($2::uuid IS NULL AND customer_name=$3))
+           AND status NOT IN ('completed','cancelled','no_show') LIMIT 1`,
+          [record.salonId,record.customerId||null,record.customer||record.customerName||null],
+        );
+        if (duplicate.rowCount) { const error=new Error("Customer already has an active visit"); error.status=409; throw error; }
+        const bookingDate=await client.query(
+          `SELECT to_char(($3::timestamptz AT TIME ZONE COALESCE(branch.timezone,salon.timezone))::date,'YYYY-MM-DD') AS date
+           FROM salons salon
+           LEFT JOIN salon_branches branch ON branch.id=$2 AND branch.salon_id=salon.id
+           WHERE salon.id=$1`,
+          [record.salonId,branchId,start],
+        );
+        if (!bookingDate.rowCount) { const error=new Error("Salon not found"); error.status=404; throw error; }
+        const availability=await availableAppointmentSlots(client,{
+          salonId:record.salonId,branchId,serviceIds,barberId:record.barberId||null,date:bookingDate.rows[0].date,
+        });
+        const requestedStart=new Date(start).getTime();
+        const chosenSlot=availability.slots.find((slot)=>new Date(slot.startAt).getTime()===requestedStart);
+        if (!chosenSlot) {
+          const error=new Error("Appointment slot is unavailable or outside the barber schedule");
+          error.status=409;
+          throw error;
         }
+        const barberId=chosenSlot.barberId;
+        const endAt=chosenSlot.endAt;
         const result = await client.query(
           `INSERT INTO appointments(id,salon_id,branch_id,customer_id,customer_name,barber_id,starts_at,ends_at,status,service_ids)
            VALUES (COALESCE(NULLIF($1,'')::uuid,gen_random_uuid()),$2,$3,$4,$5,$6,$7,$8,$9,$10)
            ON CONFLICT(id) DO NOTHING RETURNING *`,
-          [record.id || "",record.salonId,branchId,record.customerId || null,record.customer || record.customerName || null,record.barberId || null,start,endAt,record.status || "requested",serviceIds]);
+          [record.id || "",record.salonId,branchId,record.customerId || null,record.customer || record.customerName || null,barberId,start,endAt,record.status || "requested",serviceIds]);
         if (!result.rowCount) { const error=new Error("Duplicate appointment"); error.status=409; throw error; }
         const appointment=result.rows[0];
         const visit=await client.query(
           `INSERT INTO visits(id,salon_id,branch_id,appointment_id,customer_id,customer_name,channel,status,assigned_barber_id,appointment_at,physical_checked_in)
            VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,'appointment','requested',$6,$7,false) RETURNING id`,
-          [record.salonId,branchId,appointment.id,record.customerId||null,record.customer||record.customerName||null,record.barberId||null,start]);
+          [record.salonId,branchId,appointment.id,record.customerId||null,record.customer||record.customerName||null,barberId,start]);
         for (const serviceId of serviceIds)
           await client.query("INSERT INTO visit_services(visit_id,service_id) VALUES($1,$2)",[visit.rows[0].id,serviceId]);
-        const position=await client.query("SELECT COALESCE(max(position),0)+1 AS n FROM queue_entries WHERE salon_id=$1",[record.salonId]);
+        const position=await client.query(
+          `SELECT COALESCE(max(queue.position),0)+1 AS n
+           FROM queue_entries queue JOIN visits queued ON queued.id=queue.visit_id
+           WHERE queue.salon_id=$1 AND queued.branch_id IS NOT DISTINCT FROM $2`,
+          [record.salonId,visit.rows[0].branch_id],
+        );
         await client.query("INSERT INTO queue_entries(visit_id,salon_id,position,estimated_wait_minutes) VALUES($1,$2,$3,0)",
           [visit.rows[0].id,record.salonId,position.rows[0].n]);
         await client.query("INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'appointment_created','appointment',$3,'{}')",
@@ -136,10 +704,72 @@ export function createRepositories(databaseUrl, options = {}) {
         await client.query("INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) SELECT gen_random_uuid(),salon_id,$3,'appointment_cancelled','appointment',$2,'{}' FROM appointments WHERE id=$1",[id,id,actorId]);
         return result.rows[0];
       }),
+      reschedule: (id, record, actorId = null) => transaction(async (client) => {
+        const current=await client.query("SELECT * FROM appointments WHERE id=$1 FOR UPDATE",[id]);
+        if (!current.rowCount) { const error=new Error("Appointment not found"); error.status=404; throw error; }
+        const appointment=current.rows[0];
+        if (["cancelled","completed","no_show"].includes(appointment.status)) {
+          const error=new Error("Terminal appointments cannot be rescheduled"); error.status=409; throw error;
+        }
+        const start=record.startAt||record.startsAt;
+        if (!start || Number.isNaN(new Date(start).getTime()) || new Date(start).getTime()<=Date.now()) {
+          const error=new Error("A future start time is required"); error.status=400; throw error;
+        }
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",[`salon:${appointment.salon_id}:queue`]);
+        const linkedVisits=await client.query("SELECT * FROM visits WHERE appointment_id=$1 FOR UPDATE",[id]);
+        if (linkedVisits.rows.some((visit)=>visit.physical_checked_in || !["requested","on_the_way"].includes(visit.status))) {
+          const error=new Error("An arrived or active visit cannot be rescheduled"); error.status=409; throw error;
+        }
+        const serviceIds=record.serviceIds || appointment.service_ids || [];
+        if (!serviceIds.length || new Set(serviceIds).size!==serviceIds.length) {
+          const error=new Error("One or more unique service ids are required"); error.status=400; throw error;
+        }
+        const branchId=record.branchId||appointment.branch_id||null;
+        const barberId=Object.hasOwn(record,"barberId") ? record.barberId||null : appointment.barber_id;
+        const bookingDate=await client.query(
+          `SELECT to_char(($3::timestamptz AT TIME ZONE COALESCE(branch.timezone,salon.timezone))::date,'YYYY-MM-DD') AS date
+           FROM salons salon
+           LEFT JOIN salon_branches branch ON branch.id=$2 AND branch.salon_id=salon.id
+           WHERE salon.id=$1`,
+          [appointment.salon_id,branchId,start],
+        );
+        if (!bookingDate.rowCount) { const error=new Error("Salon not found"); error.status=404; throw error; }
+        const availability=await availableAppointmentSlots(client,{
+          salonId:appointment.salon_id,branchId,serviceIds,barberId,date:bookingDate.rows[0].date,excludeAppointmentId:id,
+        });
+        const requestedStart=new Date(start).getTime();
+        const slot=availability.slots.find((item)=>new Date(item.startAt).getTime()===requestedStart);
+        if (!slot) { const error=new Error("Appointment slot is unavailable or outside the barber schedule"); error.status=409; throw error; }
+
+        const updated=await client.query(
+          `UPDATE appointments SET branch_id=$2,barber_id=$3,starts_at=$4,ends_at=$5,service_ids=$6,updated_at=now()
+           WHERE id=$1 RETURNING *`,
+          [id,availability.branchId,slot.barberId,slot.startAt,slot.endAt,serviceIds],
+        );
+        for (const visit of linkedVisits.rows) {
+          await client.query(
+            "UPDATE visits SET branch_id=$2,assigned_barber_id=$3,appointment_at=$4,updated_at=now() WHERE id=$1",
+            [visit.id,availability.branchId,slot.barberId,slot.startAt],
+          );
+          await client.query("DELETE FROM visit_services WHERE visit_id=$1",[visit.id]);
+          for (const serviceId of serviceIds) {
+            await client.query("INSERT INTO visit_services(visit_id,service_id) VALUES($1,$2)",[visit.id,serviceId]);
+          }
+        }
+        await client.query(
+          "INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'appointment_rescheduled','appointment',$3,$4)",
+          [appointment.salon_id,actorId,id,{previousStartAt:appointment.starts_at,newStartAt:slot.startAt,barberId:slot.barberId}],
+        );
+        return updated.rows[0];
+      }),
       setStatus: (id,status,actorId = null) => transaction(async (client) => {
         await client.query("SELECT id FROM appointments WHERE id=$1 FOR UPDATE",[id]);
         const result=await client.query("UPDATE appointments SET status=$2,updated_at=now() WHERE id=$1 RETURNING *",[id,status]);
         if (!result.rowCount) { const error=new Error("Appointment not found"); error.status=404; throw error; }
+        if (["completed","cancelled","no_show"].includes(status)) {
+          const visits=await client.query("UPDATE visits SET status=$2,updated_at=now() WHERE appointment_id=$1 RETURNING id",[id,status]);
+          for (const visit of visits.rows) await client.query("DELETE FROM queue_entries WHERE visit_id=$1",[visit.id]);
+        }
         await client.query("INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'appointment_status_changed','appointment',$3,$4)",
           [result.rows[0].salon_id,actorId,id,{status}]);
         return result.rows[0];
@@ -163,7 +793,12 @@ export function createRepositories(databaseUrl, options = {}) {
         if (!result.rowCount) { const error=new Error("Duplicate visit"); error.status=409; throw error; }
         for (const serviceId of record.serviceIds || (record.serviceId?[record.serviceId]:[]))
           await client.query("INSERT INTO visit_services(visit_id,service_id) VALUES ($1,$2) ON CONFLICT DO NOTHING",[result.rows[0].id,serviceId]);
-        const queue=await client.query("SELECT COALESCE(max(position),0)+1 AS position FROM queue_entries WHERE salon_id=$1",[record.salonId]);
+        const queue=await client.query(
+          `SELECT COALESCE(max(queue.position),0)+1 AS position
+           FROM queue_entries queue JOIN visits queued ON queued.id=queue.visit_id
+           WHERE queue.salon_id=$1 AND queued.branch_id IS NOT DISTINCT FROM $2`,
+          [record.salonId,result.rows[0].branch_id],
+        );
         await client.query("INSERT INTO queue_entries(visit_id,salon_id,position,estimated_wait_minutes) VALUES ($1,$2,$3,0)",
           [result.rows[0].id,record.salonId,queue.rows[0].position]);
         await client.query("INSERT INTO audit_logs(id,salon_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,'visit_created','visit',$2,'{}')",[record.salonId,result.rows[0].id]);
@@ -203,6 +838,45 @@ export function createRepositories(databaseUrl, options = {}) {
       listBySalon: (salonId) => pool.query("SELECT * FROM payments WHERE salon_id=$1 ORDER BY created_at DESC", [salonId]),
       create: (record) => pool.query("INSERT INTO payments(id,salon_id,customer_id,amount_inr,status,provider_ref,metadata) VALUES(COALESCE(NULLIF($1,'')::uuid,gen_random_uuid()),$2,$3,$4,$5,$6,$7) RETURNING *",
         [record.id||"",record.salonId||null,record.customerId||null,Number(record.amount??record.amountInr??0),record.status||"pending",record.providerRef||null,record]),
+      recordForCompletedVisit: (record) => transaction(async (client) => {
+        const found = await client.query(
+          "SELECT id,salon_id,branch_id,customer_id,status FROM visits WHERE id=$1 FOR UPDATE",
+          [record.visitId],
+        );
+        if (!found.rowCount) {
+          const error = new Error("Visit not found");
+          error.status = 404;
+          throw error;
+        }
+        const visit = found.rows[0];
+        if (visit.status !== "completed") {
+          const error = new Error("Payment can only be recorded for a completed visit");
+          error.status = 409;
+          throw error;
+        }
+        const duplicate = await client.query(
+          "SELECT id FROM payments WHERE visit_id=$1 AND status='paid'",
+          [record.visitId],
+        );
+        if (duplicate.rowCount) {
+          const error = new Error("A payment is already recorded for this visit");
+          error.status = 409;
+          throw error;
+        }
+        const payment = await client.query(
+          `INSERT INTO payments(
+             id,salon_id,branch_id,visit_id,customer_id,amount_inr,status,payment_method,metadata
+           ) VALUES($1,$2,$3,$4,$5,$6,'paid',$7,$8) RETURNING *`,
+          [record.id,visit.salon_id,visit.branch_id,visit.id,visit.customer_id,record.amount,record.method,
+            { source: "manual_visit_recording" }],
+        );
+        await client.query(
+          `INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details)
+           VALUES(gen_random_uuid(),$1,$2,'visit_payment_recorded','visit',$3,$4)`,
+          [visit.salon_id,record.actorId,visit.id,{ paymentId: payment.rows[0].id, amount: record.amount, method: record.method }],
+        );
+        return payment;
+      }),
     },
     subscriptions: {
       listBySalon: (salonId) => pool.query("SELECT * FROM subscriptions WHERE salon_id=$1 ORDER BY created_at DESC", [salonId]),
@@ -213,6 +887,55 @@ export function createRepositories(databaseUrl, options = {}) {
       listBySalon: (salonId) => pool.query("SELECT * FROM reviews WHERE salon_id=$1 ORDER BY created_at DESC", [salonId]),
       create: (record) => pool.query("INSERT INTO reviews(id,salon_id,customer_id,rating,comment,source_json) VALUES(COALESCE(NULLIF($1,'')::uuid,gen_random_uuid()),$2,$3,$4,$5,$6) RETURNING *",
         [record.id||"",record.salonId,record.customerId||null,Number(record.rating),record.comment||null,record]),
+      createForCompletedVisit: (record) => transaction(async (client) => {
+        const found = await client.query(
+          "SELECT id,salon_id,customer_id,status FROM visits WHERE id=$1 FOR UPDATE",
+          [record.visitId],
+        );
+        if (!found.rowCount) {
+          const error = new Error("Visit not found");
+          error.status = 404;
+          throw error;
+        }
+        const visit = found.rows[0];
+        if (visit.customer_id !== record.customerId) {
+          const error = new Error("Forbidden");
+          error.status = 403;
+          throw error;
+        }
+        if (visit.status !== "completed") {
+          const error = new Error("Only completed visits can be reviewed");
+          error.status = 409;
+          throw error;
+        }
+        const existing = await client.query(
+          "SELECT 1 FROM reviews WHERE customer_id=$1 AND visit_id=$2",
+          [record.customerId, record.visitId],
+        );
+        if (existing.rowCount) {
+          const error = new Error("This visit has already been reviewed");
+          error.status = 409;
+          throw error;
+        }
+        const created = await client.query(
+          `INSERT INTO reviews(id,salon_id,customer_id,visit_id,rating,comment,verified,source_json)
+           VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,true,$6) RETURNING *`,
+          [
+            visit.salon_id,
+            record.customerId,
+            record.visitId,
+            record.rating,
+            record.comment,
+            { visitId: record.visitId, rating: record.rating, comment: record.comment },
+          ],
+        );
+        await client.query(
+          `INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details)
+           VALUES(gen_random_uuid(),$1,$2,'verified_review_created','review',$3,$4)`,
+          [visit.salon_id, record.customerId, created.rows[0].id, { visitId: record.visitId }],
+        );
+        return created;
+      }),
     },
     complaints: {
       listBySalon: (salonId) => pool.query("SELECT * FROM complaints WHERE salon_id=$1 ORDER BY created_at DESC", [salonId]),

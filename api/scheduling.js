@@ -62,12 +62,10 @@ export function visitDuration(data, visit) {
 }
 
 export function waitingEstimate(data, visit) {
-  const salonVisits = (data.visits || []).filter((item) =>
-    item.salonId === visit.salonId && ACTIVE_VISIT_STATUSES.includes(item.status));
-  const ahead = salonVisits
-    .filter((item) => item.id !== visit.id)
-    .filter((item) => ["assigned", "serving", "paused", "waiting", "checked_in"].includes(item.status))
-    .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+  const queue = sortedQueue(data, visit.salonId);
+  const position = queue.findIndex((item) => item.id === visit.id);
+  if (position < 0) return 0;
+  const ahead = queue.slice(0, position);
   const uniqueBarbers = new Set((data.barbers || []).filter((barber) => barber.salonId === visit.salonId).map((barber) => barber.id)).size || 1;
   const minutesAhead = ahead.reduce((total, item) => total + visitDuration(data, item), 0);
   return Math.max(0, Math.ceil(minutesAhead / uniqueBarbers));
@@ -75,7 +73,8 @@ export function waitingEstimate(data, visit) {
 
 export function sortedQueue(data, salonId) {
   const salonPolicy = normalizePolicy((data.salonPolicies || []).find((policy) => policy.salonId === salonId)?.policy);
-  const entries = (data.visits || []).filter((visit) => visit.salonId === salonId && ["waiting", "checked_in", "assigned", "on_the_way"].includes(visit.status));
+  const entries = (data.visits || []).filter((visit) =>
+    visit.salonId === salonId && ["waiting", "checked_in", "assigned", "on_the_way", "serving", "paused"].includes(visit.status));
   return entries.sort((a, b) => {
     const aAppointment = a.channel === "appointment" || a.appointmentId;
     const bAppointment = b.channel === "appointment" || b.appointmentId;

@@ -2,8 +2,7 @@
 
 ## Source
 
-Current persistence: `api/data/trimtime.json`.
-The JSON file must remain unchanged until import verification is complete. A pre-migration backup exists under `api/data/backups/`.
+The API's JSON fallback reads `data/trimtime.json` relative to the API process working directory (the workspace scripts run it from `api/`). The local source is an empty development fixture, not a production snapshot. A dated local backup exists under `api/data/backups/`; neither file is evidence of production data.
 
 ## Target
 
@@ -45,8 +44,10 @@ The API selects PostgreSQL only when `TRIMTIME_STORAGE=postgres`; default behavi
 - A second non-empty fixture covered salon membership, schedules, breaks, leaves, queue entries, queue events, and linked appointments/visits: all relationships reconciled, rerun counts remained stable, and the owner-membership duplicate was correctly classified.
 - Existing live JSON source remains unchanged. SHA-256 of source and pre-migration backup: `da2bb7930d5222a3fa1d0b8c51e42085417ff289bcb9427636ff0b918b432e56`.
 - PostgreSQL backup/restore run against disposable DBs: restored salon/service/visit/appointment/audit counts matched `1:1:1:1:1`.
-- All down migrations `006` through `001` ran successfully in the earlier rollback verification. During production-readiness finalization, all eight migrations `001` through `008` were applied and rolled back in reverse order on a newly created local disposable database; only `schema_migrations` remained, then that database was removed.
+- Down migrations `006` through `001` passed the earlier rollback verification. Migrations `001` through `008` were also applied and rolled back in reverse order on a newly created local disposable database. A read-only check on 2026-12-20 confirmed that the disposable `trimtime_pg_test` database has migrations `001` through `013` applied. This does not verify the down migrations `009` through `013`.
 - PostgreSQL routes and transactional operations were integration-tested against a database named `trimtime_pg_test`.
+- Full API and PostgreSQL test suite rerun on 2026-12-20 with `TRIMTIME_PG_TEST_URL=postgres:///trimtime_pg_test`: 65 passed, 0 failed, 0 skipped. This is disposable local test evidence only.
+- A fresh disposable database applied migrations `001` through `013`, then migrations `013` through `009` were rolled back and reapplied successfully. Rollback was tested in sequence after correcting migration `010` to remove the later payment FK dependency before dropping the composite branch key.
 - Existing JSON-backed scheduling tests remain intact and passing.
 - Fresh local preproduction snapshot created at `api/data/backups/trimtime-preproduction-snapshot-20261218T091939Z.json`; source and snapshot SHA-256 both equal `da2bb7930d5222a3fa1d0b8c51e42085417ff289bcb9427636ff0b918b432e56`. The source has zero records in its supported collections and is not verified as production data.
 

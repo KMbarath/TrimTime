@@ -1,37 +1,30 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { spawnSync } from "node:child_process";
 import pg from "pg";
-import { assertDisposableTestDatabase } from "../config.js";
+import { assertDisposableTestDatabase, validateRuntimeConfig } from "../config.js";
 import { createRepositories } from "../repositories/index.js";
 import { createPgScheduling } from "../pg-scheduling.js";
 
 const databaseUrl = process.env.TRIMTIME_PG_TEST_URL;
 
 test("production startup rejects development authentication", () => {
-  const result = spawnSync(process.execPath, ["--input-type=module", "-e", "await import('./server.js')"], {
-    cwd: new URL("../", import.meta.url),
-    env: {
-      ...process.env,
-      NODE_ENV: "production",
-      TRIMTIME_STORAGE: "postgres",
-      DATABASE_URL: "postgres://localhost/trimtime",
-      TRIMTIME_DEV_AUTH: "true",
-      AUTH_TOKEN_SECRET: "trimtime-production-auth-secret-32-bytes",
-      CORS_ORIGINS: "https://trimtime.example",
-    },
-    encoding: "utf8",
-  });
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /Development authentication is only available/);
+  assert.throws(() => validateRuntimeConfig({
+    ...process.env,
+    NODE_ENV: "production",
+    TRIMTIME_STORAGE: "postgres",
+    DATABASE_URL: "postgres://localhost/trimtime",
+    TRIMTIME_DEV_AUTH: "true",
+    AUTH_TOKEN_SECRET: "trimtime-production-auth-secret-32-bytes",
+    CORS_ORIGINS: "https://trimtime.example",
+  }), /Development authentication is only available/);
 });
 
 test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !databaseUrl && "TRIMTIME_PG_TEST_URL not configured" }, async (t) => {
   assertDisposableTestDatabase(databaseUrl);
   const pool = new pg.Pool({ connectionString: databaseUrl });
   t.after(async () => pool.end());
-  await pool.query("TRUNCATE otp_verifications, auth_sessions, audit_logs, queue_entries, visits, appointments, barber_services, barbers, services, salons, users CASCADE");
+  await pool.query("TRUNCATE owner_applications, otp_verifications, auth_sessions, audit_logs, queue_entries, payments, visits, appointments, barber_services, barbers, services, salons, users CASCADE");
   const repositories = createRepositories(databaseUrl);
   const scheduling = createPgScheduling(databaseUrl);
   t.after(async () => { await scheduling.close(); await repositories.close(); });
@@ -45,23 +38,42 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
   const branchId = "10000000-0000-4000-8000-000000000008";
   const otherBranchId = "10000000-0000-4000-8000-000000000009";
   const otherBranchServiceId = "10000000-0000-4000-8000-00000000000a";
-  await pool.query("INSERT INTO salons(id,name,status) VALUES ($1,'PG Salon','active')", [salonId]);
+  const otherBranchBarberId = "10000000-0000-4000-8000-00000000000c";
+  const foreignSalonBarberId = "10000000-0000-4000-8000-00000000000d";
+  const paymentVisitId = "10000000-0000-4000-8000-000000000012";
+  await pool.query(
+    "INSERT INTO salons(id,name,status,latitude,longitude,locality,city,pin_code,image_url) VALUES ($1,'PG Salon','active',12.935,77.625,'Koramangala','Bengaluru','560034','https://images.pexels.com/salons/pg.jpg')",
+    [salonId],
+  );
   await pool.query("INSERT INTO salons(id,name,status) VALUES ($1,'Other Salon','active')", [otherSalonId]);
-  await pool.query("INSERT INTO salon_branches(id,salon_id,name) VALUES($1,$2,'Branch A')",[branchId,salonId]);
+  await pool.query(
+    "INSERT INTO salon_branches(id,salon_id,name,latitude,longitude,locality,city,pin_code,image_url) VALUES($1,$2,'Branch A',12.936,77.626,'Koramangala','Bengaluru','560034','https://images.pexels.com/branches/branch-a.jpg')",
+    [branchId,salonId],
+  );
   await pool.query("INSERT INTO salon_branches(id,salon_id,name) VALUES($1,$2,'Branch B')",[otherBranchId,salonId]);
   await pool.query("INSERT INTO services(id,salon_id,branch_id,name,duration_minutes,price_inr) VALUES($1,$2,$3,'Cut',30,300)",[serviceId,salonId,branchId]);
   await pool.query("INSERT INTO services(id,salon_id,branch_id,name,duration_minutes,price_inr) VALUES($1,$2,$3,'Color',45,500)",[otherBranchServiceId,salonId,otherBranchId]);
-  await pool.query("INSERT INTO barbers(id,salon_id,name) VALUES ($1,$2,'PG Barber')", [barberId,salonId]);
+  await pool.query("INSERT INTO barbers(id,salon_id,branch_id,name) VALUES ($1,$2,$3,'PG Barber')", [barberId,salonId,branchId]);
+  await pool.query("INSERT INTO barbers(id,salon_id,branch_id,name) VALUES ($1,$2,$3,'Other branch barber')",[otherBranchBarberId,salonId,otherBranchId]);
+  await pool.query("INSERT INTO barbers(id,salon_id,name) VALUES ($1,$2,'Foreign salon barber')",[foreignSalonBarberId,otherSalonId]);
   await pool.query("INSERT INTO barber_services(barber_id,service_id) VALUES($1,$2)",[barberId,serviceId]);
+  await pool.query(
+    "INSERT INTO barber_schedules(barber_id,weekday,starts_at,ends_at) SELECT $1,day,time '00:00',time '23:59' FROM generate_series(0,6) day",
+    [barberId],
+  );
   await pool.query("INSERT INTO visits(id,salon_id,channel,status,customer_name) VALUES ($1,$2,'walk_in','checked_in','A')", [visitA,salonId]);
   await pool.query("INSERT INTO visits(id,salon_id,channel,status,customer_name) VALUES ($1,$2,'walk_in','checked_in','B')", [visitB,salonId]);
+  await pool.query(
+    "INSERT INTO visits(id,salon_id,branch_id,channel,status,customer_name) VALUES($1,$2,$3,'walk_in','completed','Payment Customer')",
+    [paymentVisitId,salonId,branchId],
+  );
 
   const salonRows = await repositories.salons.find(salonId);
   assert.equal(salonRows.rows[0].name, "PG Salon");
   const serviceRows=await repositories.services.listBySalon(salonId);
   assert.equal(serviceRows.rowCount,2);
   const tenantVisits = await repositories.visits.listBySalon(salonId);
-  assert.equal(tenantVisits.rowCount, 2);
+  assert.equal(tenantVisits.rowCount, 3);
   assert.equal((await repositories.visits.listBySalon(otherSalonId)).rowCount,0);
 
   await t.test("Express routes read and mutate PostgreSQL while preserving response shape and tenant filtering",async()=>{
@@ -79,6 +91,14 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     const services=await fetch(`${base}/api/services?salonId=${salonId}`).then((r)=>r.json());
     assert.equal(services[0].salonId,salonId);
     assert.ok(services.some((service)=>service.duration===30));
+    const availability=await fetch(`${base}/api/availability?salonId=${salonId}&branchId=${branchId}&serviceIds=${serviceId}&date=2030-01-02`).then((r)=>r.json());
+    assert.ok(availability.slots.some((slot)=>slot.startAt==="2030-01-02T10:00:00.000Z"&&slot.barberId===barberId));
+    const discovery=await fetch(`${base}/api/discovery?q=koramangala&service=cut`).then((r)=>r.json());
+    const branchLocation=discovery.items.find((item)=>item.branchId===branchId);
+    assert.ok(branchLocation);
+    assert.equal(Number(branchLocation.latitude),12.936);
+    assert.equal(Number(branchLocation.longitude),77.626);
+    assert.equal(branchLocation.imageUrl,"https://images.pexels.com/branches/branch-a.jpg");
     async function devLogin(phone,role,memberSalonId) {
       const response=await fetch(`${base}/api/auth/dev-login`,{
         method:"POST",headers:{"content-type":"application/json"},
@@ -89,16 +109,326 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     }
     const ownerToken=await devLogin("+19990000011","owner",salonId);
     const customerToken=await devLogin("+19990000012","customer");
+    const applicantToken=await devLogin("+19990000812","customer");
+    const applicationAdminToken=await devLogin("+19990000813","super_admin");
+    const submitApplication=()=>fetch(`${base}/api/onboarding/applications`,{
+      method:"POST",headers:{"content-type":"application/json",authorization:`Bearer ${applicantToken}`},
+      body:JSON.stringify({
+        salonName:"PG Applicant Salon",
+        category:"Unisex salon",
+        address:"QA Applicant Street",
+        locality:"QA Locality",
+        city:"Bengaluru",
+        pinCode:"560001",
+        businessPhone:"+919999999999",
+        businessEmail:"owner@example.test",
+        contactName:"QA Owner",
+        latitude:12.97,
+        longitude:77.59,
+        photoUrls:["https://example.test/salon.jpg"],
+      }),
+    });
+    const submissions = await Promise.all([submitApplication(), submitApplication()]);
+    assert.deepEqual(submissions.map(response => response.status).sort(), [201, 409]);
+    const applicationResponse = submissions.find(response => response.status === 201);
+    const application=await applicationResponse.json();
+    assert.equal(application.status,"pending");
+    const customerApproval=await fetch(`${base}/api/admin/onboarding/applications/${application.id}/status`,{
+      method:"PATCH",headers:{"content-type":"application/json",authorization:`Bearer ${applicantToken}`},
+      body:JSON.stringify({status:"approved"}),
+    });
+    assert.equal(customerApproval.status,403);
+    const approvalResponse=await fetch(`${base}/api/admin/onboarding/applications/${application.id}/status`,{
+      method:"PATCH",headers:{"content-type":"application/json",authorization:`Bearer ${applicationAdminToken}`},
+      body:JSON.stringify({status:"approved"}),
+    });
+    assert.equal(approvalResponse.status,200);
+    const approvedApplication=await approvalResponse.json();
+    assert.equal(approvedApplication.status,"approved");
+    assert.ok(approvedApplication.salonId);
+    const approvedOwnerToken=await devLogin("+19990000812","owner",approvedApplication.salonId);
+    const approvedOwnerSalons=await fetch(`${base}/api/me/salons`,{
+      headers:{authorization:`Bearer ${approvedOwnerToken}`},
+    }).then((response)=>response.json());
+    assert.ok(approvedOwnerSalons.some((salon)=>salon.id===approvedApplication.salonId));
+    const recordPayment=()=>fetch(`${base}/api/engine/visits/${paymentVisitId}/payment`,{
+      method:"POST",headers:{"content-type":"application/json",authorization:`Bearer ${ownerToken}`},
+      body:JSON.stringify({amount:300,method:"cash",salonId:otherSalonId,customerId:"forged"}),
+    });
+    const concurrentPayments=await Promise.all([recordPayment(),recordPayment()]);
+    assert.deepEqual(concurrentPayments.map((response)=>response.status).sort(),[201,409]);
+    const recordedPayment=await Promise.all(concurrentPayments.map(async(response)=>response.status===201?response.json():null))
+      .then((results)=>results.find(Boolean));
+    assert.equal(recordedPayment.salonId,salonId);
+    assert.equal(recordedPayment.branchId,branchId);
+    assert.equal(recordedPayment.visitId,paymentVisitId);
+    assert.equal(recordedPayment.amount,300);
+    assert.equal(recordedPayment.method,"cash");
+    assert.equal(recordedPayment.status,"paid");
+    const paymentRow=await pool.query(
+      "SELECT salon_id,branch_id,visit_id,payment_method,amount_inr,status FROM payments WHERE visit_id=$1",
+      [paymentVisitId],
+    );
+    assert.equal(paymentRow.rowCount,1);
+    assert.equal(paymentRow.rows[0].salon_id,salonId);
+    assert.equal(paymentRow.rows[0].branch_id,branchId);
+    assert.equal(paymentRow.rows[0].payment_method,"cash");
+    assert.equal(Number(paymentRow.rows[0].amount_inr),300);
+    assert.equal(paymentRow.rows[0].status,"paid");
+    const paymentAudit=await pool.query(
+      "SELECT count(*) FROM audit_logs WHERE action='visit_payment_recorded' AND resource_id=$1",
+      [paymentVisitId],
+    );
+    assert.equal(Number(paymentAudit.rows[0].count),1);
+    const invalidPayment=await fetch(`${base}/api/engine/visits/${paymentVisitId}/payment`,{
+      method:"POST",headers:{"content-type":"application/json",authorization:`Bearer ${ownerToken}`},
+      body:JSON.stringify({amount:300,method:"card"}),
+    });
+    assert.equal(invalidPayment.status,400);
+    const unsupportedGenericPayment=await fetch(`${base}/api/payments`,{
+      method:"POST",headers:{"content-type":"application/json",authorization:`Bearer ${ownerToken}`},
+      body:JSON.stringify({salonId,amount:300,status:"paid"}),
+    });
+    assert.equal(unsupportedGenericPayment.status,409);
+    const foreignVisitId="10000000-0000-4000-8000-000000000013";
+    await pool.query(
+      "INSERT INTO visits(id,salon_id,channel,status,customer_name) VALUES($1,$2,'walk_in','completed','Foreign Payment')",
+      [foreignVisitId,otherSalonId],
+    );
+    const foreignPayment=await fetch(`${base}/api/engine/visits/${foreignVisitId}/payment`,{
+      method:"POST",headers:{"content-type":"application/json",authorization:`Bearer ${ownerToken}`},
+      body:JSON.stringify({amount:100,method:"upi"}),
+    });
+    assert.equal(foreignPayment.status,403);
+    const reviewLogin=await fetch(`${base}/api/auth/dev-login`,{
+      method:"POST",headers:{"content-type":"application/json"},
+      body:JSON.stringify({phone:"+19990000021",role:"customer"}),
+    }).then((response)=>response.json());
+    const reviewVisitId="10000000-0000-4000-8000-00000000000e";
+    await pool.query(
+      "INSERT INTO visits(id,salon_id,branch_id,customer_id,customer_name,channel,status) VALUES($1,$2,$3,$4,'Reviewer','walk_in','completed')",
+      [reviewVisitId,salonId,branchId,reviewLogin.user.id],
+    );
+    const reviewRequest=()=>fetch(`${base}/api/reviews`,{
+      method:"POST",
+      headers:{"content-type":"application/json",authorization:`Bearer ${reviewLogin.token}`},
+      body:JSON.stringify({visitId:reviewVisitId,rating:5,comment:"Verified visit"}),
+    });
+    const concurrentReviews=await Promise.all([reviewRequest(),reviewRequest()]);
+    assert.deepEqual(concurrentReviews.map((response)=>response.status).sort(),[201,409]);
+    const persistedReview=await pool.query(
+      "SELECT id,salon_id,customer_id,visit_id,rating,verified FROM reviews WHERE visit_id=$1",
+      [reviewVisitId],
+    );
+    assert.equal(persistedReview.rowCount,1);
+    assert.equal(persistedReview.rows[0].salon_id,salonId);
+    assert.equal(persistedReview.rows[0].customer_id,reviewLogin.user.id);
+    assert.equal(persistedReview.rows[0].verified,true);
+    const ownReviews=await fetch(`${base}/api/reviews`,{headers:{authorization:`Bearer ${reviewLogin.token}`}});
+    assert.equal(ownReviews.status,200);
+    assert.deepEqual((await ownReviews.json()).map((review)=>review.visitId),[reviewVisitId]);
+    const otherReviews=await fetch(`${base}/api/reviews`,{headers:{authorization:`Bearer ${customerToken}`}});
+    assert.deepEqual(await otherReviews.json(),[]);
+    const reviewAudit=await pool.query(
+      "SELECT count(*) FROM audit_logs WHERE action='verified_review_created' AND resource_id=$1",
+      [persistedReview.rows[0].id],
+    );
+    assert.equal(Number(reviewAudit.rows[0].count),1);
+    const reviewOtherCustomerToken=await devLogin("+19990000022","customer");
+    const forbiddenReview=await fetch(`${base}/api/reviews`,{
+      method:"POST",
+      headers:{"content-type":"application/json",authorization:`Bearer ${reviewOtherCustomerToken}`},
+      body:JSON.stringify({visitId:reviewVisitId,rating:5}),
+    });
+    assert.equal(forbiddenReview.status,403);
+    const ownerSalonsResponse=await fetch(`${base}/api/me/salons`,{headers:{authorization:`Bearer ${ownerToken}`}});
+    assert.equal(ownerSalonsResponse.status,200);
+    const ownerSalons=await ownerSalonsResponse.json();
+    assert.deepEqual(ownerSalons.map((salon)=>salon.id),[salonId]);
+    const savePin=await fetch(`${base}/api/me/salons/${salonId}/location`,{
+      method:"PATCH",headers:{"content-type":"application/json",authorization:`Bearer ${ownerToken}`},
+      body:JSON.stringify({branchId,latitude:12.94,longitude:77.63}),
+    });
+    assert.equal(savePin.status,200);
+    const savedPin=await pool.query("SELECT latitude,longitude FROM salon_branches WHERE id=$1",[branchId]);
+    assert.equal(Number(savedPin.rows[0].latitude),12.94);
+    assert.equal(Number(savedPin.rows[0].longitude),77.63);
+    const createBranch=await fetch(`${base}/api/me/salons/${salonId}/branches`,{
+      method:"POST",headers:{"content-type":"application/json",authorization:`Bearer ${ownerToken}`},
+      body:JSON.stringify({name:"Downtown",address:"12 Main Road",latitude:12.94,longitude:77.63}),
+    });
+    assert.equal(createBranch.status,201);
+    const createdBranch=await createBranch.json();
+    assert.equal(createdBranch.salonId,salonId);
+    const branchHours=[
+      {weekday:1,opensAt:"09:00",closesAt:"12:00"},
+      {weekday:1,opensAt:"13:00",closesAt:"18:00"},
+      {weekday:6,opensAt:"10:00",closesAt:"16:00"},
+    ];
+    const saveHours=await fetch(`${base}/api/me/salons/${salonId}/branches/${createdBranch.id}/working-hours`,{
+      method:"PUT",headers:{"content-type":"application/json",authorization:`Bearer ${ownerToken}`},
+      body:JSON.stringify({hours:branchHours}),
+    });
+    assert.equal(saveHours.status,200);
+    assert.deepEqual(await saveHours.json(),branchHours);
+    const readHours=await fetch(`${base}/api/me/salons/${salonId}/branches/${createdBranch.id}/working-hours`,{
+      headers:{authorization:`Bearer ${ownerToken}`},
+    });
+    assert.equal(readHours.status,200);
+    assert.deepEqual(await readHours.json(),branchHours);
+    const invalidHours=await fetch(`${base}/api/me/salons/${salonId}/branches/${createdBranch.id}/working-hours`,{
+      method:"PUT",headers:{"content-type":"application/json",authorization:`Bearer ${ownerToken}`},
+      body:JSON.stringify({hours:[
+        {weekday:1,opensAt:"09:00",closesAt:"13:00"},
+        {weekday:1,opensAt:"12:00",closesAt:"17:00"},
+      ]}),
+    });
+    assert.equal(invalidHours.status,400);
+    const hoursRows=await pool.query(
+      "SELECT weekday,opens_at,closes_at FROM salon_working_hours WHERE branch_id=$1 ORDER BY weekday,opens_at",
+      [createdBranch.id],
+    );
+    assert.equal(hoursRows.rowCount,3);
+    const branchServiceId="10000000-0000-4000-8000-000000000014";
+    const branchBarberId="10000000-0000-4000-8000-000000000015";
+    await pool.query(
+      "INSERT INTO services(id,salon_id,branch_id,name,duration_minutes,price_inr) VALUES($1,$2,$3,'Branch Cut',30,250)",
+      [branchServiceId,salonId,createdBranch.id],
+    );
+    await pool.query(
+      "INSERT INTO barbers(id,salon_id,branch_id,name) VALUES($1,$2,$3,'Branch Barber')",
+      [branchBarberId,salonId,createdBranch.id],
+    );
+    await pool.query("INSERT INTO barber_services(barber_id,service_id) VALUES($1,$2)",[branchBarberId,branchServiceId]);
+    await pool.query(
+      "INSERT INTO barber_schedules(barber_id,weekday,starts_at,ends_at) SELECT $1,day,time '00:00',time '23:59' FROM generate_series(0,6) day",
+      [branchBarberId],
+    );
+    const branchSlots=await fetch(
+      `${base}/api/availability?salonId=${salonId}&branchId=${createdBranch.id}&serviceIds=${branchServiceId}&date=2030-01-07`,
+    ).then((response)=>response.json());
+    const localClock=(value)=>new Intl.DateTimeFormat("en-GB",{
+      timeZone:"Asia/Kolkata",hour:"2-digit",minute:"2-digit",hourCycle:"h23",
+    }).format(new Date(value));
+    assert.ok(branchSlots.slots.length>0);
+    assert.ok(branchSlots.slots.every((slot)=>{
+      const start=localClock(slot.startAt);
+      const end=localClock(slot.endAt);
+      return (start>="09:00"&&end<="12:00")||(start>="13:00"&&end<="18:00");
+    }));
+    const closedDaySlots=await fetch(
+      `${base}/api/availability?salonId=${salonId}&branchId=${createdBranch.id}&serviceIds=${branchServiceId}&date=2030-01-06`,
+    ).then((response)=>response.json());
+    assert.deepEqual(closedDaySlots.slots,[]);
+    const updatedBranch=await fetch(`${base}/api/me/salons/${salonId}/branches/${createdBranch.id}`,{
+      method:"PATCH",headers:{"content-type":"application/json",authorization:`Bearer ${ownerToken}`},
+      body:JSON.stringify({name:"Downtown Studio"}),
+    });
+    assert.equal(updatedBranch.status,200);
+    assert.equal((await updatedBranch.json()).name,"Downtown Studio");
+    const foreignBranch=await fetch(`${base}/api/me/salons/${otherSalonId}/branches/${createdBranch.id}/working-hours`,{
+      headers:{authorization:`Bearer ${ownerToken}`},
+    });
+    assert.equal(foreignBranch.status,403);
+    const branchAudit=await pool.query(
+      "SELECT count(*) FROM audit_logs WHERE resource_id=$1 AND action IN ('salon_branch_created','salon_branch_updated','salon_branch_hours_updated')",
+      [createdBranch.id],
+    );
+    assert.equal(Number(branchAudit.rows[0].count),3);
+    const salonPolicy=await fetch(`${base}/api/engine/salons/${salonId}/policy`,{headers:{authorization:`Bearer ${ownerToken}`}});
+    assert.equal(salonPolicy.status,200);
+    assert.equal((await salonPolicy.json()).type,"hybrid");
+    const foreignPolicy=await fetch(`${base}/api/engine/salons/${otherSalonId}/policy`,{headers:{authorization:`Bearer ${ownerToken}`}});
+    assert.equal(foreignPolicy.status,403);
     const branchStaff=await fetch(`${base}/api/auth/dev-login`,{
       method:"POST",headers:{"content-type":"application/json"},
       body:JSON.stringify({phone:"+19990000020",role:"staff",salonId,branchId}),
     }).then((response)=>response.json());
+    const branchPayments=await fetch(`${base}/api/payments`,{
+      headers:{authorization:`Bearer ${branchStaff.token}`},
+    }).then((response)=>response.json());
+    assert.ok(branchPayments.some((payment)=>payment.visitId===paymentVisitId));
+    const otherBranchStaff=await fetch(`${base}/api/auth/dev-login`,{
+      method:"POST",headers:{"content-type":"application/json"},
+      body:JSON.stringify({phone:"+19990000024",role:"staff",salonId,branchId:otherBranchId}),
+    }).then((response)=>response.json());
+    const isolatedPayments=await fetch(`${base}/api/payments`,{
+      headers:{authorization:`Bearer ${otherBranchStaff.token}`},
+    }).then((response)=>response.json());
+    assert.equal(isolatedPayments.some((payment)=>payment.visitId===paymentVisitId),false);
+    const ownerSchedule=await fetch(`${base}/api/engine/barbers/${barberId}/schedule`,{headers:{authorization:`Bearer ${ownerToken}`}});
+    assert.equal(ownerSchedule.status,200);
+    assert.equal((await ownerSchedule.json()).length,7);
+    const schedulePeriods=Array.from({length:7},(_unused,weekday)=>({weekday,startsAt:"00:00",endsAt:"23:59"}));
+    const scheduleWrite=await fetch(`${base}/api/engine/barbers/${barberId}/schedule`,{
+      method:"PUT",headers:{"content-type":"application/json",authorization:`Bearer ${ownerToken}`},
+      body:JSON.stringify({schedules:schedulePeriods}),
+    });
+    assert.equal(scheduleWrite.status,200);
+    assert.equal((await scheduleWrite.json()).length,7);
+    const invalidSchedule=await fetch(`${base}/api/engine/barbers/${barberId}/schedule`,{
+      method:"PUT",headers:{"content-type":"application/json",authorization:`Bearer ${ownerToken}`},
+      body:JSON.stringify({schedules:[
+        {weekday:1,startsAt:"09:00",endsAt:"13:00"},
+        {weekday:1,startsAt:"12:00",endsAt:"17:00"},
+      ]}),
+    });
+    assert.equal(invalidSchedule.status,400);
+    const branchSchedule=await fetch(`${base}/api/engine/barbers/${barberId}/schedule`,{headers:{authorization:`Bearer ${branchStaff.token}`}});
+    assert.equal(branchSchedule.status,200);
+    const branchScheduleDenied=await fetch(`${base}/api/engine/barbers/${otherBranchBarberId}/schedule`,{headers:{authorization:`Bearer ${branchStaff.token}`}});
+    assert.equal(branchScheduleDenied.status,403);
+    const foreignSalonSchedule=await fetch(`${base}/api/engine/barbers/${foreignSalonBarberId}/schedule`,{headers:{authorization:`Bearer ${ownerToken}`}});
+    assert.equal(foreignSalonSchedule.status,403);
+    const customerSchedule=await fetch(`${base}/api/engine/barbers/${barberId}/schedule`,{headers:{authorization:`Bearer ${customerToken}`}});
+    assert.equal(customerSchedule.status,403);
+    const scheduleAudit=await pool.query(
+      "SELECT action FROM audit_logs WHERE resource_id=$1 AND action='barber_schedule_updated'",[barberId],
+    );
+    assert.equal(scheduleAudit.rowCount,1);
+    const branchSalons=await fetch(`${base}/api/me/salons`,{headers:{authorization:`Bearer ${branchStaff.token}`}}).then((response)=>response.json());
+    assert.equal(branchSalons[0].branchId,branchId);
     const branchService=await fetch(`${base}/api/services`,{
       method:"POST",headers:{"content-type":"application/json",authorization:`Bearer ${branchStaff.token}`},
       body:JSON.stringify({salonId,branchId,name:"Branch service",duration:20,price:200}),
     });
     assert.equal(branchService.status,201);
+    const branchServiceRecord=await branchService.json();
+    const editedService=await fetch(`${base}/api/services/${branchServiceRecord.id}`,{
+      method:"PATCH",headers:{"content-type":"application/json",authorization:`Bearer ${branchStaff.token}`},
+      body:JSON.stringify({name:"Branch service updated",duration:25,price:225}),
+    });
+    assert.equal(editedService.status,200);
+    const editedServiceRecord=await editedService.json();
+    assert.equal(editedServiceRecord.duration,25);
+    assert.equal(editedServiceRecord.price,225);
+    const editedServiceDb=await pool.query("SELECT name,duration_minutes,price_inr FROM services WHERE id=$1",[branchServiceRecord.id]);
+    assert.equal(editedServiceDb.rows[0].name,"Branch service updated");
+    assert.equal(editedServiceDb.rows[0].duration_minutes,25);
+    assert.equal(Number(editedServiceDb.rows[0].price_inr),225);
+    const crossBranchServiceEdit=await fetch(`${base}/api/services/${otherBranchServiceId}`,{
+      method:"PATCH",headers:{"content-type":"application/json",authorization:`Bearer ${branchStaff.token}`},
+      body:JSON.stringify({price:600}),
+    });
+    assert.equal(crossBranchServiceEdit.status,403);
     const customerIdentity=await fetch(`${base}/api/auth/me`,{headers:{authorization:`Bearer ${customerToken}`}}).then((response)=>response.json());
+    const customerProfileHeaders={authorization:`Bearer ${customerToken}`};
+    const customerProfileUpdate=await fetch(`${base}/api/me/profile`,{
+      method:"PATCH",headers:{"content-type":"application/json",authorization:`Bearer ${customerToken}`},
+      body:JSON.stringify({displayName:"Postgres QA Customer",email:"pg.qa.customer@example.com"}),
+    });
+    assert.equal(customerProfileUpdate.status,200);
+    const customerProfile=await customerProfileUpdate.json();
+    assert.equal(customerProfile.displayName,"Postgres QA Customer");
+    assert.equal(customerProfile.email,"pg.qa.customer@example.com");
+    const duplicateEmailCustomerToken=await devLogin("+19990000814","customer");
+    const duplicateProfileEmail=await fetch(`${base}/api/me/profile`,{
+      method:"PATCH",headers:{"content-type":"application/json",authorization:`Bearer ${duplicateEmailCustomerToken}`},
+      body:JSON.stringify({email:"pg.qa.customer@example.com"}),
+    });
+    assert.equal(duplicateProfileEmail.status,409);
+    const persistedProfile=await fetch(`${base}/api/me/profile`,{headers:customerProfileHeaders}).then((response)=>response.json());
+    assert.equal(persistedProfile.email,"pg.qa.customer@example.com");
     const attemptedBarberElevation=await fetch(`${base}/api/barbers`,{
       method:"POST",headers:{"content-type":"application/json",authorization:`Bearer ${ownerToken}`},
       body:JSON.stringify({salonId,branchId,name:"Linked customer",userId:customerIdentity.id}),
@@ -130,6 +460,18 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     const otherCustomerToken=await devLogin("+19990000013","customer");
     const ownVisits=await fetch(`${base}/api/visits`,{headers:{authorization:`Bearer ${otherCustomerToken}`}});
     assert.deepEqual(await ownVisits.json(),[]);
+    const saveHeaders={authorization:`Bearer ${customerToken}`};
+    const concurrentSaves=await Promise.all(Array.from({length:5},()=>fetch(`${base}/api/me/saved-salons/${salonId}`,{method:"PUT",headers:saveHeaders})));
+    assert.ok(concurrentSaves.every((response)=>response.status===204));
+    const savedByCustomer=await fetch(`${base}/api/me/saved-salons`,{headers:saveHeaders});
+    assert.deepEqual((await savedByCustomer.json()).map((salon)=>salon.id),[salonId]);
+    const savedByOtherCustomer=await fetch(`${base}/api/me/saved-salons`,{headers:{authorization:`Bearer ${otherCustomerToken}`}});
+    assert.deepEqual(await savedByOtherCustomer.json(),[]);
+    const ownerCannotSave=await fetch(`${base}/api/me/saved-salons/${salonId}`,{method:"PUT",headers:{authorization:`Bearer ${ownerToken}`}});
+    assert.equal(ownerCannotSave.status,403);
+    const deletedSavedSalon=await fetch(`${base}/api/me/saved-salons/${salonId}`,{method:"DELETE",headers:saveHeaders});
+    assert.equal(deletedSavedSalon.status,204);
+    assert.deepEqual(await (await fetch(`${base}/api/me/saved-salons`,{headers:saveHeaders})).json(),[]);
     const otherBranchVisitResponse=await fetch(`${base}/api/visits`,{
       method:"POST",headers:{"content-type":"application/json",authorization:`Bearer ${otherCustomerToken}`},
       body:JSON.stringify({salonId,customer:"Branch B customer",serviceId:otherBranchServiceId}),
@@ -149,7 +491,7 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     assert.ok(!branchQueue.some((entry)=>entry.id===otherBranchVisit.id));
     const auditTargetId="10000000-0000-4000-8000-00000000000b";
     await pool.query("INSERT INTO notifications(id,salon_id,type) VALUES($1,$2,'test')",[auditTargetId,salonId]);
-    const adminToken=await devLogin("+19990000021","super_admin");
+    const adminToken=await devLogin("+19990000023","super_admin");
     const adminDelete=await fetch(`${base}/api/notifications/${auditTargetId}`,{
       method:"DELETE",headers:{authorization:`Bearer ${adminToken}`},
     });
@@ -172,6 +514,34 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     });
     assert.equal(appointmentResponse.status,201);
     const appointment=await appointmentResponse.json();
+    const guestAppointmentResponse=await fetch(`${base}/api/engine/appointments`,{
+      method:"POST",headers:{"content-type":"application/json",authorization:`Bearer ${ownerToken}`},
+      body:JSON.stringify({
+        salonId,branchId,barberId,serviceId,customer:"Phone Booking Guest",startAt:"2032-01-04T10:00:00Z",
+      }),
+    });
+    assert.equal(guestAppointmentResponse.status,201);
+    const guestAppointment=await guestAppointmentResponse.json();
+    assert.equal(guestAppointment.branchId,branchId);
+    const guestVisit=await pool.query("SELECT channel,customer_id,assigned_barber_id FROM visits WHERE appointment_id=$1",[guestAppointment.id]);
+    assert.equal(guestVisit.rows[0].channel,"appointment");
+    assert.equal(guestVisit.rows[0].customer_id,null);
+    assert.equal(guestVisit.rows[0].assigned_barber_id,barberId);
+    const guestAudit=await pool.query("SELECT actor_id FROM audit_logs WHERE resource_id=$1 AND action='appointment_created'",[guestAppointment.id]);
+    assert.equal(guestAudit.rows[0].actor_id,(await fetch(`${base}/api/auth/me`,{headers:{authorization:`Bearer ${ownerToken}`}}).then((response)=>response.json())).id);
+    const foreignGuestAppointment=await fetch(`${base}/api/engine/appointments`,{
+      method:"POST",headers:{"content-type":"application/json",authorization:`Bearer ${ownerToken}`},
+      body:JSON.stringify({salonId:otherSalonId,serviceId,customer:"Foreign guest",startAt:"2032-01-06T10:00:00Z"}),
+    });
+    assert.equal(foreignGuestAppointment.status,403);
+    const conflictingPeriods=Array.from({length:7},(_unused,weekday)=>({weekday,startsAt:"09:00",endsAt:"10:00"}));
+    const rejectedSchedule=await fetch(`${base}/api/engine/barbers/${barberId}/schedule`,{
+      method:"PUT",headers:{"content-type":"application/json",authorization:`Bearer ${ownerToken}`},
+      body:JSON.stringify({schedules:conflictingPeriods}),
+    });
+    assert.equal(rejectedSchedule.status,409);
+    const persistedPeriods=await fetch(`${base}/api/engine/barbers/${barberId}/schedule`,{headers:{authorization:`Bearer ${ownerToken}`}}).then((response)=>response.json());
+    assert.equal(persistedPeriods.length,7);
     const otherBookings=await fetch(`${base}/api/appointments`,{headers:{authorization:`Bearer ${otherCustomerToken}`}});
     assert.deepEqual(await otherBookings.json(),[]);
     const forgedCancel=await fetch(`${base}/api/appointments/${appointment.id}/status`,{
@@ -273,8 +643,9 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     assert.ok(newCookie.startsWith("trimtime_refresh="));
   });
 
-  const first = await scheduling.assignBarber(visitA, barberId);
-  await assert.rejects(scheduling.assignBarber(visitB, barberId), /active assignment/);
+  const assignmentAt = "2030-01-02T10:00:00Z";
+  const first = await scheduling.assignBarber(visitA, barberId, null, assignmentAt);
+  await assert.rejects(scheduling.assignBarber(visitB, barberId, null, assignmentAt), /active assignment/);
   assert.equal(first.assigned_barber_id, barberId);
 
   await t.test("appointment transaction links one unified visit and cancellation removes it from queue",async()=>{
@@ -292,6 +663,33 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     assert.equal((await pool.query("SELECT 1 FROM queue_entries WHERE visit_id=$1",[linked.rows[0].id])).rowCount,0);
   });
 
+  await t.test("appointment rescheduling updates its linked visit atomically",async()=>{
+    const appointment=await repositories.appointments.create({
+      salonId,barberId,customer:"Rescheduled",serviceId,startAt:"2030-01-04T10:00:00Z"
+    });
+    const moved=await repositories.appointments.reschedule(appointment.id,{
+      startAt:"2030-01-04T11:00:00Z",
+    });
+    assert.equal(new Date(moved.starts_at).toISOString(),"2030-01-04T11:00:00.000Z");
+    const linked=await pool.query("SELECT appointment_at,assigned_barber_id FROM visits WHERE appointment_id=$1",[appointment.id]);
+    assert.equal(new Date(linked.rows[0].appointment_at).toISOString(),"2030-01-04T11:00:00.000Z");
+    assert.equal(linked.rows[0].assigned_barber_id,barberId);
+    await pool.query("UPDATE visits SET status='checked_in',physical_checked_in=true WHERE appointment_id=$1",[appointment.id]);
+    await assert.rejects(repositories.appointments.reschedule(appointment.id,{startAt:"2030-01-04T12:00:00Z"}),/arrived or active visit/);
+  });
+
+  await t.test("PostgreSQL check-in records early arrival without treating On The Way as arrival",async()=>{
+    const visit=await scheduling.createVisit({
+      salonId,customer:"Early Customer",channel:"appointment",serviceIds:[serviceId],
+      status:"requested",physicalCheckedIn:false,appointmentAt:"2030-01-05T10:00:00Z",
+    });
+    const onTheWay=await scheduling.markOnTheWay(visit.id);
+    assert.equal(onTheWay.physical_checked_in,false);
+    const checkedIn=await scheduling.checkIn(visit.id,null,"2030-01-05T09:30:00Z");
+    assert.equal(checkedIn.physical_checked_in,true);
+    assert.equal(checkedIn.arrival_classification,"early");
+  });
+
   await t.test("concurrent appointment requests for same barber/time have one winner",async()=>{
     await scheduling.setVisitStatus(visitA,"completed");
     const requests=await Promise.allSettled(["One","Two"].map((customer)=>repositories.appointments.create({
@@ -299,7 +697,7 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     })));
     assert.equal(requests.filter((entry)=>entry.status==="fulfilled").length,1);
     assert.equal(requests.filter((entry)=>entry.status==="rejected").length,1);
-    assert.match(requests.find((entry)=>entry.status==="rejected").reason.message,/slot is no longer available/);
+    assert.match(requests.find((entry)=>entry.status==="rejected").reason.message,/slot is unavailable/);
   });
 
   await t.test("visit creation serializes duplicate customers and inserts queue atomically",async()=>{
@@ -315,8 +713,8 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     const second=await scheduling.createVisit({salonId,customer:"Assign A",serviceIds:[serviceId]});
     const third=await scheduling.createVisit({salonId,customer:"Assign B",serviceIds:[serviceId]});
     const assignments=await Promise.allSettled([
-      scheduling.assignBarber(second.id,barberId),
-      scheduling.assignBarber(third.id,barberId)
+      scheduling.assignBarber(second.id,barberId,null,assignmentAt),
+      scheduling.assignBarber(third.id,barberId,null,assignmentAt)
     ]);
     assert.equal(assignments.filter((entry)=>entry.status==="fulfilled").length,1);
     assert.equal(assignments.filter((entry)=>entry.status==="rejected").length,1);

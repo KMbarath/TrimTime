@@ -16,7 +16,7 @@ async function reset() {
   await fs.writeFile(dataFile, JSON.stringify({
     users: [], salons: [], services: [], barbers: [], visits: [], appointments: [],
     notifications: [], payments: [], subscriptions: [], reviews: [], complaints: [],
-    auditLogs: [], salonPolicies: []
+    auditLogs: [], salonPolicies: [], savedSalons: []
   }, null, 2));
 }
 
@@ -65,12 +65,21 @@ test("01 empty database health", async () => {
 });
 
 test("setup salon, services and barbers", async () => {
-  const salon = await api("POST", "/api/salons", { id: "SALON", name: "Test Salon" });
+  const salon = await api("POST", "/api/salons", {
+    id: "SALON", name: "Test Salon", latitude: 12.935, longitude: 77.625,
+    locality: "Koramangala", city: "Bengaluru", pinCode: "560034"
+  });
   assert.equal(salon.status, 201);
   const haircut = await api("POST", "/api/services", { id: "CUT", salonId: "SALON", name: "Cut", duration: 30 });
   const color = await api("POST", "/api/services", { id: "COLOR", salonId: "SALON", name: "Color", duration: 60 });
   await api("POST", "/api/barbers", { id: "B1", salonId: "SALON", name: "One", serviceIds: ["CUT"] });
   await api("POST", "/api/barbers", { id: "B2", salonId: "SALON", name: "Two", serviceIds: ["CUT", "COLOR"] });
+  const fixture = JSON.parse(await fs.readFile(dataFile, "utf8"));
+  fixture.schedules = ["B1", "B2"].flatMap((barberId) =>
+    Array.from({ length: 7 }, (_unused, weekday) => ({
+      barberId, weekday, start: "00:00", end: "23:59",
+    })));
+  await fs.writeFile(dataFile, JSON.stringify(fixture, null, 2));
   assert.equal(haircut.status, 201);
   assert.equal(color.status, 201);
   const ownerLogin = await api("POST", "/api/auth/dev-login", {
@@ -78,6 +87,405 @@ test("setup salon, services and barbers", async () => {
   }, {});
   assert.equal(ownerLogin.status, 200);
   staff = { authorization: `Bearer ${ownerLogin.body.token}` };
+});
+
+test("customers can submit one verified review only for their own completed visit", async () => {
+  const login = await api("POST", "/api/auth/dev-login", {
+    phone: "+19990000047", role: "customer",
+  }, {});
+  const customerHeaders = { authorization: `Bearer ${login.body.token}` };
+  const data = JSON.parse(await fs.readFile(dataFile, "utf8"));
+  data.visits.push(
+    { id: "DONE-REVIEW", salonId: "SALON", customerId: login.body.user.id, status: "completed" },
+    { id: "ACTIVE-REVIEW", salonId: "SALON", customerId: login.body.user.id, status: "serving" },
+    { id: "OTHER-CUSTOMER-REVIEW", salonId: "SALON", customerId: "someone-else", status: "completed" },
+  );
+  await fs.writeFile(dataFile, JSON.stringify(data, null, 2));
+
+  const submitted = await api("POST", "/api/reviews", {
+    visitId: "DONE-REVIEW", rating: 5, comment: "Great service",
+    salonId: "forged-salon", customerId: "forged-customer", verified: false,
+  }, customerHeaders);
+  assert.equal(submitted.status, 201);
+  assert.equal(submitted.body.verified, true);
+  assert.equal(submitted.body.salonId, "SALON");
+  assert.equal(submitted.body.customerId, login.body.user.id);
+  assert.equal((await api("POST", "/api/reviews", {
+    visitId: "DONE-REVIEW", rating: 4,
+  }, customerHeaders)).status, 409);
+  assert.equal((await api("POST", "/api/reviews", {
+    visitId: "ACTIVE-REVIEW", rating: 5,
+  }, customerHeaders)).status, 409);
+  assert.equal((await api("POST", "/api/reviews", {
+    visitId: "OTHER-CUSTOMER-REVIEW", rating: 5,
+  }, customerHeaders)).status, 403);
+  assert.equal((await api("POST", "/api/reviews", {
+    visitId: "DONE-REVIEW", rating: 6,
+  }, customerHeaders)).status, 400);
+  const reviews = await api("GET", "/api/reviews", undefined, customerHeaders);
+  assert.deepEqual(reviews.body.map((review) => review.visitId), ["DONE-REVIEW"]);
+});
+
+test("owner records one cash or UPI payment for a completed visit", async () => {
+  const data = JSON.parse(await fs.readFile(dataFile, "utf8"));
+  data.visits.push({
+    id: "COMPLETED-PAYMENT",
+    salonId: "SALON",
+    customerId: "CUSTOMER-PAYMENT",
+    customerName: "Payment Customer",
+    status: "completed",
+  });
+  data.visits.push({ id: "ACTIVE-PAYMENT", salonId: "SALON", status: "serving" });
+  data.payments = [];
+  await fs.writeFile(dataFile, JSON.stringify(data, null, 2));
+
+  const request = () => api("POST", "/api/engine/visits/COMPLETED-PAYMENT/payment", {
+    amount: 450.5,
+    method: "upi",
+    salonId: "FORGED-SALON",
+    customerId: "FORGED-CUSTOMER",
+    status: "pending",
+  }, staff);
+  const concurrent = await Promise.all([request(), request()]);
+  assert.deepEqual(concurrent.map((result) => result.status).sort(), [201, 409]);
+  const payment = concurrent.find((result) => result.status === 201).body;
+  assert.equal(payment.salonId, "SALON");
+  assert.equal(payment.customerId, "CUSTOMER-PAYMENT");
+  assert.equal(payment.visitId, "COMPLETED-PAYMENT");
+  assert.equal(payment.amount, 450.5);
+  assert.equal(payment.method, "upi");
+  assert.equal(payment.status, "paid");
+
+  assert.equal((await api("POST", "/api/engine/visits/ACTIVE-PAYMENT/payment", {
+    amount: 100, method: "cash",
+  }, staff)).status, 409);
+  assert.equal((await api("POST", "/api/engine/visits/COMPLETED-PAYMENT/payment", {
+    amount: 100, method: "card",
+  }, staff)).status, 400);
+  assert.equal((await api("POST", "/api/engine/visits/COMPLETED-PAYMENT/payment", {
+    amount: 100.001, method: "cash",
+  }, staff)).status, 400);
+  assert.equal((await api("POST", "/api/payments", {
+    salonId: "SALON", amount: 100, status: "paid",
+  }, staff)).status, 409);
+  const customerLogin = await api("POST", "/api/auth/dev-login", {
+    phone: "+19990000049", role: "customer",
+  }, {});
+  assert.equal((await api("POST", "/api/engine/visits/COMPLETED-PAYMENT/payment", {
+    amount: 100, method: "cash",
+  }, { authorization: `Bearer ${customerLogin.body.token}` })).status, 403);
+  const stored = JSON.parse(await fs.readFile(dataFile, "utf8"));
+  assert.equal(stored.payments.length, 1);
+  assert.ok(stored.auditLogs.some((entry) => entry.action === "visit_payment_recorded"
+    && entry.resourceId === "COMPLETED-PAYMENT"));
+});
+
+test("owner salon and policy reads are authenticated and tenant-scoped", async () => {
+  const salons = await api("GET", "/api/me/salons", undefined, staff);
+  assert.equal(salons.status, 200);
+  assert.deepEqual(salons.body.map((salon) => salon.id), ["SALON"]);
+
+  const policy = await api("GET", "/api/engine/salons/SALON/policy", undefined, staff);
+  assert.equal(policy.status, 200);
+  assert.equal(policy.body.type, "hybrid");
+
+  const foreignPolicy = await api("GET", "/api/engine/salons/OTHER/policy", undefined, staff);
+  assert.equal(foreignPolicy.status, 403);
+
+  const customerLogin = await api("POST", "/api/auth/dev-login", {
+    phone: "+19990000004", role: "customer",
+  }, {});
+  const customerSalons = await api("GET", "/api/me/salons", undefined, {
+    authorization: `Bearer ${customerLogin.body.token}`,
+  });
+  assert.equal(customerSalons.status, 403);
+});
+
+test("owner branch management validates scope and replaces weekly opening hours", async () => {
+  assert.equal((await api("GET", "/api/auth/me", undefined, staff)).body.role, "owner");
+  const created = await api("POST", "/api/me/salons/SALON/branches", {
+    name: "Downtown",
+    address: "12 Main Road",
+    timezone: "Asia/Kolkata",
+  }, staff);
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const branchId = created.body.id;
+  assert.equal(created.body.salonId, "SALON");
+  assert.equal(created.body.name, "Downtown");
+  const secondBranch = await api("POST", "/api/me/salons/SALON/branches", {
+    name: "Airport",
+  }, staff);
+  assert.equal(secondBranch.status, 201);
+
+  const branches = await api("GET", "/api/me/salons/SALON/branches", undefined, staff);
+  assert.equal(branches.status, 200);
+  assert.equal(branches.body.length, 2);
+  assert.equal(branches.body[0].id, branchId);
+
+  const hours = [
+    { weekday: 1, opensAt: "09:00", closesAt: "12:00" },
+    { weekday: 1, opensAt: "13:00", closesAt: "18:00" },
+    { weekday: 6, opensAt: "10:00", closesAt: "16:00" },
+  ];
+  const savedHours = await api("PUT", `/api/me/salons/SALON/branches/${branchId}/working-hours`, { hours }, staff);
+  assert.equal(savedHours.status, 200);
+  assert.deepEqual(savedHours.body, hours);
+  const mondaySlots = await api("GET", `/api/availability?salonId=SALON&branchId=${branchId}&serviceIds=CUT&date=2030-01-07`, undefined, {});
+  assert.equal(mondaySlots.status, 200);
+  const localClock = (value) => new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).format(new Date(value));
+  assert.ok(mondaySlots.body.slots.length > 0);
+  assert.ok(mondaySlots.body.slots.every((slot) => {
+    const start = localClock(slot.startAt);
+    const end = localClock(slot.endAt);
+    return (start >= "09:00" && end <= "12:00") || (start >= "13:00" && end <= "18:00");
+  }));
+  const sundaySlots = await api("GET", `/api/availability?salonId=SALON&branchId=${branchId}&serviceIds=CUT&date=2030-01-06`, undefined, {});
+  assert.deepEqual(sundaySlots.body.slots, []);
+  const overlapping = await api("PUT", `/api/me/salons/SALON/branches/${branchId}/working-hours`, {
+    hours: [
+      { weekday: 1, opensAt: "09:00", closesAt: "13:00" },
+      { weekday: 1, opensAt: "12:00", closesAt: "17:00" },
+    ],
+  }, staff);
+  assert.equal(overlapping.status, 400);
+  assert.deepEqual((await api("GET", `/api/me/salons/SALON/branches/${branchId}/working-hours`, undefined, staff)).body, hours);
+  assert.equal((await api("PUT", `/api/me/salons/SALON/branches/${branchId}/working-hours`, {
+    hours: [{ weekday: 1, opensAt: "09:00:00", closesAt: "18:00" }],
+  }, staff)).status, 400);
+  const updatedBranch = await api("PATCH", `/api/me/salons/SALON/branches/${branchId}`, {
+    name: "Downtown Studio",
+  }, staff);
+  assert.equal(updatedBranch.status, 200);
+  assert.equal(updatedBranch.body.name, "Downtown Studio");
+  assert.equal((await api("PATCH", `/api/me/salons/SALON/branches/${branchId}`, {
+    timezone: "UTC",
+  }, staff)).status, 400);
+
+  const foreign = await api("POST", "/api/me/salons/OTHER/branches", { name: "Other" }, staff);
+  assert.equal(foreign.status, 403);
+  const scopedOwner = await api("POST", "/api/auth/dev-login", {
+    phone: "+19990000050", role: "owner", salonId: "SALON", branchId,
+  }, {});
+  const scopedHeaders = { authorization: `Bearer ${scopedOwner.body.token}` };
+  const scopedBranches = await api("GET", "/api/me/salons/SALON/branches", undefined, scopedHeaders);
+  assert.equal(scopedBranches.status, 200, JSON.stringify(scopedBranches.body));
+  assert.deepEqual(scopedBranches.body.map((branch) => branch.id), [branchId]);
+  assert.equal((await api("GET", `/api/me/salons/SALON/branches/${secondBranch.body.id}/working-hours`, undefined, scopedHeaders)).status, 403);
+  assert.equal((await api("POST", "/api/me/salons/SALON/branches", { name: "Forbidden" }, scopedHeaders)).status, 403);
+  const customer = await api("POST", "/api/auth/dev-login", {
+    phone: "+19990000048", role: "customer",
+  }, {});
+  assert.equal((await api("GET", "/api/me/salons/SALON/branches", undefined, {
+    authorization: `Bearer ${customer.body.token}`,
+  })).status, 403);
+
+  const data = JSON.parse(await fs.readFile(dataFile, "utf8"));
+  assert.ok(data.auditLogs.some((entry) => entry.action === "salon_branch_created" && entry.resourceId === branchId));
+  assert.ok(data.auditLogs.some((entry) => entry.action === "salon_branch_hours_updated" && entry.resourceId === branchId));
+});
+
+test("owner barber schedules are validated, auditable, and salon-scoped", async () => {
+  const initial=await api("GET","/api/engine/barbers/B1/schedule",undefined,staff);
+  assert.equal(initial.status,200);
+  assert.equal(initial.body.length,7);
+
+  const schedules=[
+    {weekday:1,startsAt:"09:00",endsAt:"12:00"},
+    {weekday:1,startsAt:"13:00",endsAt:"17:00"},
+    {weekday:4,startsAt:"10:00",endsAt:"16:00"},
+  ];
+  const saved=await api("PUT","/api/engine/barbers/B1/schedule",{schedules},staff);
+  assert.equal(saved.status,200);
+  assert.deepEqual(saved.body.map(({weekday,startsAt,endsAt})=>({weekday,startsAt,endsAt})),schedules);
+
+  const invalid=await api("PUT","/api/engine/barbers/B1/schedule",{
+    schedules:[{weekday:1,startsAt:"09:00",endsAt:"13:00"},{weekday:1,startsAt:"12:00",endsAt:"17:00"}],
+  },staff);
+  assert.equal(invalid.status,400);
+  assert.deepEqual((await api("GET","/api/engine/barbers/B1/schedule",undefined,staff)).body.map(({weekday,startsAt,endsAt})=>({weekday,startsAt,endsAt})),schedules);
+  const data=JSON.parse(await fs.readFile(dataFile,"utf8"));
+  assert.ok(data.auditLogs.some((entry)=>entry.resourceId==="B1"&&entry.action==="barber_schedule_updated"));
+
+  const customer=await api("POST","/api/auth/dev-login",{phone:"+19990000045",role:"customer"},{});
+  assert.equal((await api("GET","/api/engine/barbers/B1/schedule",undefined,{
+    authorization:`Bearer ${customer.body.token}`,
+  })).status,403);
+});
+
+test("owner service edits validate fields, preserve records, and stay salon-scoped", async () => {
+  const updated=await api("PATCH","/api/services/CUT",{price:350,duration:35},staff);
+  assert.equal(updated.status,200);
+  assert.equal(updated.body.price,350);
+  assert.equal(updated.body.duration,35);
+  assert.equal((await api("GET","/api/services?salonId=SALON",undefined,{})).body.find((item)=>item.id==="CUT").price,350);
+  assert.equal((await api("PATCH","/api/services/CUT",{price:-1},staff)).status,400);
+  const customer=await api("POST","/api/auth/dev-login",{phone:"+19990000046",role:"customer"},{});
+  assert.equal((await api("PATCH","/api/services/CUT",{price:400},{
+    authorization:`Bearer ${customer.body.token}`,
+  })).status,403);
+});
+
+test("public discovery searches salon location and service without exposing private records", async () => {
+  const result = await api("GET", "/api/discovery?q=koramangala&service=cut&sort=nearest", undefined, {});
+  assert.equal(result.status, 200);
+  assert.equal(result.body.total, 2);
+  assert.ok(result.body.items.every((item) => item.salonId === "SALON" && item.latitude === 12.935));
+  assert.ok(result.body.items.every((item) => item.services[0].name === "Cut"));
+  assert.equal(Object.hasOwn(result.body.items[0], "customerName"), false);
+  assert.equal((await api("GET", "/api/discovery?latitude=91&longitude=77", undefined, {})).status, 400);
+});
+
+test("owner map-pin writes require verified salon membership and valid coordinates", async () => {
+  assert.equal((await api("PATCH", "/api/me/salons/SALON/location", {
+    latitude: 12.97, longitude: 77.61
+  }, staff)).status, 200);
+  const salons = await api("GET", "/api/me/salons", undefined, staff);
+  assert.equal(salons.body[0].latitude, 12.97);
+  assert.equal(salons.body[0].longitude, 77.61);
+  assert.equal((await api("PATCH", "/api/me/salons/OTHER/location", {
+    latitude: 12.97, longitude: 77.61
+  }, staff)).status, 403);
+  assert.equal((await api("PATCH", "/api/me/salons/SALON/location", {
+    latitude: 12.97
+  }, staff)).status, 400);
+  assert.equal((await api("PATCH", "/api/me/salons/SALON/location", {
+    latitude: 12.97, longitude: 77.61
+  }, {})).status, 401);
+});
+
+test("public appointment availability uses barber skills and configured schedules", async () => {
+  const cut = await api("GET", "/api/availability?salonId=SALON&serviceIds=CUT&date=2030-01-03", undefined, {});
+  assert.equal(cut.status, 200);
+  assert.ok(cut.body.slots.some((slot) => slot.barberId === "B1"));
+  const color = await api("GET", "/api/availability?salonId=SALON&serviceIds=COLOR&date=2030-01-03", undefined, {});
+  assert.equal(color.status, 200);
+  assert.ok(color.body.slots.length > 0);
+  assert.ok(color.body.slots.every((slot) => slot.barberId === "B2"));
+  const noSkill = await api("GET", "/api/availability?salonId=SALON&serviceIds=COLOR&barberId=B1&date=2030-01-03", undefined, {});
+  assert.equal(noSkill.status, 200);
+  assert.deepEqual(noSkill.body.slots, []);
+  assert.equal((await api("GET", "/api/availability?salonId=SALON&serviceIds=CUT&date=2030-02-31", undefined, {})).status, 400);
+});
+
+test("customer appointment booking creates a linked visit and rescheduling revalidates availability", async () => {
+  const phone = "+19990000042";
+  const challenge = await api("POST", "/api/auth/request-otp", { phone }, {});
+  assert.ok(challenge.body.developmentCode);
+  const login = await api("POST", "/api/auth/verify-otp", { phone, code: challenge.body.developmentCode }, {});
+  assert.equal(login.status, 200);
+  const customerAuth = { authorization: `Bearer ${login.body.token}` };
+  const discovery = await api("GET", "/api/discovery?q=Test", undefined, customerAuth);
+  assert.ok(discovery.body.items.some(item => item.salonId === "SALON"));
+  const booking = await api("POST", "/api/appointments", {
+    customer: "Booked Customer",
+    salonId: "SALON",
+    serviceIds: ["CUT", "COLOR"],
+    startAt: "2030-01-03T10:00:00.000Z",
+  }, customerAuth);
+  assert.equal(booking.status, 201);
+  assert.deepEqual(booking.body.serviceIds, ["CUT", "COLOR"]);
+  const data = JSON.parse(await fs.readFile(dataFile, "utf8"));
+  const linked = data.visits.find((visit) => visit.appointmentId === booking.body.id);
+  assert.ok(linked);
+  assert.equal(linked.status, "requested");
+  assert.equal(linked.physicalCheckedIn, false);
+  assert.equal(linked.assignedBarberId, "B2");
+
+  const rescheduled = await api("PATCH", `/api/appointments/${booking.body.id}/reschedule`, {
+    startAt: "2030-01-03T11:00:00.000Z",
+  }, customerAuth);
+  assert.equal(rescheduled.status, 200);
+  assert.equal(rescheduled.body.startAt, "2030-01-03T11:00:00.000Z");
+  const updated = JSON.parse(await fs.readFile(dataFile, "utf8"));
+  assert.equal(updated.visits.find((visit) => visit.appointmentId === booking.body.id).appointmentAt, rescheduled.body.startAt);
+  assert.ok(updated.auditLogs.some((entry) => entry.resourceId === booking.body.id && entry.action === "appointment_rescheduled"));
+  const onTheWay = await api("POST", `/api/engine/visits/${linked.id}/on-the-way`, {}, customerAuth);
+  assert.equal(onTheWay.status, 200);
+  assert.equal(onTheWay.body.physicalCheckedIn, false);
+  const checkedIn = await api("POST", `/api/engine/visits/${linked.id}/check-in`, {
+    at: "2030-01-03T11:30:00.000Z",
+  }, customerAuth);
+  assert.equal(checkedIn.status, 200);
+  assert.equal(checkedIn.body.physicalCheckedIn, true);
+  assert.equal(checkedIn.body.arrivalClassification, "late");
+  const conflictingSchedule=await api("PUT","/api/engine/barbers/B2/schedule",{
+    schedules:[{weekday:4,startsAt:"09:00",endsAt:"10:00"}],
+  },staff);
+  assert.equal(conflictingSchedule.status,409);
+  assert.equal((await api("GET","/api/engine/barbers/B2/schedule",undefined,staff)).body.length,7);
+  const otherLogin = await api("POST", "/api/auth/dev-login", { phone: "+19990000043", role: "customer" }, {});
+  assert.equal((await api("PATCH", `/api/appointments/${booking.body.id}/reschedule`, {
+    startAt: "2030-01-03T12:00:00.000Z",
+  }, { authorization: `Bearer ${otherLogin.body.token}` })).status, 403);
+  const path = `/api/engine/visits/${linked.id}`;
+  const walkIn = await api("POST", "/api/engine/visits", {
+    customer: "Guest", salonId: "SALON", channel: "walk_in", serviceIds: ["CUT"],
+  }, staff);
+  assert.equal(walkIn.status, 201);
+  const queue = await api("GET", "/api/engine/salons/SALON/queue", undefined, staff);
+  for (const id of [walkIn.body.id, linked.id]) assert.ok(queue.body.some(entry => entry.id === id));
+  assert.equal((await api("PATCH", path + "/status", { status: "serving" }, staff)).status, 200);
+  assert.equal((await api("POST", path + "/extend", { minutes: 15 }, staff)).status, 200);
+  assert.equal((await api("PATCH", path + "/status", { status: "completed" }, staff)).status, 200);
+  const review = await api("POST", "/api/reviews", { visitId: linked.id, rating: 5 }, customerAuth);
+  assert.equal(review.status, 201);
+  for (const [day, status] of [[4, "cancelled"], [5, "no_show"]]) {
+    const next = await api("POST", "/api/appointments", {
+      customer: "Booked Customer", salonId: "SALON", serviceIds: ["CUT"],
+      startAt: `2030-01-0${day}T10:00:00.000Z`,
+    }, customerAuth);
+    assert.equal(next.status, 201);
+    const result = await api("PATCH", `/api/appointments/${next.body.id}/status`, { status },
+      status === "cancelled" ? customerAuth : staff);
+    assert.equal(result.status, 200);
+    const visits = await api("GET", "/api/visits", undefined, customerAuth);
+    assert.equal(visits.body.find(v => v.appointmentId === next.body.id).status, status);
+  }
+});
+
+test("salon staff can create a guest appointment through the unified availability engine", async () => {
+  const created=await api("POST","/api/engine/appointments",{
+    salonId:"SALON",customer:"Phone Booking Guest",serviceIds:["CUT"],startAt:"2031-02-03T10:00:00.000Z",
+  },staff);
+  assert.equal(created.status,201);
+  assert.equal(created.body.customer,"Phone Booking Guest");
+  assert.equal(created.body.serviceIds[0],"CUT");
+  assert.equal(created.body.status,"requested");
+  const data=JSON.parse(await fs.readFile(dataFile,"utf8"));
+  const linked=data.visits.find((visit)=>visit.appointmentId===created.body.id);
+  assert.ok(linked);
+  assert.equal(linked.customerId,null);
+  assert.equal(linked.channel,"appointment");
+  assert.equal(linked.assignedBarberId,created.body.barberId);
+  assert.ok(data.auditLogs.some((entry)=>entry.resourceId===created.body.id&&entry.actor));
+
+  const foreign=await api("POST","/api/engine/appointments",{
+    salonId:"OTHER",customer:"Foreign guest",serviceIds:["CUT"],startAt:"2031-02-03T10:00:00.000Z",
+  },staff);
+  assert.equal(foreign.status,403);
+});
+
+test("customer saved salons persist and remain scoped to the signed-in customer", async () => {
+  const firstLogin = await api("POST", "/api/auth/dev-login", {
+    phone: "+19990000040", role: "customer",
+  }, {});
+  const secondLogin = await api("POST", "/api/auth/dev-login", {
+    phone: "+19990000041", role: "customer",
+  }, {});
+  const firstAuth = { authorization: `Bearer ${firstLogin.body.token}` };
+  const secondAuth = { authorization: `Bearer ${secondLogin.body.token}` };
+
+  assert.deepEqual((await api("GET", "/api/me/saved-salons", undefined, firstAuth)).body, []);
+  assert.equal((await api("GET", "/api/me/saved-salons", undefined, staff)).status, 403);
+  assert.equal((await api("PUT", "/api/me/saved-salons/UNKNOWN", undefined, firstAuth)).status, 404);
+  assert.equal((await api("PUT", "/api/me/saved-salons/SALON", undefined, firstAuth)).status, 204);
+  assert.equal((await api("PUT", "/api/me/saved-salons/SALON", undefined, firstAuth)).status, 204);
+  assert.deepEqual((await api("GET", "/api/me/saved-salons", undefined, firstAuth)).body.map((salon) => salon.id), ["SALON"]);
+  assert.deepEqual((await api("GET", "/api/me/saved-salons", undefined, secondAuth)).body, []);
+  assert.equal((await api("DELETE", "/api/me/saved-salons/SALON", undefined, firstAuth)).status, 204);
+  assert.deepEqual((await api("GET", "/api/me/saved-salons", undefined, firstAuth)).body, []);
 });
 
 test("barber provisioning cannot link an arbitrary customer account", async () => {
@@ -138,11 +546,10 @@ test("08 barber multi-skill assignment succeeds", async () => {
 
 test("09 double barber assignment is prevented", async () => {
   const visit = await api("POST", "/api/engine/visits", { customer: "G", salonId: "SALON", channel: "walk_in", serviceId: "CUT" });
-  const first = await api("POST", `/api/engine/visits/${visit.body.id}/assign`, { barberId: "B1" }, staff);
   const secondVisit = await api("POST", "/api/engine/visits", { customer: "H", salonId: "SALON", channel: "walk_in", serviceId: "CUT" });
-  const second = await api("POST", `/api/engine/visits/${secondVisit.body.id}/assign`, { barberId: "B1" }, staff);
-  assert.equal(first.status, 200);
-  assert.equal(second.status, 409);
+  const results = await Promise.all([visit, secondVisit].map(item =>
+    api("POST", `/api/engine/visits/${item.body.id}/assign`, { barberId: "B1" }, staff)));
+  assert.deepEqual(results.map(result => result.status).sort(), [200, 409]);
 });
 
 test("10 on-the-way does not become physical check-in", async () => {

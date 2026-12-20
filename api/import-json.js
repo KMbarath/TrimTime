@@ -12,7 +12,7 @@ const data = JSON.parse(await fs.readFile(source, "utf8"));
 const pool = new Pool(databasePoolOptions(databaseUrl));
 const client = await pool.connect();
 const db = { query: (...args) => client.query(...args) };
-const collections = ["users","salons","branches","members","services","categories","barbers","schedules","breaks","leaves","appointments","visits","queueEntries","queueEvents","notifications","payments","subscriptions","reviews","complaints","auditLogs","salonPolicies"];
+const collections = ["users","salons","branches","members","services","categories","barbers","schedules","breaks","leaves","salonWorkingHours","appointments","visits","queueEntries","queueEvents","notifications","payments","subscriptions","reviews","complaints","auditLogs","salonPolicies","savedSalons","ownerApplications"];
 const report = {
   source, sourceCounts: {}, imported: {}, skipped: {}, rejected: {}, duplicates: {},
   relationshipErrors: [], reconciliation: {}, errors: []
@@ -26,6 +26,18 @@ const validUuid = (value) => typeof value === "string" && uuid.test(value);
 const safeId = (record) => record?.id;
 const first = (...values) => values.find((value) => value !== undefined && value !== null && value !== "");
 const validDate = (value) => value && !Number.isNaN(new Date(value).getTime());
+function coordinates(record) {
+  const rawLatitude = first(record.latitude, record.lat);
+  const rawLongitude = first(record.longitude, record.lng, record.lon);
+  if (rawLatitude === undefined && rawLongitude === undefined) return { valid: true, latitude: null, longitude: null };
+  const latitude = Number(rawLatitude);
+  const longitude = Number(rawLongitude);
+  const valid = rawLatitude !== undefined && rawLongitude !== undefined
+    && Number.isFinite(latitude) && latitude >= -90 && latitude <= 90
+    && Number.isFinite(longitude) && longitude >= -180 && longitude <= 180;
+  return { valid, latitude: valid ? latitude : null, longitude: valid ? longitude : null };
+}
+const validTime = (value) => typeof value === "string" && /^\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(value);
 
 for (const collection of collections) {
   const jsonName = collection === "branches" ? "branches"
@@ -37,7 +49,9 @@ for (const collection of collections) {
     : collection === "queueEntries" ? "queueEntries"
     : collection === "queueEvents" ? "queueEvents"
     : collection === "auditLogs" ? "auditLogs"
-    : collection === "salonPolicies" ? "salonPolicies" : collection;
+    : collection === "salonPolicies" ? "salonPolicies"
+    : collection === "ownerApplications" ? "ownerApplications"
+    : collection === "salonWorkingHours" ? "salonWorkingHours" : collection;
   let records = data[jsonName];
   if (collection === "branches" && !Array.isArray(records)) records = data.salonBranches;
   if (collection === "members" && !Array.isArray(records)) records = data.salonMembers;
@@ -79,8 +93,12 @@ try {
 
   for (const salon of data.salons || []) {
     if (!validUuid(salon.id) || !salon.name) { report.rejected.salons++; report.relationshipErrors.push({ collection:"salons", id:safeId(salon), reason:"missing/invalid id or name" }); continue; }
-    const result = await insert("salons", ["id","name","address","timezone","status","created_at","updated_at"],
-      [salon.id, salon.name, salon.address || null, salon.timezone || "Asia/Kolkata", salon.status || "active", validDate(salon.createdAt) ? salon.createdAt : new Date(),validDate(salon.updatedAt)?salon.updatedAt:new Date()]);
+    const point = coordinates(salon);
+    if (!point.valid) { report.rejected.salons++; report.relationshipErrors.push({ collection:"salons", id:safeId(salon), reason:"invalid coordinate pair" }); continue; }
+    const result = await insert("salons", ["id","name","address","timezone","status","latitude","longitude","locality","city","pin_code","created_at","updated_at"],
+      [salon.id, salon.name, salon.address || null, salon.timezone || "Asia/Kolkata", salon.status || "active",
+        point.latitude, point.longitude, salon.locality || null, salon.city || null, salon.pinCode || salon.pin_code || null,
+        validDate(salon.createdAt) ? salon.createdAt : new Date(),validDate(salon.updatedAt)?salon.updatedAt:new Date()]);
     result.rowCount ? report.imported.salons++ : report.duplicates.salons++;
   }
 
@@ -112,11 +130,45 @@ try {
 
   for (const branch of data.branches || data.salonBranches || []) {
     if (!validUuid(branch.id) || !validUuid(branch.salonId) || !branch.name) { report.rejected.branches++; report.relationshipErrors.push({ collection:"branches", id:safeId(branch), reason:"missing/invalid id, salonId or name" }); continue; }
+    const point = coordinates(branch);
+    if (!point.valid) { report.rejected.branches++; report.relationshipErrors.push({ collection:"branches", id:safeId(branch), reason:"invalid coordinate pair" }); continue; }
     const salon = await db.query("SELECT 1 FROM salons WHERE id=$1", [branch.salonId]);
     if (!salon.rowCount) { report.rejected.branches++; report.relationshipErrors.push({ collection:"branches", id:safeId(branch), reason:"salon relationship not found" }); continue; }
-    const result = await insert("salon_branches", ["id","salon_id","name","address","timezone","created_at","updated_at"],
-      [branch.id, branch.salonId, branch.name, branch.address || null, branch.timezone || "Asia/Kolkata", validDate(branch.createdAt) ? branch.createdAt : new Date(),validDate(branch.updatedAt)?branch.updatedAt:new Date()]);
+    const result = await insert("salon_branches", ["id","salon_id","name","address","timezone","latitude","longitude","locality","city","pin_code","created_at","updated_at"],
+      [branch.id, branch.salonId, branch.name, branch.address || null, branch.timezone || "Asia/Kolkata",
+        point.latitude, point.longitude, branch.locality || null, branch.city || null, branch.pinCode || branch.pin_code || null,
+        validDate(branch.createdAt) ? branch.createdAt : new Date(),validDate(branch.updatedAt)?branch.updatedAt:new Date()]);
     result.rowCount ? report.imported.branches++ : report.duplicates.branches++;
+  }
+
+  for (const hours of data.salonWorkingHours || data.workingHours || []) {
+    const weekday = Number(hours.weekday);
+    const opensAt = first(hours.opensAt, hours.opens_at, hours.open);
+    const closesAt = first(hours.closesAt, hours.closes_at, hours.close);
+    const branchId = validUuid(hours.branchId || hours.branch_id) ? hours.branchId || hours.branch_id : null;
+    if (!validUuid(hours.salonId || hours.salon_id) || !Number.isInteger(weekday) || weekday < 0 || weekday > 6
+      || !validTime(opensAt) || !validTime(closesAt) || opensAt >= closesAt) {
+      report.rejected.salonWorkingHours++;
+      report.relationshipErrors.push({ collection:"salonWorkingHours", id:safeId(hours), reason:"invalid salon, weekday, or hours" });
+      continue;
+    }
+    const salonId = hours.salonId || hours.salon_id;
+    if (!(await db.query("SELECT 1 FROM salons WHERE id=$1",[salonId])).rowCount) {
+      report.rejected.salonWorkingHours++;
+      report.relationshipErrors.push({ collection:"salonWorkingHours", id:safeId(hours), reason:"salon relationship not found" });
+      continue;
+    }
+    if (branchId && !(await db.query("SELECT 1 FROM salon_branches WHERE id=$1 AND salon_id=$2",[branchId,salonId])).rowCount) {
+      report.rejected.salonWorkingHours++;
+      report.relationshipErrors.push({ collection:"salonWorkingHours", id:safeId(hours), reason:"branch relationship not found" });
+      continue;
+    }
+    const result = await db.query(
+      `INSERT INTO salon_working_hours(salon_id,branch_id,weekday,opens_at,closes_at,source_json)
+       VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`,
+      [salonId,branchId,weekday,opensAt,closesAt,hours],
+    );
+    result.rowCount ? report.imported.salonWorkingHours++ : report.duplicates.salonWorkingHours++;
   }
 
   for (const service of data.services || []) {
@@ -267,10 +319,45 @@ try {
       }
       if (collection==="payments" && (!Number.isFinite(Number(record.amount??record.amountInr)) || Number(record.amount??record.amountInr)<0)) { report.rejected[collection]++; continue; }
       if (collection==="reviews" && (!Number.isInteger(Number(record.rating)) || Number(record.rating)<1 || Number(record.rating)>5)) { report.rejected[collection]++; continue; }
+      let linkedVisit = null;
+      if (collection === "payments" && record.visitId) {
+        if (!validUuid(record.visitId)) {
+          report.rejected.payments++;
+          report.relationshipErrors.push({ collection, id: record.id, reason: "invalid visitId relationship" });
+          continue;
+        }
+        const foundVisit = await db.query("SELECT salon_id,branch_id,customer_id FROM visits WHERE id=$1", [record.visitId]);
+        if (!foundVisit.rowCount || (record.salonId && foundVisit.rows[0].salon_id !== record.salonId)) {
+          report.rejected.payments++;
+          report.relationshipErrors.push({ collection, id: record.id, reason: "visitId relationship not found in salon" });
+          continue;
+        }
+        linkedVisit = foundVisit.rows[0];
+      }
+      const paymentBranchId = collection === "payments"
+        ? record.branchId || linkedVisit?.branch_id || null
+        : null;
+      const paymentSalonId = collection === "payments"
+        ? record.salonId || linkedVisit?.salon_id || null
+        : null;
+      if (collection === "payments" && paymentBranchId) {
+        if (!validUuid(paymentBranchId)) {
+          report.rejected.payments++;
+          report.relationshipErrors.push({ collection, id: record.id, reason: "invalid branchId relationship" });
+          continue;
+        }
+        const branch = await db.query("SELECT salon_id FROM salon_branches WHERE id=$1", [paymentBranchId]);
+        if (!branch.rowCount || (paymentSalonId && branch.rows[0].salon_id !== paymentSalonId)
+          || (linkedVisit?.branch_id && linkedVisit.branch_id !== paymentBranchId)) {
+          report.rejected.payments++;
+          report.relationshipErrors.push({ collection, id: record.id, reason: "branchId relationship not found in salon" });
+          continue;
+        }
+      }
       try {
         let result;
         if (collection === "notifications") result = await insert(table,["id","user_id","salon_id","type","payload","created_at","updated_at"],[record.id,validUuid(record.userId)?record.userId:null,validUuid(record.salonId)?record.salonId:null,record.type || "general",record,validDate(record.createdAt)?record.createdAt:new Date(),validDate(record.updatedAt)?record.updatedAt:new Date()]);
-        if (collection === "payments") result = await insert(table,["id","salon_id","customer_id","amount_inr","status","provider_ref","metadata","created_at","updated_at"],[record.id,validUuid(record.salonId)?record.salonId:null,validUuid(record.customerId)?record.customerId:null,Number(record.amount??record.amountInr??0),record.status||"pending",record.providerRef||null,record,validDate(record.createdAt)?record.createdAt:new Date(),validDate(record.updatedAt)?record.updatedAt:new Date()]);
+        if (collection === "payments") result = await insert(table,["id","salon_id","branch_id","visit_id","customer_id","amount_inr","status","provider_ref","payment_method","metadata","created_at","updated_at"],[record.id,paymentSalonId,paymentBranchId,record.visitId||null,validUuid(record.customerId)?record.customerId:linkedVisit?.customer_id||null,Number(record.amount??record.amountInr??0),record.status||"pending",record.providerRef||null,record.paymentMethod||record.method||null,record,validDate(record.createdAt)?record.createdAt:new Date(),validDate(record.updatedAt)?record.updatedAt:new Date()]);
         if (collection === "subscriptions") result = await insert(table,["id","salon_id","plan_id","status","starts_at","ends_at","created_at","updated_at"],[record.id,validUuid(record.salonId)?record.salonId:null,validUuid(record.planId)?record.planId:null,record.status||"pending",validDate(record.startsAt)?record.startsAt:null,validDate(record.endsAt)?record.endsAt:null,validDate(record.createdAt)?record.createdAt:new Date(),validDate(record.updatedAt)?record.updatedAt:new Date()]);
         if (collection === "reviews") result = await insert(table,["id","salon_id","customer_id","rating","comment","created_at","updated_at","source_json"],[record.id,validUuid(record.salonId)?record.salonId:null,validUuid(record.customerId)?record.customerId:null,Number(record.rating||0),record.comment||null,validDate(record.createdAt)?record.createdAt:new Date(),validDate(record.updatedAt)?record.updatedAt:new Date(),record]);
         if (collection === "complaints") result = await insert(table,["id","salon_id","customer_id","status","details","created_at","updated_at","source_json"],[record.id,validUuid(record.salonId)?record.salonId:null,validUuid(record.customerId)?record.customerId:null,record.status||"open",record.details||record.description||null,validDate(record.createdAt)?record.createdAt:new Date(),validDate(record.updatedAt)?record.updatedAt:new Date(),record]);
@@ -293,10 +380,76 @@ try {
     result.rowCount?report.imported.salonPolicies++:report.duplicates.salonPolicies++;
   }
 
+  for (const saved of data.savedSalons || []) {
+    if (!validUuid(saved.userId) || !validUuid(saved.salonId)) {
+      report.rejected.savedSalons++;
+      report.relationshipErrors.push({ collection:"savedSalons",id:saved.id||null,reason:"invalid userId or salonId" });
+      continue;
+    }
+
+    for (const application of data.ownerApplications || []) {
+      if (!validUuid(application.id) || !validUuid(application.applicantUserId)) {
+        report.rejected.ownerApplications++;
+        report.relationshipErrors.push({collection:"ownerApplications",id:application.id||null,reason:"invalid application or applicant id"});
+        continue;
+      }
+      if (!(await db.query("SELECT 1 FROM users WHERE id=$1",[application.applicantUserId])).rowCount) {
+        report.rejected.ownerApplications++;
+        report.relationshipErrors.push({collection:"ownerApplications",id:application.id,reason:"applicant relationship not found"});
+        continue;
+      }
+      if (application.salonId && (!validUuid(application.salonId)
+        || !(await db.query("SELECT 1 FROM salons WHERE id=$1",[application.salonId])).rowCount)) {
+        report.rejected.ownerApplications++;
+        report.relationshipErrors.push({collection:"ownerApplications",id:application.id,reason:"salon relationship not found"});
+        continue;
+      }
+      const result=await db.query(
+        `INSERT INTO owner_applications(
+           id,applicant_user_id,salon_name,category,address,locality,city,pin_code,
+           business_phone,business_email,contact_name,latitude,longitude,photo_urls,status,
+           review_notes,reviewed_by,reviewed_at,salon_id,created_at,updated_at
+         ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+         ON CONFLICT(id) DO NOTHING`,
+        [application.id,application.applicantUserId,application.salonName||application.name,
+          application.category||"Uncategorized",application.address||"",application.locality||null,
+          application.city||"",application.pinCode||null,application.businessPhone||null,
+          application.businessEmail||null,application.contactName||null,
+          Number(application.latitude),Number(application.longitude),
+          application.photoUrls||[],application.status||"pending",application.reviewNotes||null,
+          validUuid(application.reviewedBy)?application.reviewedBy:null,
+          validDate(application.reviewedAt)?application.reviewedAt:null,
+          validUuid(application.salonId)?application.salonId:null,
+          validDate(application.createdAt)?application.createdAt:new Date(),
+          validDate(application.updatedAt)?application.updatedAt:new Date()],
+      );
+      result.rowCount?report.imported.ownerApplications++:report.duplicates.ownerApplications++;
+    }
+    const [user,salon] = await Promise.all([
+      db.query("SELECT 1 FROM users WHERE id=$1",[saved.userId]),
+      db.query("SELECT 1 FROM salons WHERE id=$1",[saved.salonId]),
+    ]);
+    if (!user.rowCount || !salon.rowCount) {
+      report.rejected.savedSalons++;
+      report.relationshipErrors.push({ collection:"savedSalons",id:saved.id||null,reason:!user.rowCount?"user not found":"salon not found" });
+      continue;
+    }
+    try {
+      const result=await db.query(
+        "INSERT INTO saved_salons(user_id,salon_id,created_at) VALUES($1,$2,$3) ON CONFLICT(user_id,salon_id) DO NOTHING",
+        [saved.userId,saved.salonId,validDate(saved.createdAt||saved.savedAt)?saved.createdAt||saved.savedAt:new Date()],
+      );
+      result.rowCount?report.imported.savedSalons++:report.duplicates.savedSalons++;
+    } catch (error) {
+      report.rejected.savedSalons++;
+      report.relationshipErrors.push({ collection:"savedSalons",id:saved.id||null,reason:error.message });
+    }
+  }
+
   await db.query("COMMIT");
 
   const counts = {};
-  for (const [key, table] of [["users","users"],["salons","salons"],["branches","salon_branches"],["members","salon_members"],["services","services"],["categories","service_categories"],["barbers","barbers"],["schedules","barber_schedules"],["breaks","barber_breaks"],["leaves","barber_leaves"],["appointments","appointments"],["visits","visits"],["queueEntries","queue_entries"],["queueEvents","queue_events"],["notifications","notifications"],["payments","payments"],["subscriptions","subscriptions"],["reviews","reviews"],["complaints","complaints"],["auditLogs","audit_logs"],["salonPolicies","salon_policies"]]) {
+  for (const [key, table] of [["users","users"],["salons","salons"],["branches","salon_branches"],["members","salon_members"],["services","services"],["categories","service_categories"],["barbers","barbers"],["schedules","barber_schedules"],["breaks","barber_breaks"],["leaves","barber_leaves"],["salonWorkingHours","salon_working_hours"],["appointments","appointments"],["visits","visits"],["queueEntries","queue_entries"],["queueEvents","queue_events"],["notifications","notifications"],["payments","payments"],["subscriptions","subscriptions"],["reviews","reviews"],["complaints","complaints"],["auditLogs","audit_logs"],["salonPolicies","salon_policies"],["savedSalons","saved_salons"],["ownerApplications","owner_applications"]]) {
     counts[key] = Number((await db.query(`SELECT count(*) FROM ${table}`)).rows[0].count);
   }
   const dispositions={};

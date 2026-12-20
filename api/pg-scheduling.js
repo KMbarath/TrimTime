@@ -33,13 +33,29 @@ export function createPgScheduling(databaseUrl) {
         [record.salonId,record.customerId || null,record.customer]);
       if (duplicate.rowCount) { const error=new Error("Customer already has an active visit"); error.status=409; throw error; }
       const serviceIds=record.serviceIds || (record.serviceId ? [record.serviceId] : []);
+      if (!serviceIds.length || new Set(serviceIds).size!==serviceIds.length) { const error=new Error("One or more unique services are required"); error.status=400; throw error; }
       const services=serviceIds.length
-        ? await client.query("SELECT id,branch_id FROM services WHERE id=ANY($1::uuid[]) AND salon_id=$2",[serviceIds,record.salonId])
+        ? await client.query("SELECT id,branch_id FROM services WHERE id=ANY($1::uuid[]) AND salon_id=$2 AND active=true",[serviceIds,record.salonId])
         : { rows: [] };
       if (services.rowCount!==new Set(serviceIds).size) { const error=new Error("Service not found in salon"); error.status=400; throw error; }
       const branches=[...new Set(services.rows.map((item)=>item.branch_id).filter(Boolean))];
       if (branches.length>1 || (branches.length && services.rows.some((item)=>!item.branch_id))) { const error=new Error("Services span multiple branches"); error.status=400; throw error; }
       let branchId=branches[0]||null;
+      if (record.branchId && branchId && record.branchId!==branchId) { const error=new Error("Service is not available at this branch"); error.status=400; throw error; }
+      if (record.branchId && !(await client.query("SELECT 1 FROM salon_branches WHERE id=$1 AND salon_id=$2",[record.branchId,record.salonId])).rowCount) {
+        const error=new Error("Branch not found in salon"); error.status=400; throw error;
+      }
+      branchId=record.branchId||branchId;
+      if (record.preferredBarberId) {
+        const barber=await client.query("SELECT id,branch_id FROM barbers WHERE id=$1 AND salon_id=$2 AND active=true",[record.preferredBarberId,record.salonId]);
+        if (!barber.rowCount) { const error=new Error("Barber not found in salon"); error.status=400; throw error; }
+        if (barber.rows[0].branch_id && branchId && barber.rows[0].branch_id!==branchId) { const error=new Error("Barber is assigned to another branch"); error.status=409; throw error; }
+        branchId=branchId||barber.rows[0].branch_id||null;
+        const skills=await client.query("SELECT service_id FROM barber_services WHERE barber_id=$1",[record.preferredBarberId]);
+        if (skills.rowCount && serviceIds.some((serviceId)=>!skills.rows.some((skill)=>skill.service_id===serviceId))) {
+          const error=new Error("Barber lacks requested skill"); error.status=409; throw error;
+        }
+      }
       const result=await client.query(
         `INSERT INTO visits(id,salon_id,branch_id,appointment_id,customer_id,customer_name,channel,status,preferred_barber_id,appointment_at,physical_checked_in,metadata)
          VALUES(COALESCE(NULLIF($1,'')::uuid,gen_random_uuid()),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
@@ -48,7 +64,12 @@ export function createPgScheduling(databaseUrl) {
           record.status||"checked_in",record.preferredBarberId||null,record.appointmentAt||null,Boolean(record.physicalCheckedIn),record.metadata||{}]);
       for (const serviceId of serviceIds)
         await client.query("INSERT INTO visit_services(visit_id,service_id) VALUES($1,$2)",[result.rows[0].id,serviceId]);
-      const position=await client.query("SELECT COALESCE(max(position),0)+1 AS n FROM queue_entries WHERE salon_id=$1",[record.salonId]);
+      const position=await client.query(
+        `SELECT COALESCE(max(queue.position),0)+1 AS n
+         FROM queue_entries queue JOIN visits queued ON queued.id=queue.visit_id
+         WHERE queue.salon_id=$1 AND queued.branch_id IS NOT DISTINCT FROM $2`,
+        [record.salonId,result.rows[0].branch_id],
+      );
       await client.query("INSERT INTO queue_entries(visit_id,salon_id,position,estimated_wait_minutes) VALUES($1,$2,$3,0)",
         [result.rows[0].id,record.salonId,position.rows[0].n]);
       await client.query("INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'visit_created','visit',$3,$4)",
@@ -61,7 +82,17 @@ export function createPgScheduling(databaseUrl) {
       const visit=before.rows[0];
       const result=await client.query("UPDATE visits SET status=$2,physical_checked_in=CASE WHEN $3 THEN true ELSE physical_checked_in END,checked_in_at=CASE WHEN $3 THEN now() ELSE checked_in_at END,updated_at=now() WHERE id=$1 RETURNING *",[visitId,status,status==="checked_in"]);
       if (["completed","cancelled","no_show"].includes(status)) await client.query("DELETE FROM queue_entries WHERE visit_id=$1",[visitId]);
-      else if (status==="checked_in") await client.query("INSERT INTO queue_entries(visit_id,salon_id,position) VALUES($1,$2,(SELECT COALESCE(max(position),0)+1 FROM queue_entries WHERE salon_id=$2)) ON CONFLICT(visit_id) DO NOTHING",[visitId,visit.salon_id]);
+      else if (status==="checked_in") await client.query(
+        `INSERT INTO queue_entries(visit_id,salon_id,position)
+         VALUES($1,$2,(SELECT COALESCE(max(queue.position),0)+1
+                       FROM queue_entries queue JOIN visits queued ON queued.id=queue.visit_id
+                       WHERE queue.salon_id=$2 AND queued.branch_id IS NOT DISTINCT FROM $3))
+         ON CONFLICT(visit_id) DO NOTHING`,
+        [visitId,visit.salon_id,visit.branch_id],
+      );
+      if (visit.appointment_id && ["completed","cancelled","no_show"].includes(status)) {
+        await client.query("UPDATE appointments SET status=$2,updated_at=now() WHERE id=$1",[visit.appointment_id,status]);
+      }
       await client.query("INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,$3,'visit',$4,$5)",
         [visit.salon_id,actorId,`status_${status}`,visitId,{previousStatus:visit.status}]);
       return result.rows[0];
@@ -74,12 +105,38 @@ export function createPgScheduling(databaseUrl) {
       await client.query("INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'on_the_way','visit',$3,'{}')",[result.rows[0].salon_id,actorId,visitId]);
       return result.rows[0];
     }),
-    checkIn: (visitId,actorId=null) => withTransaction(`visit:${visitId}:status`, async (client) => {
+    checkIn: (visitId,actorId=null,at=null) => withTransaction(`visit:${visitId}:status`, async (client) => {
       const current=await client.query("SELECT * FROM visits WHERE id=$1 FOR UPDATE",[visitId]);
       if (!current.rowCount) { const error=new Error("Visit not found"); error.status=404; throw error; }
-      const result=await client.query("UPDATE visits SET status='checked_in',physical_checked_in=true,checked_in_at=now(),updated_at=now() WHERE id=$1 RETURNING *",[visitId]);
-      await client.query("INSERT INTO queue_entries(visit_id,salon_id,position,estimated_wait_minutes) VALUES($1,$2,(SELECT COALESCE(max(position),0)+1 FROM queue_entries WHERE salon_id=$2),0) ON CONFLICT(visit_id) DO NOTHING",[visitId,current.rows[0].salon_id]);
-      await client.query("INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'checked_in','visit',$3,'{}')",[current.rows[0].salon_id,actorId,visitId]);
+      const visit=current.rows[0];
+      if (["completed","cancelled","no_show"].includes(visit.status)) { const error=new Error("Visit is terminal"); error.status=409; throw error; }
+      if (!["requested","on_the_way","waiting","checked_in"].includes(visit.status)) { const error=new Error("Visit cannot be checked in from its current status"); error.status=409; throw error; }
+      const arrivalAt=at?new Date(at):new Date();
+      if (Number.isNaN(arrivalAt.getTime())) { const error=new Error("Invalid check-in time"); error.status=400; throw error; }
+      const policyResult=await client.query("SELECT policy FROM salon_policies WHERE salon_id=$1",[visit.salon_id]);
+      const policy=policyResult.rows[0]?.policy||{};
+      let arrivalClassification=null;
+      if (visit.appointment_at) {
+        const minutesFromAppointment=(arrivalAt.getTime()-new Date(visit.appointment_at).getTime())/60000;
+        const graceMinutes=Number(policy.graceMinutes??10);
+        const lateMinutes=Number(policy.lateMinutes??15);
+        arrivalClassification=minutesFromAppointment < -graceMinutes ? "early"
+          : minutesFromAppointment > lateMinutes ? "late"
+          : minutesFromAppointment > graceMinutes ? "late_grace"
+          : "on_time";
+      }
+      const result=await client.query(
+        "UPDATE visits SET status='checked_in',physical_checked_in=true,checked_in_at=now(),arrival_classification=$2,updated_at=now() WHERE id=$1 RETURNING *",
+        [visitId,arrivalClassification]);
+      await client.query(
+        `INSERT INTO queue_entries(visit_id,salon_id,position,estimated_wait_minutes)
+         VALUES($1,$2,(SELECT COALESCE(max(queue.position),0)+1
+                       FROM queue_entries queue JOIN visits queued ON queued.id=queue.visit_id
+                       WHERE queue.salon_id=$2 AND queued.branch_id IS NOT DISTINCT FROM $3),0)
+         ON CONFLICT(visit_id) DO NOTHING`,
+        [visitId,visit.salon_id,visit.branch_id],
+      );
+      await client.query("INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'checked_in','visit',$3,$4)",[visit.salon_id,actorId,visitId,{arrivalClassification}]);
       return result.rows[0];
     }),
     extendVisit: (visitId,minutes,actorId=null) => withTransaction(`visit:${visitId}:services`, async (client) => {
@@ -88,10 +145,11 @@ export function createPgScheduling(databaseUrl) {
       await client.query("INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'duration_extended','visit',$3,$4)",[result.rows[0].salon_id,actorId,visitId,{minutes}]);
       return result.rows[0];
     }),
-    assignBarber: (visitId, barberId, actorId=null) => withTransaction(`barber:${barberId}:assign`, async (client) => {
+    assignBarber: (visitId, barberId, actorId=null, requestedAt=null) => withTransaction(`barber:${barberId}:assign`, async (client) => {
       const visitResult=await client.query("SELECT * FROM visits WHERE id=$1 FOR UPDATE", [visitId]);
       if (!visitResult.rowCount) { const error=new Error("Visit not found"); error.status=404; throw error; }
       const visit=visitResult.rows[0];
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`salon:${visit.salon_id}:queue`]);
       const barber=await client.query("SELECT id,salon_id,branch_id FROM barbers WHERE id=$1 AND salon_id=$2 AND active=true FOR UPDATE",[barberId,visit.salon_id]);
       if (!barber.rowCount) { const error=new Error("Barber not found in salon"); error.status=404; throw error; }
       if (barber.rows[0].branch_id && visit.branch_id && barber.rows[0].branch_id!==visit.branch_id) { const error=new Error("Barber is assigned to another branch"); error.status=409; throw error; }
@@ -101,6 +159,36 @@ export function createPgScheduling(databaseUrl) {
         if (skills.rowCount && serviceIds.rows.some((item)=>!skills.rows.some((skill)=>skill.service_id===item.service_id))) {
           const error=new Error("Barber lacks requested skill"); error.status=409; throw error;
         }
+      }
+      const assignmentAt=requestedAt||visit.appointment_at||new Date().toISOString();
+      const duration=await client.query(
+        `SELECT COALESCE(SUM(service.duration_minutes),30)+$2::integer AS minutes
+         FROM visit_services link JOIN services service ON service.id=link.service_id
+         WHERE link.visit_id=$1`,
+        [visitId,Number(visit.duration_extension_minutes||0)],
+      );
+      const available=await client.query(
+        `SELECT EXISTS(
+           SELECT 1
+           FROM barbers barber
+           JOIN salons salon ON salon.id=barber.salon_id
+           LEFT JOIN salon_branches branch ON branch.id=barber.branch_id
+           JOIN barber_schedules schedule ON schedule.barber_id=barber.id
+           WHERE barber.id=$1
+             AND schedule.weekday=EXTRACT(DOW FROM ($2::timestamptz AT TIME ZONE COALESCE(branch.timezone,salon.timezone)))::integer
+             AND schedule.starts_at<=($2::timestamptz AT TIME ZONE COALESCE(branch.timezone,salon.timezone))::time
+             AND schedule.ends_at>=(($2::timestamptz+$3::integer*interval '1 minute') AT TIME ZONE COALESCE(branch.timezone,salon.timezone))::time
+             AND ($2::timestamptz AT TIME ZONE COALESCE(branch.timezone,salon.timezone))::date
+                 = (($2::timestamptz+$3::integer*interval '1 minute') AT TIME ZONE COALESCE(branch.timezone,salon.timezone))::date
+             AND NOT EXISTS(SELECT 1 FROM barber_breaks period WHERE period.barber_id=barber.id AND period.starts_at<$2::timestamptz+$3::integer*interval '1 minute' AND period.ends_at>$2::timestamptz)
+             AND NOT EXISTS(SELECT 1 FROM barber_leaves period WHERE period.barber_id=barber.id AND period.starts_at<$2::timestamptz+$3::integer*interval '1 minute' AND period.ends_at>$2::timestamptz)
+         ) AS available`,
+        [barberId,assignmentAt,Number(duration.rows[0].minutes||30)],
+      );
+      if (!available.rows[0].available) {
+        const error=new Error("Barber is not scheduled or is unavailable for this time");
+        error.status=409;
+        throw error;
       }
       const conflicts = await client.query(
         `SELECT id FROM visits
