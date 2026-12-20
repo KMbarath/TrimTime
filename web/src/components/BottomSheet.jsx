@@ -7,12 +7,17 @@ export default function BottomSheet({ title, onClose, headerLeadingAction, heade
   const pointerStartRef = useRef(null);
   const swipedRef = useRef(false);
   const closingRef = useRef(false);
+  const sheetIdRef = useRef(`trimtime-sheet-${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`}`);
   const [closing, setClosing] = useState(false);
   onCloseRef.current = onClose;
 
   function requestClose() {
     const dialog = dialogRef.current;
     if (!dialog?.open || closingRef.current) return;
+    if (window.history.state?.trimtimeSheet === sheetIdRef.current) {
+      window.history.back();
+      return;
+    }
     closingRef.current = true;
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
       dialog.close();
@@ -27,11 +32,24 @@ export default function BottomSheet({ title, onClose, headerLeadingAction, heade
   useEffect(() => {
     const dialog = dialogRef.current;
     const close = () => onCloseRef.current?.();
+    const handlePopState = (event) => {
+      if (event.state?.trimtimeSheet === sheetIdRef.current) {
+        if (!dialog.open) dialog.showModal();
+        return;
+      }
+      if (dialog.open) {
+        closingRef.current = true;
+        dialog.close();
+      }
+    };
+    window.history.pushState({ ...window.history.state, trimtimeSheet: sheetIdRef.current }, "", window.location.href);
     dialog.showModal();
     dialog.addEventListener("close", close);
+    window.addEventListener("popstate", handlePopState);
     return () => {
       window.clearTimeout(closeTimerRef.current);
       dialog.removeEventListener("close", close);
+      window.removeEventListener("popstate", handlePopState);
       if (dialog.open) dialog.close();
     };
   }, []);

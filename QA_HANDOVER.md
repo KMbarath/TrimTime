@@ -55,6 +55,18 @@ Current means a Chromium screen check against the working tree API with copied s
 | A07 | Current | Communications loaded. Prior draft test only. |
 | A08 | Current | Settings opened. Verify session revocation and audit export in browser. |
 
+## Mobile navigation and auth refinement — 21 December 2026
+
+- Root cause: navigation used React component state only. The URL/hash and browser `popstate` history were not updated, so Android/Browser Back exited or returned to a previous host state instead of changing TrimTime pages.
+- Implemented: hash/History API page routes, browser Back/Forward handling, direct page refresh routes, and bottom-sheet history entries. Browser Back now closes the top sheet before changing the underlying page.
+- Sign-out: removed from all sidebars, top headers, dashboards and mobile navigation. It remains only in Profile/Account sections and uses a confirmation bottom sheet.
+- Sign-out browser check: server revocation completed; Back returned to Sign In and did not expose Profile/workspace content.
+- Splash: removed scissor/cross-cut graphics and artificial 680 ms delay. It now remains only during the real session initialization request and shows a simple purple wordmark.
+- Sign-in/sign-up: removed the signup header back arrow, added six-digit OTP inputs with paste support and preserved Change number and resend countdown.
+- Browser checks at 390-class mobile layout: no horizontal overflow was observed by the browser, sign-in/sign-up/OTP rendered, and OTP verification reached Explore with isolated local development OTP.
+- Fresh mobile captures: [sign-in](/Users/chandruk/Desktop/Trim/web/docs/ui-references/mobile-20261221/signin-390px.png) and [splash](/Users/chandruk/Desktop/Trim/web/docs/ui-references/mobile-20261221/splash-390px.png). Sign-up was inspected in-browser but no separate full-resolution file was retained.
+- Remaining visual validation: the browser automation reported a scaled 585 px viewport in the integrated browser, so 320/360/375/390/393/430 CSS-pixel verification still requires a full physical-device or Playwright/Chromium run.
+
 ## Test results
 
 The final Vite production build and Git whitespace check passed. All 65 Node tests passed with zero skipped, including local PostgreSQL persistence, tenant checks, scheduling races and simultaneous owner submissions. The O04 browser submission also passed against a copy of the isolated QA fixture (HTTP 201; walk-in visible in queue; checked-in state and server estimate returned). The full API run took about 13m16s; two isolated JSON route tests accounted for most of that time. The first PostgreSQL run exposed a test that reused a newly approved owner as a booking customer. Separate test identities fixed it without changing permissions. The disposable database currently has migrations 001–013 applied. A fresh migration database also applied 001–013 and successfully rolled migrations 013–009 down, then reapplied 009–013. The existing preview uses JSON; its API and frontend were still returning HTTP 200 after validation.

@@ -154,7 +154,6 @@ function CustomerVisitTracker({ visit, salon, services, onClose, onTheWay, onChe
   return (
     <div className="customer-tracker-overlay" role="dialog" aria-modal="true" aria-label="Live visit tracker">
       <header className="customer-tracker-header">
-        <button type="button" className="tracker-back" onClick={onClose} aria-label="Back to bookings">←</button>
         <div className="tracker-brand"><span aria-hidden="true">✂</span> TrimTime</div>
         <div className="tracker-live"><span /> Live</div>
         <h1>Live queue</h1>
@@ -378,7 +377,6 @@ function QrWalkInScreen({ customerName, visits, appointments, refresh, setPage }
   return (
     <section className="workspace customer-qr-page">
       <header className="customer-qr-heading">
-        <button type="button" className="qr-back-button" onClick={() => setPage("explore")} aria-label="Back to Explore">←</button>
         <div><h1>Scan salon QR</h1><p>Walk-in or appointment check-in</p></div>
       </header>
       <div className={`qr-camera-frame${cameraOpen ? " scanning" : ""}`}>
@@ -1457,7 +1455,6 @@ function CustomerWorkspace({ page, data, user, refresh, setPage, signOut, dataLo
     return (
       <section className="workspace customer-booking">
         <div className="page-intro compact-intro">
-          <button type="button" className="booking-back-button" onClick={() => setPage("explore")} aria-label="Back to Explore">←</button>
           <div><h1>Plan your visit</h1><p>{selectedSalon ? `${selectedSalon.name}${selectedSalon.address ? ` · ${selectedSalon.address}` : ""}` : "Choose a salon to see real availability."}</p></div>
           {customerName && (
             <button type="button" className="booking-name-toggle" aria-expanded={nameEditorOpen} onClick={() => setNameEditorOpen((open) => !open)}>
@@ -2032,6 +2029,7 @@ function AccountWorkspace({ user, data = {}, refresh, setPage, onSignOut }) {
   const [supportBusy, setSupportBusy] = useState(false);
   const [supportError, setSupportError] = useState("");
   const [supportFeedback, setSupportFeedback] = useState("");
+  const [signOutConfirmOpen, setSignOutConfirmOpen] = useState(false);
 
   useEffect(() => {
     if (!isCustomer) return undefined;
@@ -2183,6 +2181,16 @@ function AccountWorkspace({ user, data = {}, refresh, setPage, onSignOut }) {
           <div className="profile-avatar">{(user.phone || "T").slice(-2)}</div>
           <div><h2>{user.displayName || user.name || "TrimTime account"}</h2><p className="muted">{maskedPhone}</p><StatusPill status={user.role} /></div>
         </Card>
+        {onSignOut && <button type="button" className="profile-signout-button" onClick={() => setSignOutConfirmOpen(true)}>Sign out <span aria-hidden="true">→</span></button>}
+        {signOutConfirmOpen && <BottomSheet title="Sign out of TrimTime?" onClose={() => setSignOutConfirmOpen(false)}>
+          <div className="profile-preference-form">
+            <p className="inline-note">This ends your TrimTime session on this device.</p>
+            <div className="button-row">
+              <button type="button" className="button" onClick={() => { setSignOutConfirmOpen(false); onSignOut?.(); }}>Sign out</button>
+              <button type="button" className="button button-quiet" onClick={() => setSignOutConfirmOpen(false)}>Cancel</button>
+            </div>
+          </div>
+        </BottomSheet>}
       </section>
     );
   }
@@ -2246,7 +2254,16 @@ function AccountWorkspace({ user, data = {}, refresh, setPage, onSignOut }) {
           ))}
         </section>
       )}
-      {onSignOut && <button type="button" className="profile-signout-button" onClick={onSignOut}>Sign out <span aria-hidden="true">→</span></button>}
+      {onSignOut && <button type="button" className="profile-signout-button" onClick={() => setSignOutConfirmOpen(true)}>Sign out <span aria-hidden="true">→</span></button>}
+      {signOutConfirmOpen && <BottomSheet title="Sign out of TrimTime?" onClose={() => setSignOutConfirmOpen(false)}>
+        <div className="profile-preference-form">
+          <p className="inline-note">This ends your TrimTime session on this device.</p>
+          <div className="button-row">
+            <button type="button" className="button" onClick={() => { setSignOutConfirmOpen(false); onSignOut?.(); }}>Sign out</button>
+            <button type="button" className="button button-quiet" onClick={() => setSignOutConfirmOpen(false)}>Cancel</button>
+          </div>
+        </div>
+      </BottomSheet>}
       {editing && <BottomSheet title="Edit profile" onClose={() => setEditing(false)}>
         <form className="profile-edit-form" onSubmit={saveProfile}>
           <Field
@@ -2358,7 +2375,7 @@ function AccountWorkspace({ user, data = {}, refresh, setPage, onSignOut }) {
   );
 }
 
-function OwnerWorkspace({ page, data, user, refresh, setPage, dataLoading }) {
+function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoading }) {
   const [salonId, setSalonId] = useState("");
   const [queue, setQueue] = useState([]);
   const [ownerSnapshot, setOwnerSnapshot] = useState(null);
@@ -3102,8 +3119,13 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, dataLoading }) {
   const greeting = greetingHour < 12 ? "Good morning" : greetingHour < 17 ? "Good afternoon" : "Good evening";
   const greetingName = (user?.displayName || user?.name || "").trim().split(/\s+/)[0];
 
+  if (page === "owner-account") {
+    return <AccountWorkspace user={user} data={data} refresh={refresh} setPage={setPage} onSignOut={signOut} />;
+  }
+
   if (page === "owner-more") {
     const destinations = [
+      { id: "owner-account", title: "Account & sign out", description: "Review your authenticated salon owner account." },
       { id: "owner-team", title: "Team & services", description: "Manage the salon's current barber and service directory." },
       { id: "owner-schedules", title: "Barber schedules", description: "Set recurring weekly availability used by appointment booking." },
       { id: "owner-time-away", title: "Time away", description: "Record barber breaks and unexpected unavailability." },
@@ -3948,11 +3970,12 @@ function VisitOperationsSheet({ visit, services, barbers, busy, onClose, onExten
   );
 }
 
-function BarberWorkspace({ page, data, user, refresh, setPage, dataLoading }) {
+function BarberWorkspace({ page, data, user, refresh, setPage, signOut, dataLoading }) {
   const [busyId, setBusyId] = useState("");
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [selectedVisitId, setSelectedVisitId] = useState("");
+  const [signOutConfirmOpen, setSignOutConfirmOpen] = useState(false);
   const [scheduleRows, setScheduleRows] = useState([]);
   const [scheduleLoading, setScheduleLoading] = useState(false);
   const [scheduleError, setScheduleError] = useState("");
@@ -4108,6 +4131,16 @@ function BarberWorkspace({ page, data, user, refresh, setPage, dataLoading }) {
           </form>
           <p className="privacy-note">This is a server-recorded availability change. It does not alter existing assigned work automatically.</p>
         </Card>
+        <button type="button" className="profile-signout-button" onClick={() => setSignOutConfirmOpen(true)}>Sign out <span aria-hidden="true">→</span></button>
+        {signOutConfirmOpen && <BottomSheet title="Sign out of TrimTime?" onClose={() => setSignOutConfirmOpen(false)}>
+          <div className="profile-preference-form">
+            <p className="inline-note">This ends your barber session on this device.</p>
+            <div className="button-row">
+              <button type="button" className="button" onClick={() => { setSignOutConfirmOpen(false); signOut?.(); }}>Sign out</button>
+              <button type="button" className="button button-quiet" onClick={() => setSignOutConfirmOpen(false)}>Cancel</button>
+            </div>
+          </div>
+        </BottomSheet>}
       </section>
     );
   }
@@ -4173,11 +4206,12 @@ function BarberWorkspace({ page, data, user, refresh, setPage, dataLoading }) {
   );
 }
 
-function AdminWorkspace({ page, overview, data, refresh, setPage, dataLoading }) {
+function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataLoading }) {
   const [query, setQuery] = useState("");
   const [tab, setTab] = useState("all");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [signOutConfirmOpen, setSignOutConfirmOpen] = useState(false);
   const [success, setSuccess] = useState("");
   const [applicationReview, setApplicationReview] = useState(null);
   const [applicationReviewStatus, setApplicationReviewStatus] = useState("correction_requested");
@@ -4472,6 +4506,16 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, dataLoading })
         ) : tab === "preferences" ? (
           <Card className="admin-rule-card"><h2>Runtime settings</h2><p>Storage: {settings.storage || "Unavailable"}</p><p>Development auth: {settings.developmentAuth ? "Enabled" : "Disabled"}</p><p>OTP delivery URL: {settings.otpDeliveryConfigured ? "Configured" : "Not configured"}</p></Card>
         ) : <Card className="admin-rule-card"><h2>Account security</h2><p>Session and OTP controls remain server-authoritative. No password or MFA setting is fabricated.</p></Card>}
+        <button type="button" className="profile-signout-button" onClick={() => setSignOutConfirmOpen(true)}>Sign out <span aria-hidden="true">→</span></button>
+        {signOutConfirmOpen && <BottomSheet title="Sign out of TrimTime?" onClose={() => setSignOutConfirmOpen(false)}>
+          <div className="profile-preference-form">
+            <p className="inline-note">This ends your administrator session on this device.</p>
+            <div className="button-row">
+              <button type="button" className="button" onClick={() => { setSignOutConfirmOpen(false); signOut?.(); }}>Sign out</button>
+              <button type="button" className="button button-quiet" onClick={() => setSignOutConfirmOpen(false)}>Cancel</button>
+            </div>
+          </div>
+        </BottomSheet>}
       </section>
     );
   }

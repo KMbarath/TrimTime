@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { request, setAccessToken } from "../api.js";
 import { Feedback } from "./ui.jsx";
 
@@ -9,6 +9,8 @@ export default function SignIn({ onSignedIn }) {
   const [phone, setPhone] = useState("");
   const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
+  const [codeDigits, setCodeDigits] = useState(["", "", "", "", "", ""]);
+  const codeInputs = useRef([]);
   const [developmentCode, setDevelopmentCode] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -32,6 +34,7 @@ export default function SignIn({ onSignedIn }) {
     setMode(nextMode);
     setStage("details");
     setCode("");
+    setCodeDigits(["", "", "", "", "", ""]);
     setMessage("");
     setError("");
     setDevelopmentCode("");
@@ -51,6 +54,8 @@ export default function SignIn({ onSignedIn }) {
       });
       if (import.meta.env.DEV && result.developmentCode) setDevelopmentCode(result.developmentCode);
       setStage("verify");
+      setCode("");
+      setCodeDigits(["", "", "", "", "", ""]);
       setMessage("If this number can sign in, a verification code has been sent.");
       setResendSeconds(24);
     } catch (requestError) {
@@ -104,7 +109,6 @@ export default function SignIn({ onSignedIn }) {
 
   return (
     <main className={`auth-page auth-page--${mode}${stage === "verify" ? " auth-stage-verify" : ""}`}>
-      <div className="auth-entry-cut" aria-hidden="true"><span>✂</span></div>
       {mode === "signin" ? (
         <div className="auth-hero">
           <div className="auth-brand"><span className="auth-scissors" aria-hidden="true">✂</span><strong>Trim<span>Time</span></strong></div>
@@ -114,7 +118,6 @@ export default function SignIn({ onSignedIn }) {
       ) : (
         <>
           <header className="auth-signup-header">
-            <button type="button" className="auth-back-button" onClick={() => chooseMode("signin")} aria-label="Back to sign in">←</button>
             <div className="auth-brand auth-brand-compact"><span className="auth-scissors" aria-hidden="true">✂</span><strong>Trim<span>Time</span></strong></div>
           </header>
           {stage === "details" && <div className="auth-signup-heading">
@@ -196,24 +199,50 @@ export default function SignIn({ onSignedIn }) {
           <form onSubmit={verifyCode} className="stack-form auth-form">
             <label className="field" htmlFor="auth-code">
               <span>{locale === "ta" ? "சரிபார்ப்பு குறியீடு" : "Verification code"}</span>
-              <input
-                id="auth-code"
-                type="text"
-                inputMode="numeric"
-                autoComplete="one-time-code"
-                pattern="[0-9]{6}"
-                maxLength={6}
-                value={code}
-                onChange={(event) => setCode(event.target.value.replace(/\D/g, "").slice(0, 6))}
-                placeholder="Enter 6-digit code"
-                required
-              />
+              <div className="auth-code-grid" onPaste={(event) => {
+                const pasted = event.clipboardData.getData("text").replace(/\D/g, "").slice(0, 6);
+                if (!pasted) return;
+                event.preventDefault();
+                const digits = pasted.padEnd(6, "").slice(0, 6).split("");
+                setCodeDigits(digits);
+                setCode(digits.join(""));
+                codeInputs.current[Math.min(pasted.length, 5)]?.focus();
+              }}>
+                {codeDigits.map((digit, index) => (
+                  <input
+                    key={index}
+                    ref={(element) => { codeInputs.current[index] = element; }}
+                    id={index === 0 ? "auth-code" : undefined}
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete={index === 0 ? "one-time-code" : "off"}
+                    pattern="[0-9]*"
+                    maxLength={1}
+                    value={digit}
+                    aria-label={`Verification digit ${index + 1}`}
+                    onChange={(event) => {
+                      const nextDigit = event.target.value.replace(/\D/g, "").slice(-1);
+                      const next = [...codeDigits];
+                      next[index] = nextDigit;
+                      setCodeDigits(next);
+                      setCode(next.join(""));
+                      if (nextDigit && index < 5) codeInputs.current[index + 1]?.focus();
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Backspace" && !codeDigits[index] && index > 0) {
+                        codeInputs.current[index - 1]?.focus();
+                      }
+                    }}
+                    required
+                  />
+                ))}
+              </div>
             </label>
             <div className="auth-resend-row">
               <button type="button" className="auth-resend" disabled={busy || resendSeconds > 0} onClick={requestCode}>
                 {resendSeconds > 0 ? `Resend in ${resendSeconds}s` : "Resend code"}
               </button>
-              <button type="button" className="auth-change-number" onClick={() => { setStage("details"); setCode(""); setMessage(""); setError(""); }}>
+              <button type="button" className="auth-change-number" onClick={() => { setStage("details"); setCode(""); setCodeDigits(["", "", "", "", "", ""]); setMessage(""); setError(""); }}>
                 Change number
               </button>
             </div>

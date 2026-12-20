@@ -74,6 +74,7 @@ const ownerNavigation = [
 
 const ownerPageIds = new Set([
   ...ownerNavigation.map((item) => item.id),
+  "owner-account",
   "owner-team",
   "owner-time-away",
   "owner-policy",
@@ -128,6 +129,11 @@ function roleLabel(role) {
     barber: "Barber",
     super_admin: "Super Admin"
   }[role] || "Account";
+}
+
+function routePageFromHash() {
+  const match = String(window.location.hash || "").match(/^#\/([^/?]+)$/);
+  return match ? decodeURIComponent(match[1]) : null;
 }
 
 function App() {
@@ -219,8 +225,6 @@ function App() {
 
   useEffect(() => {
     let active = true;
-    let loadingTimer;
-    const startedAt = Date.now();
     refreshSession()
       .then((session) => {
         if (active) setUser(session.user);
@@ -230,18 +234,20 @@ function App() {
         if (active && !normalSignedOutState) setError(`Could not restore your session: ${sessionError.message}`);
       })
       .finally(() => {
-        if (!active) return;
-        const prefersReducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
-        const minimumSplashTime = prefersReducedMotion ? 0 : 680;
-        const remainingSplashTime = Math.max(0, minimumSplashTime - (Date.now() - startedAt));
-        loadingTimer = window.setTimeout(() => {
-          if (active) setLoading(false);
-        }, remainingSplashTime);
+        if (active) setLoading(false);
       });
     return () => {
       active = false;
-      if (loadingTimer) window.clearTimeout(loadingTimer);
     };
+  }, []);
+
+  useEffect(() => {
+    const handlePopState = (event) => {
+      const nextPage = event.state?.trimtimePage || routePageFromHash();
+      if (typeof nextPage === "string") setPage(nextPage);
+    };
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
   }, []);
 
   useEffect(() => {
@@ -252,7 +258,10 @@ function App() {
       return;
     }
     const navigation = navigationFor(user.role);
-    setPage(navigation[0]?.id || "account");
+    const routePage = routePageFromHash();
+    const nextPage = routePage || navigation[0]?.id || "account";
+    setPage(nextPage);
+    window.history.replaceState({ ...window.history.state, trimtimePage: nextPage }, "", `#/${encodeURIComponent(nextPage)}`);
     setDataLoaded(false);
     void refresh();
   }, [user]);
@@ -283,8 +292,9 @@ function App() {
     try {
       await request("/api/auth/logout", { method: "POST" });
       setAccessToken(null);
+      window.history.replaceState({ trimtimeSignedOut: true }, "", `${window.location.pathname}#/signin`);
       setUser(null);
-      setPage("explore");
+      setPage("signin");
     } catch (logoutError) {
       setError(`Could not end the server session: ${logoutError.message}`);
     }
@@ -292,17 +302,29 @@ function App() {
 
   function signedIn(nextUser, signInError = "") {
     setError(signInError);
+    const navigation = navigationFor(nextUser.role);
+    const nextPage = navigation[0]?.id || "account";
+    window.history.replaceState({ trimtimePage: nextPage }, "", `#/${encodeURIComponent(nextPage)}`);
+    setPage(nextPage);
     setUser(nextUser);
+  }
+
+  function navigatePage(nextPage) {
+    if (!nextPage) return;
+    if (routePageFromHash() === nextPage) {
+      setPage(nextPage);
+      return;
+    }
+    window.history.pushState({ trimtimePage: nextPage }, "", `#/${encodeURIComponent(nextPage)}`);
+    setPage(nextPage);
   }
 
   if (loading) {
     return (
       <main className="loading-screen" role="status" aria-live="polite">
         <div className="splash-lockup">
-          <span className="splash-scissors" aria-hidden="true">✂</span>
           <strong>Trim<span>Time</span></strong>
         </div>
-        <p>Preparing your TrimTime workspace…</p>
       </main>
     );
   }
@@ -328,13 +350,13 @@ function App() {
   let workspace;
 
   if (user.role === "customer") {
-    workspace = <CustomerWorkspace page={currentPage} data={data} user={user} refresh={refresh} setPage={setPage} signOut={signOut} dataLoading={!dataLoaded} />;
+    workspace = <CustomerWorkspace page={currentPage} data={data} user={user} refresh={refresh} setPage={navigatePage} signOut={signOut} dataLoading={!dataLoaded} />;
   } else if (user.role === "owner" || user.role === "staff") {
-    workspace = <OwnerWorkspace page={currentPage} data={data} user={user} refresh={refresh} setPage={setPage} dataLoading={!dataLoaded} />;
+    workspace = <OwnerWorkspace page={currentPage} data={data} user={user} refresh={refresh} setPage={navigatePage} signOut={signOut} dataLoading={!dataLoaded} />;
   } else if (user.role === "barber") {
-    workspace = <BarberWorkspace page={currentPage} data={data} user={user} refresh={refresh} setPage={setPage} dataLoading={!dataLoaded} />;
+    workspace = <BarberWorkspace page={currentPage} data={data} user={user} refresh={refresh} setPage={navigatePage} signOut={signOut} dataLoading={!dataLoaded} />;
   } else if (user.role === "super_admin") {
-    workspace = <AdminWorkspace page={currentPage} overview={overview} data={data.admin} refresh={refresh} setPage={setPage} dataLoading={!dataLoaded} />;
+    workspace = <AdminWorkspace page={currentPage} overview={overview} data={data.admin} refresh={refresh} setPage={navigatePage} signOut={signOut} dataLoading={!dataLoaded} />;
   } else {
     workspace = <section className="workspace"><h1>Role not supported</h1><p>Contact your administrator to review this account.</p></section>;
   }
@@ -343,7 +365,7 @@ function App() {
     <CustomerLanguage.Provider value={customerLocale}>
     <div className={`app-shell${user.role === "customer" && ["explore", "book", "qr"].includes(currentPage) ? " customer-explore-shell" : ""}${user.role === "customer" && currentPage === "book" ? " customer-booking-shell" : ""}${user.role === "customer" && currentPage === "bookings" ? " customer-bookings-shell" : ""}`}>
       <aside className="sidebar">
-        <button className="brand-lockup brand-button" onClick={() => setPage(navigation[0]?.id || "profile")} aria-label="TrimTime home">
+        <button className="brand-lockup brand-button" onClick={() => navigatePage(navigation[0]?.id || "profile")} aria-label="TrimTime home">
           <span className="brand-mark">T</span><span>TrimTime</span>
         </button>
         <div className="sidebar-section-label">Workspace</div>
@@ -352,7 +374,7 @@ function App() {
             <button
               className={`side-link ${activeNavigationPage === item.id ? "active" : ""}`}
               key={item.id}
-              onClick={() => setPage(item.id)}
+              onClick={() => navigatePage(item.id)}
               aria-current={activeNavigationPage === item.id ? "page" : undefined}
             >
               <span className="nav-index">{user.role === "customer" ? <NavigationIcon id={item.id} /> : String(index + 1).padStart(2, "0")}</span>
@@ -362,14 +384,13 @@ function App() {
         </nav>
         <div className="sidebar-footer">
           <div className="user-chip"><span className="avatar">{initial}</span><span><strong>{roleLabel(user.role)}</strong><small>{user.phone || "Signed in"}</small></span></div>
-          <button className="signout-button" onClick={signOut}>Sign out</button>
         </div>
       </aside>
       <div className="main-column">
         <header className="topbar">
           <div className="mobile-brand"><span className="brand-mark">T</span><strong>TrimTime</strong></div>
           <div className="topbar-context"><span className="status-dot" /> Connected workspace</div>
-          <div className="topbar-actions"><span>{roleLabel(user.role)}</span><button className="mobile-signout" onClick={signOut}>Sign out</button></div>
+          <div className="topbar-actions"><span>{roleLabel(user.role)}</span></div>
         </header>
         {error && <div className="global-error" role="alert"><Feedback error={error} /><button onClick={() => setError("")} aria-label="Dismiss error">×</button></div>}
         <main className="main-content">
@@ -380,7 +401,7 @@ function App() {
             <button
               className={activeNavigationPage === item.id ? "active" : ""}
               key={item.id}
-              onClick={() => setPage(item.id)}
+              onClick={() => navigatePage(item.id)}
               aria-current={activeNavigationPage === item.id ? "page" : undefined}
             >
               <span>{user.role === "customer" ? <NavigationIcon id={item.id} /> : String(index + 1).padStart(2, "0")}</span>{user.role === "customer" ? translate(customerLocale, item.label) : item.label}

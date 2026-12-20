@@ -459,6 +459,16 @@ At the time of the Milestone 1 production-readiness review, Milestone 2 work had
 
 See [current results and remaining checks](QA_HANDOVER.md). All 65 API tests passed including local PostgreSQL. All 35 screen pairs are available for review. Only C02 has prior user approval.
 
+## 21 December 2026 mobile navigation and auth refinement
+
+- Added real History API/hash routing for customer, owner, barber and admin page navigation.
+- Added popstate handling and sheet-specific history entries. Android-style Back/Browser Back closes the top bottom sheet before backing through internal pages.
+- Removed sign-out from top headers and sidebars. Sign-out now exists only in Profile/Account/Settings surfaces and uses a confirmation sheet.
+- Simplified startup to a single purple native-style wordmark; removed cutting, cross-cut, scissors and artificial splash delay.
+- Removed visible signup/header back arrows and replaced OTP verification with six independent digit inputs plus paste support.
+- Browser-tested local sign-out, sheet Back, page Back/Forward, sign-up, OTP request/verify and customer session entry.
+- Remaining: full physical 320–430 px device matrix and end-to-end role-navigation testing.
+
 ## 20 December 2026 final verification
 
 - Completed the outstanding O04 owner walk-in UI submission against a disposable copy of the isolated QA fixture. The real API returned 201; the checked-in walk-in appeared in the queue with physical arrival recorded and a server-calculated wait estimate.
