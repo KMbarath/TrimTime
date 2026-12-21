@@ -133,6 +133,13 @@ function branchCodeCandidates(value) {
 }
 
 function CustomerVisitTracker({ visit, salon, services, onClose, onTheWay, onCheckIn, onCancel, busy }) {
+  const dialogRef = useRef(null);
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+
   const imageUrl = safeImageSource(salon?.imageUrl || salon?.coverImageUrl || salon?.photoUrl);
   const address = [salon?.address, salon?.locality, salon?.city].filter(Boolean).join(" · ");
   const status = visit.status;
@@ -152,10 +159,12 @@ function CustomerVisitTracker({ visit, salon, services, onClose, onTheWay, onChe
   ];
 
   return (
-    <div className="customer-tracker-overlay" role="dialog" aria-modal="true" aria-label="Live visit tracker">
+    <dialog ref={dialogRef} className="customer-tracker-overlay" aria-label="Live visit tracker"
+      onCancel={(event) => { event.preventDefault(); onClose(); }}>
       <header className="customer-tracker-header">
         <div className="tracker-brand"><span aria-hidden="true">✂</span> TrimTime</div>
         <div className="tracker-live"><span /> Live</div>
+        <button type="button" className="tracker-close" onClick={onClose} aria-label="Close live visit tracker">Done</button>
         <h1>Live queue</h1>
       </header>
       <main className="customer-tracker-content">
@@ -189,7 +198,7 @@ function CustomerVisitTracker({ visit, salon, services, onClose, onTheWay, onChe
         {!visit.physicalCheckedIn && ["on_the_way", "requested"].includes(status) && <button type="button" className="button button-secondary" disabled={busy} onClick={onCheckIn}>I've arrived</button>}
         {!isComplete && <button type="button" className="tracker-cancel" disabled={busy} onClick={onCancel}>Cancel visit</button>}
       </footer>
-    </div>
+    </dialog>
   );
 }
 
@@ -506,7 +515,17 @@ function CustomerWorkspace({ page, data, user, refresh, setPage, signOut, dataLo
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [reviewVisitId, setReviewVisitId] = useState("");
-  const [trackedVisitId, setTrackedVisitId] = useState("");
+  const [trackedVisitId, setTrackedVisitId] = useState(() => window.history.state?.trackedVisitId || "");
+  useEffect(() => {
+    const restoreTracker = (event) => setTrackedVisitId(event.state?.trackedVisitId || "");
+    window.addEventListener("popstate", restoreTracker);
+    return () => window.removeEventListener("popstate", restoreTracker);
+  }, []);
+
+  function openTracker(visitId) {
+    window.history.pushState({ ...window.history.state, trackedVisitId: visitId }, "", window.location.href);
+    setTrackedVisitId(visitId);
+  }
   const [reviewRating, setReviewRating] = useState("5");
   const [reviewComment, setReviewComment] = useState("");
   const [bookingView, setBookingView] = useState("active");
@@ -1660,7 +1679,7 @@ function CustomerWorkspace({ page, data, user, refresh, setPage, signOut, dataLo
                     {visit.physicalCheckedIn === false && <p className="inline-note">You're not physically checked in yet.</p>}
                   </div>
                   <div className="button-row">
-                    <button className="button button-secondary" onClick={() => setTrackedVisitId(visit.id)}>Track visit</button>
+                    <button className="button button-secondary" onClick={() => openTracker(visit.id)}>Track visit</button>
                     {visit.channel === "appointment" && visit.status === "requested" &&
                       <button className="button button-secondary" disabled={busy} onClick={() => markOnTheWay(visit)}>I'm on the way</button>}
                     {visit.physicalCheckedIn === false && ["requested","on_the_way"].includes(visit.status) &&
@@ -1703,7 +1722,7 @@ function CustomerWorkspace({ page, data, user, refresh, setPage, signOut, dataLo
             visit={trackedVisit}
             salon={salons.find((item) => item.id === trackedVisit.salonId)}
             services={data.services}
-            onClose={() => setTrackedVisitId("")}
+            onClose={() => window.history.back()}
             onTheWay={() => markOnTheWay(trackedVisit)}
             onCheckIn={() => checkInVisit(trackedVisit)}
             onCancel={() => cancelVisit(trackedVisit)}
@@ -2187,7 +2206,7 @@ function AccountWorkspace({ user, data = {}, refresh, setPage, onSignOut }) {
             <p className="inline-note">This ends your TrimTime session on this device.</p>
             <div className="button-row">
               <button type="button" className="button" onClick={() => { setSignOutConfirmOpen(false); onSignOut?.(); }}>Sign out</button>
-              <button type="button" className="button button-quiet" onClick={() => setSignOutConfirmOpen(false)}>Cancel</button>
+              <button type="button" className="button button-quiet" onClick={() => window.history.back()}>Cancel</button>
             </div>
           </div>
         </BottomSheet>}
@@ -2260,7 +2279,7 @@ function AccountWorkspace({ user, data = {}, refresh, setPage, onSignOut }) {
           <p className="inline-note">This ends your TrimTime session on this device.</p>
           <div className="button-row">
             <button type="button" className="button" onClick={() => { setSignOutConfirmOpen(false); onSignOut?.(); }}>Sign out</button>
-            <button type="button" className="button button-quiet" onClick={() => setSignOutConfirmOpen(false)}>Cancel</button>
+            <button type="button" className="button button-quiet" onClick={() => window.history.back()}>Cancel</button>
           </div>
         </div>
       </BottomSheet>}
@@ -3125,7 +3144,7 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
 
   if (page === "owner-more") {
     const destinations = [
-      { id: "owner-account", title: "Account & sign out", description: "Review your authenticated salon owner account." },
+      { id: "owner-account", title: "Account", description: "Review your authenticated salon owner account." },
       { id: "owner-team", title: "Team & services", description: "Manage the salon's current barber and service directory." },
       { id: "owner-schedules", title: "Barber schedules", description: "Set recurring weekly availability used by appointment booking." },
       { id: "owner-time-away", title: "Time away", description: "Record barber breaks and unexpected unavailability." },
@@ -4137,7 +4156,7 @@ function BarberWorkspace({ page, data, user, refresh, setPage, signOut, dataLoad
             <p className="inline-note">This ends your barber session on this device.</p>
             <div className="button-row">
               <button type="button" className="button" onClick={() => { setSignOutConfirmOpen(false); signOut?.(); }}>Sign out</button>
-              <button type="button" className="button button-quiet" onClick={() => setSignOutConfirmOpen(false)}>Cancel</button>
+              <button type="button" className="button button-quiet" onClick={() => window.history.back()}>Cancel</button>
             </div>
           </div>
         </BottomSheet>}
@@ -4232,7 +4251,7 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
 
   useEffect(() => {
     setApplicationReview(null);
-    setTab("all");
+    setTab(page === "admin-settings" ? "audit" : "all");
     setQuery("");
   }, [page]);
 
@@ -4499,20 +4518,20 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
         {header("Platform administration", "Audit, settings & admin account", "Server-reported configuration and audit evidence.")}
         <div className="admin-segmented">{["audit", "preferences", "security"].map((value) =>
           <button type="button" className={tab === value ? "selected" : ""} key={value} onClick={() => setTab(value)}>{value}</button>)}</div>
-        {tab === "audit" ? (
+        {tab !== "preferences" && tab !== "security" ? (
           <div className="admin-table">{auditLogs.map((entry) => (
             <Card className="admin-record-row" key={entry.id}><div><h2>{entry.action || entry.event || "Audit event"}</h2><p>{entry.resourceType || entry.resource_type || "resource"} · {formatDate(entry.at || entry.createdAt)}</p></div><StatusPill status="success" /></Card>
           ))}</div>
         ) : tab === "preferences" ? (
           <Card className="admin-rule-card"><h2>Runtime settings</h2><p>Storage: {settings.storage || "Unavailable"}</p><p>Development auth: {settings.developmentAuth ? "Enabled" : "Disabled"}</p><p>OTP delivery URL: {settings.otpDeliveryConfigured ? "Configured" : "Not configured"}</p></Card>
         ) : <Card className="admin-rule-card"><h2>Account security</h2><p>Session and OTP controls remain server-authoritative. No password or MFA setting is fabricated.</p></Card>}
-        <button type="button" className="profile-signout-button" onClick={() => setSignOutConfirmOpen(true)}>Sign out <span aria-hidden="true">→</span></button>
+        {tab === "security" && <button type="button" className="profile-signout-button" onClick={() => setSignOutConfirmOpen(true)}>Sign out <span aria-hidden="true">→</span></button>}
         {signOutConfirmOpen && <BottomSheet title="Sign out of TrimTime?" onClose={() => setSignOutConfirmOpen(false)}>
           <div className="profile-preference-form">
             <p className="inline-note">This ends your administrator session on this device.</p>
             <div className="button-row">
               <button type="button" className="button" onClick={() => { setSignOutConfirmOpen(false); signOut?.(); }}>Sign out</button>
-              <button type="button" className="button button-quiet" onClick={() => setSignOutConfirmOpen(false)}>Cancel</button>
+              <button type="button" className="button button-quiet" onClick={() => window.history.back()}>Cancel</button>
             </div>
           </div>
         </BottomSheet>}

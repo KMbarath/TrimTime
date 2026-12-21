@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { refreshSession, request, setAccessToken } from "./api.js";
 import SignIn from "./components/SignIn.jsx";
@@ -143,6 +143,11 @@ function App() {
   const [dataLoaded, setDataLoaded] = useState(false);
   const [overview, setOverview] = useState(null);
   const [page, setPage] = useState("discover");
+  const restoreScroll = useRef(0);
+  useLayoutEffect(() => {
+    window.scrollTo(0, restoreScroll.current);
+    restoreScroll.current = 0;
+  }, [page]);
   const [error, setError] = useState("");
   const [customerLocale, setCustomerLocale] = useState(() => {
     try { return localStorage.getItem("trimtime.locale") === "ta" ? "ta" : "en"; }
@@ -242,12 +247,18 @@ function App() {
   }, []);
 
   useEffect(() => {
+    const previous = window.history.scrollRestoration;
+    window.history.scrollRestoration = "manual";
     const handlePopState = (event) => {
+      restoreScroll.current = event.state?.scrollY || 0;
       const nextPage = event.state?.trimtimePage || routePageFromHash();
       if (typeof nextPage === "string") setPage(nextPage);
     };
     window.addEventListener("popstate", handlePopState);
-    return () => window.removeEventListener("popstate", handlePopState);
+    return () => {
+      window.history.scrollRestoration = previous;
+      window.removeEventListener("popstate", handlePopState);
+    };
   }, []);
 
   useEffect(() => {
@@ -315,6 +326,8 @@ function App() {
       setPage(nextPage);
       return;
     }
+    restoreScroll.current = 0;
+    window.history.replaceState({ ...window.history.state, scrollY: window.scrollY }, "");
     window.history.pushState({ trimtimePage: nextPage }, "", `#/${encodeURIComponent(nextPage)}`);
     setPage(nextPage);
   }

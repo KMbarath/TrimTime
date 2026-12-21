@@ -30,6 +30,26 @@ export default function SignIn({ onSignedIn }) {
     return () => window.clearInterval(timer);
   }, [resendSeconds]);
 
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+    function revealInput() {
+      const input = document.activeElement;
+      if (!input?.matches(".auth-sheet input")) return;
+      const rect = input.getBoundingClientRect();
+      const top = viewport.offsetTop + 16;
+      const bottom = viewport.offsetTop + viewport.height - 16;
+      if (rect.bottom > bottom) window.scrollBy(0, rect.bottom - bottom);
+      else if (rect.top < top) window.scrollBy(0, rect.top - top);
+    }
+    viewport.addEventListener("resize", revealInput);
+    document.addEventListener("focusin", revealInput);
+    return () => {
+      viewport.removeEventListener("resize", revealInput);
+      document.removeEventListener("focusin", revealInput);
+    };
+  }, []);
+
   function chooseMode(nextMode) {
     setMode(nextMode);
     setStage("details");
@@ -203,7 +223,7 @@ export default function SignIn({ onSignedIn }) {
                 const pasted = event.clipboardData.getData("text").replace(/\D/g, "").slice(0, 6);
                 if (!pasted) return;
                 event.preventDefault();
-                const digits = pasted.padEnd(6, "").slice(0, 6).split("");
+                const digits = Array.from({ length: 6 }, (_, i) => pasted[i] || "");
                 setCodeDigits(digits);
                 setCode(digits.join(""));
                 codeInputs.current[Math.min(pasted.length, 5)]?.focus();
@@ -217,11 +237,18 @@ export default function SignIn({ onSignedIn }) {
                     inputMode="numeric"
                     autoComplete={index === 0 ? "one-time-code" : "off"}
                     pattern="[0-9]*"
-                    maxLength={1}
+                    maxLength={index === 0 ? 6 : 1}
                     value={digit}
                     aria-label={`Verification digit ${index + 1}`}
                     onChange={(event) => {
-                      const nextDigit = event.target.value.replace(/\D/g, "").slice(-1);
+                      const value = event.target.value.replace(/\D/g, "");
+                      if (value.length === 6) {
+                        setCodeDigits(value.split(""));
+                        setCode(value);
+                        codeInputs.current[5]?.focus();
+                        return;
+                      }
+                      const nextDigit = value.slice(-1);
                       const next = [...codeDigits];
                       next[index] = nextDigit;
                       setCodeDigits(next);
@@ -242,7 +269,7 @@ export default function SignIn({ onSignedIn }) {
               <button type="button" className="auth-resend" disabled={busy || resendSeconds > 0} onClick={requestCode}>
                 {resendSeconds > 0 ? `Resend in ${resendSeconds}s` : "Resend code"}
               </button>
-              <button type="button" className="auth-change-number" onClick={() => { setStage("details"); setCode(""); setCodeDigits(["", "", "", "", "", ""]); setMessage(""); setError(""); }}>
+              <button type="button" className="auth-change-number" onClick={() => chooseMode(mode)}>
                 Change number
               </button>
             </div>
@@ -254,7 +281,7 @@ export default function SignIn({ onSignedIn }) {
         )}
 
         <Feedback error={error} success={message} />
-        {developmentCode && <p className="dev-code">Development code: <strong>{developmentCode}</strong></p>}
+        {import.meta.env.DEV && developmentCode && <p className="dev-code">Development code: <strong>{developmentCode}</strong></p>}
         {stage === "details" && (
           <p className="auth-mode-switch">
             {mode === "signup" ? "Already registered?" : locale === "ta" ? "TrimTime-க்கு புதியவரா?" : "New to TrimTime?"}{" "}

@@ -647,9 +647,10 @@ p { line-height: 1.58; }
 .customer-bookings .appointment-card .button-row button { min-height: 42px; padding: 8px 10px; border-radius: 999px; font-size: .78rem; }
 .customer-bookings .empty-state { min-height: 120px; padding: 17px; border: 1px solid #ebe8f1; border-radius: 24px; background: #fff; text-align: left; }
 .customer-bookings .empty-state .empty-mark { background: #f0eafb; color: var(--purple); }
-.customer-tracker-overlay { position: fixed; inset: 0; z-index: 80; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; overflow: hidden; background: #fff; color: var(--midnight-navy); }
+body:has(.customer-tracker-overlay[open]) { overflow: hidden; }
+.customer-tracker-overlay { width: 100%; height: 100%; max-width: none; max-height: none; padding: 0; margin: 0; border: 0; position: fixed; inset: 0; z-index: 80; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; overflow: hidden; background: #fff; color: var(--midnight-navy); }
 .customer-tracker-header { position: relative; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 8px; padding: calc(9px + env(safe-area-inset-top)) 18px 13px; background: var(--midnight-navy); color: #fff; }
-.tracker-back { width: 42px; height: 42px; border: 0; border-radius: 15px; background: rgba(255,255,255,.1); color: #fff; font-size: 1.65rem; }
+.tracker-close { justify-self: end; min-height: 44px; padding: 0 12px; border: 0; border-radius: 14px; background: rgba(255,255,255,.12); color: #fff; font-weight: 700; }
 .tracker-brand { display: flex; align-items: center; gap: 8px; justify-self: center; font-size: 1.3rem; font-weight: 850; letter-spacing: -.04em; }
 .tracker-brand span { color: var(--purple); font-size: 1.6rem; }
 .tracker-live { display: inline-flex; align-items: center; justify-self: end; gap: 7px; padding: 7px 11px; border: 1px solid rgba(255,255,255,.28); border-radius: 999px; font-size: .76rem; font-weight: 750; }
@@ -1870,18 +1871,18 @@ p { line-height: 1.58; }
     grid-template-rows: auto auto;
     align-content: start;
     justify-items: center;
-    gap: 38px;
-    padding: max(72px, env(safe-area-inset-top)) 18px max(24px, env(safe-area-inset-bottom));
+    gap: clamp(14px, 4dvh, 38px);
+    padding: max(clamp(14px, 4dvh, 48px), env(safe-area-inset-top)) 18px max(16px, env(safe-area-inset-bottom));
     background: #faf9fc;
   }
   .auth-hero {
     width: 100%;
     min-height: 0;
-    height: 377px;
+    height: clamp(180px, 100dvh - 490px, 377px);
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    padding: 42px 40px 46px;
+    padding: clamp(18px, 4dvh, 42px) clamp(22px, 8vw, 40px);
     border-radius: 38px;
     box-shadow: 0 18px 40px rgba(72,57,180,.14);
   }
@@ -1912,8 +1913,6 @@ p { line-height: 1.58; }
   .auth-page--signup .auth-back-button { width: 62px; height: 62px; border-radius: 20px; }
   .auth-page--signup .auth-brand { font-size: 1.75rem; }
   .auth-page--signup .auth-signup-heading { margin-bottom: 32px; }
-  .auth-page--signup .auth-signup-heading h1 { font-size: clamp(2.65rem, 9.5vw, 3.3rem); }
-  .auth-page--signup .auth-signup-icon { width: 84px; height: 84px; right: 0; border-radius: 30px; }
   .auth-page--signup .auth-sheet {
     align-self: start;
     justify-self: stretch;
@@ -1979,7 +1978,29 @@ p { line-height: 1.58; }
   .auth-page--signin .auth-sheet-grabber { display: none; }
   .auth-page--signin .auth-sheet h2 { font-size: 2rem; }
   .auth-page--signin .auth-sheet-subtitle { margin-bottom: 24px; font-size: .98rem; }
-  .auth-page--signin .auth-mode-switch { margin-top: 28px; }
+  .auth-page--signin .auth-mode-switch { margin-top: 16px; }
+  .auth-page--signin.auth-stage-verify .auth-hero { height: clamp(144px, 100dvh - 580px, 377px); }
+  .auth-sheet .auth-code-grid input { padding: 0; text-align: center; }
+  .auth-mode-switch button, .auth-resend, .auth-change-number { min-height: 44px; }
+  .auth-page--signup .auth-signup-icon { right: 0; width: 16vw; height: 16vw; max-width: 72px; max-height: 72px; border-radius: 30%; font-size: 2rem; }
+  .auth-page--signup .auth-signup-heading h1 { font-size: clamp(2rem, 9.4vw, 2.65rem); }
+  .auth-sheet .auth-terms { margin-top: 12px; }
+  @media (max-height: 760px) {
+    .auth-page { padding-block: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-bottom)); gap: 16px; }
+    .auth-hero { padding: 16px 24px; border-radius: 26px; }
+    .auth-hero h1 { font-size: 2rem; }
+    .auth-hero-clock { width: 136px; height: 136px; font-size: 4rem; }
+    .auth-page--signin .auth-sheet-subtitle { margin-bottom: 14px; }
+    .auth-page--signup { gap: 0; padding-inline: 22px; }
+    .auth-page--signup .auth-signup-header, .auth-page--signup .auth-signup-heading { margin-bottom: 12px; }
+    .auth-page--signup .auth-signup-heading h1 { margin-bottom: 6px; }
+    .auth-page--signup .auth-mode-switch { margin-top: 6px; }
+    .auth-primary-button { min-height: 52px; }
+  }
+  @media (max-height: 580px) {
+    .auth-page .auth-hero { height: auto; }
+    .auth-hero h1, .auth-hero-clock, .auth-signup-heading { display: none; }
+  }
   .global-error { padding: 8px 14px; }
 }
 
@@ -2208,7 +2229,7 @@ p { line-height: 1.58; }
   .saved-salon-facts { gap: 5px 9px; font-size: .74rem; }
   .saved-book-button { min-height: 36px; padding: 0 13px; font-size: .75rem; }
   .history-status-tabs { gap: 2px; margin-top: 6px; padding: 4px; }
-  .history-status-tabs button { min-height: 40px; font-size: .77rem; }
+  .history-status-tabs button { min-height: 44px; font-size: .77rem; }
 }
 
 @media (max-width: 360px) {
@@ -2873,7 +2894,8 @@ button.profile-setting-row:active { transform: scale(.99); }
   .owner-segmented-control,
   .admin-segmented { gap: 5px; padding: 6px; border-radius: 20px; }
   .owner-segmented-control button,
-  .admin-segmented button { min-height: 43px; border-radius: 15px; font-size: .82rem; }
+  .bottom-sheet:not(.salon-detail-sheet, .discovery-filter-sheet) .bottom-sheet-close { width: 44px; height: 44px; }
+  .admin-segmented button { min-height: 44px; border-radius: 15px; font-size: .82rem; }
   .owner-customer-card,
   .owner-review-card,
   .admin-record-row { gap: 10px; padding: 13px; border-radius: 18px; }
