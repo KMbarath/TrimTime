@@ -1,0 +1,95 @@
+// Load only when Render selects Widget. Give the SDK its own console so its
+// diagnostic logging cannot print provider responses in the app console.
+const sources = ["https://verify.msg91.com/otp-provider.js", "https://verify.phone91.com/otp-provider.js"];
+const unavailable = "Mobile verification is unavailable. Please try again later.";
+
+function load(frame, src) {
+  return new Promise((resolve, reject) => {
+    const script = frame.contentDocument.createElement("script");
+    const timer = setTimeout(() => reject(new Error(unavailable)), 10000);
+    script.src = src;
+    script.referrerPolicy = "no-referrer";
+    script.onload = () => { clearTimeout(timer); resolve(); };
+    script.onerror = () => { clearTimeout(timer); reject(new Error(unavailable)); };
+    frame.contentDocument.head.append(script);
+  });
+}
+
+// Some SDK versions omit policy fields. Never accept an explicit mismatch.
+export function validateWidgetSettings(settings) {
+  if ((settings.otpLength != null && Number(settings.otpLength) !== 6) ||
+      (settings.retryTime != null && Number(settings.retryTime) !== 30)) {
+    throw new Error(unavailable);
+  }
+}
+
+export async function openWidget(tokenAuth) {
+  const widgetId = "366c7667786e363734323731";
+  if (!tokenAuth?.trim()) throw new Error(unavailable);
+  for (const source of sources) {
+    const frame = document.createElement("iframe");
+    frame.hidden = true;
+    frame.title = "Mobile verification";
+    document.body.append(frame);
+    const sdk = frame.contentWindow;
+    try {
+      sdk.console = new Proxy({}, { get: () => () => {} });
+      const container = frame.contentDocument.createElement("div");
+      container.id = "trimtime-captcha";
+      frame.contentDocument.body.style.margin = "0";
+      frame.contentDocument.body.append(container);
+      await load(frame, source);
+    } catch {
+      frame.remove();
+      continue; // Alternate CDN only for script loading. Never retry a send automatically.
+    }
+    try {
+      let failed = false;
+      // Supplying identifier here can auto-send. Only sendOtp receives the identifier.
+      sdk.initSendOTP({ widgetId, tokenAuth, exposeMethods: true, identifier: null, captchaRenderId: "trimtime-captcha",
+        success() {}, failure() { failed = true; } });
+      for (let i = 0; i < 200 && !failed && !sdk.getWidgetData?.(); i++) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      if (failed || !sdk.getWidgetData?.()) throw new Error();
+      const settings = sdk.getWidgetData();
+      validateWidgetSettings(settings);
+      if (!settings.captchaValidations || settings.widgetMeta?.captcha_type !== 1) throw new Error();
+      await showCaptcha(frame, sdk, () => failed);
+      const captcha = sdk.hcaptcha?.getResponse?.();
+      if (!captcha) throw new Error();
+      frame.remove();
+      return { captcha, tokenAuth };
+    } catch {
+      frame.remove();
+      throw new Error(unavailable);
+    }
+  }
+  throw new Error(unavailable);
+}
+
+// Keep the iframe in place. Moving it into a dialog reloads the SDK.
+async function showCaptcha(frame, sdk, failed) {
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.textContent = "Cancel verification";
+  cancel.className = "widget-cancel";
+  let cancelled = false;
+  cancel.onclick = () => { cancelled = true; };
+  document.body.append(cancel);
+  frame.className = "widget-captcha";
+  frame.title = "Complete the security check";
+  frame.hidden = false;
+  frame.focus();
+  try {
+    for (let i = 0; i < 1200 && !cancelled && !failed() && frame.isConnected; i++) {
+      if (sdk.isCaptchaVerified?.()) return;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw new Error(unavailable);
+  } finally {
+    cancel.remove();
+    frame.hidden = true;
+    frame.className = "";
+  }
+}

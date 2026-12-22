@@ -1,10 +1,14 @@
+import { openWidget } from "../widget.js";
 import React, { useEffect, useRef, useState } from "react";
-import { request, setAccessToken } from "../api.js";
+import { request, startSession } from "../api.js";
 import { Feedback } from "./ui.jsx";
 
-export default function SignIn({ onSignedIn }) {
+export default function SignIn({ onSignedIn, onMobileVerified }) {
   const [mode, setMode] = useState("signin");
   const [stage, setStage] = useState("details");
+  const linking = Boolean(onMobileVerified);
+  const [byEmail, setByEmail] = useState(false);
+  const [loginEmail, setLoginEmail] = useState("");
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
   const [email, setEmail] = useState("");
@@ -15,12 +19,18 @@ export default function SignIn({ onSignedIn }) {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [sending, setSending] = useState(false);
   const [resendSeconds, setResendSeconds] = useState(0);
   const locale = (() => {
     try { return localStorage.getItem("trimtime.locale") === "ta" ? "ta" : "en"; }
     catch { return "en"; }
   })();
-  const validPhone = /^\d{10}$/.test(phone);
+  const submitting = useRef(false);
+  const widget = useRef(null);
+
+  const lastRequest = useRef(null);
+  const identifier = byEmail ? loginEmail.trim().toLowerCase() : "+91" + phone;
+  const validPhone = byEmail ? /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(identifier) : /^[6-9]\d{9}$/.test(phone);
 
   useEffect(() => {
     if (resendSeconds <= 0) return undefined;
@@ -51,6 +61,7 @@ export default function SignIn({ onSignedIn }) {
   }, []);
 
   function chooseMode(nextMode) {
+    widget.current = null;
     setMode(nextMode);
     setStage("details");
     setCode("");
@@ -59,59 +70,73 @@ export default function SignIn({ onSignedIn }) {
     setError("");
     setDevelopmentCode("");
     setResendSeconds(0);
+    lastRequest.current = null;
   }
 
   async function requestCode(event) {
     event?.preventDefault();
+    if (submitting.current || resendSeconds || !validPhone) return;
+    submitting.current = true;
+    const number = identifier;
+    if (lastRequest.current?.phone !== number) {
+      lastRequest.current = { phone: number, requestId: globalThis.crypto?.randomUUID?.() };
+    }
+    setSending(true);
     setBusy(true);
     setError("");
     setMessage("");
     setDevelopmentCode("");
     try {
-      const result = await request("/api/auth/request-otp", {
+      const tokenAuth = import.meta.env.VITE_MSG91_WIDGET_TOKEN;
+      const security = tokenAuth ? await openWidget(tokenAuth) : {};
+      const result = await request(linking ? "/api/auth/request-mobile" : "/api/auth/request-otp", {
         method: "POST",
-        body: JSON.stringify({ phone: `+91${phone}` })
+        body: JSON.stringify({ ...security, requestId: lastRequest.current.requestId,
+          ...(byEmail ? { identifier } : { phone: number }) })
       });
+      widget.current = result.widgetId ? { challengeId: result.challengeId, tokenAuth } : null;
       if (import.meta.env.DEV && result.developmentCode) setDevelopmentCode(result.developmentCode);
       setStage("verify");
       setCode("");
       setCodeDigits(["", "", "", "", "", ""]);
-      setMessage("If this number can sign in, a verification code has been sent.");
-      setResendSeconds(24);
+      setMessage("A verification code has been sent.");
+      lastRequest.current = null;
+      setResendSeconds(result.resendAfterSeconds || 30);
     } catch (requestError) {
+      if (requestError.status) lastRequest.current = null;
       setError(requestError.message);
     } finally {
+      submitting.current = false;
+      setSending(false);
       setBusy(false);
     }
   }
 
   async function verifyCode(event) {
     event.preventDefault();
+    if (submitting.current || code.length !== 6) return;
+    submitting.current = true;
     setBusy(true);
     setError("");
     setMessage("");
     try {
-      const result = await request("/api/auth/verify-otp", {
+      const proof = { ...widget.current, code: code.trim() };
+      const result = await request(linking ? "/api/auth/verify-mobile" : "/api/auth/verify-otp", {
         method: "POST",
-        body: JSON.stringify({ phone: `+91${phone}`, code: code.trim() })
+        body: JSON.stringify({ ...(byEmail ? { identifier } : { phone: identifier }), ...proof, mode, displayName: name.trim() })
       });
-      setAccessToken(result.token);
+      if (linking) {
+        onMobileVerified(result.phone);
+        return;
+      }
+      startSession(result);
       let signedInUser = result.user;
-      if (mode === "signup") {
+      if (!byEmail && result.created && email.trim()) {
         try {
-          const profileUpdate = { displayName: name.trim() };
-          if (email.trim()) profileUpdate.email = email.trim();
-          await request("/api/me/profile", {
-            method: "PATCH",
-            body: JSON.stringify(profileUpdate)
-          });
-          signedInUser = {
-            ...result.user,
-            displayName: name.trim(),
-            email: email.trim() || result.user.email || null,
-          };
-        } catch (profileError) {
-          onSignedIn(result.user, `Your account was created, but your profile details could not be saved: ${profileError.message}`);
+          await request("/api/me/profile", { method: "PATCH", body: JSON.stringify({ email: email.trim() }) });
+          signedInUser = { ...result.user, email: email.trim() };
+        } catch {
+          onSignedIn(result.user, "Your account is ready. Please check your email address in Profile.");
           return;
         }
       }
@@ -119,6 +144,7 @@ export default function SignIn({ onSignedIn }) {
     } catch (requestError) {
       setError(requestError.message);
     } finally {
+      submitting.current = false;
       setBusy(false);
     }
   }
@@ -150,10 +176,11 @@ export default function SignIn({ onSignedIn }) {
 
       <section className="auth-sheet" aria-labelledby="auth-title">
         <div className="auth-sheet-grabber" aria-hidden="true"><span /></div>
-        <h2 id="auth-title">{stage === "verify" ? "Verify your number" : title}</h2>
+        <h2 id="auth-title">{stage === "verify" ? (byEmail ? "Verify your email" : "Verify your number") : linking ? "Verify your mobile" : title}</h2>
         <p className="auth-sheet-subtitle">
           {stage === "verify"
-            ? `Enter the 6-digit code sent to +91 ${phone}`
+            ? `Enter the 6-digit code sent to ${identifier}`
+            : linking ? "Verify your mobile before booking or joining a queue."
             : mode === "signup"
               ? "Create your TrimTime account."
             : locale === "ta" ? "உங்கள் அடுத்த சேவையை முன்பதிவு செய்ய உள்நுழைக." : "Sign in to book your next look."}
@@ -176,25 +203,48 @@ export default function SignIn({ onSignedIn }) {
                 />
               </label>
             )}
+            <div className="auth-contact">
+              {!linking && import.meta.env.VITE_MSG91_WIDGET_TOKEN && (
+                <button type="button" className="auth-change-number contact-switch" disabled={busy}
+                  onClick={() => { chooseMode(mode); setByEmail(!byEmail); }}>
+                  {byEmail ? "Use mobile" : "Use email"}
+                </button>
+              )}
+              {byEmail ? (
+                <label className="field" htmlFor="login-email">
+                  <span>Email address</span>
+                  <input id="login-email" type="email" autoComplete="email" disabled={busy}
+                    maxLength={254} required value={loginEmail} placeholder="Your email address"
+                    onChange={event => setLoginEmail(event.target.value)} />
+                </label>
+              ) : (
             <label className="field" htmlFor="auth-phone">
               <span>{locale === "ta" ? "மொபைல் எண்" : "Mobile number"}</span>
               <span className="auth-phone-control">
                 <span className="auth-phone-prefix" aria-label="India country code">🇮🇳 <strong>+91</strong></span>
                 <input
+                  disabled={busy}
                   id="auth-phone"
                   type="tel"
                   autoComplete="tel-national"
                   inputMode="numeric"
                   pattern="[0-9]{10}"
-                  maxLength={10}
+                  maxLength={24}
                   value={phone}
-                  onChange={(event) => setPhone(event.target.value.replace(/\D/g, "").slice(0, 10))}
+                  onChange={(event) => {
+                    const input = event.target.value.replace(/[()\s.-]/g, "");
+                    const national = input.replace(/^(?:\+91|0091|91|0)(?=\d{10}$)/, "");
+                    setPhone(national);
+                    if (lastRequest.current?.phone !== "+91" + national) lastRequest.current = null;
+                  }}
                   placeholder="Enter mobile number"
                   required
                 />
               </span>
             </label>
-            {mode === "signup" && (
+              )}
+            </div>
+            {!byEmail && mode === "signup" && (
               <label className="field" htmlFor="auth-email">
                 <span>Email <span className="auth-optional">Optional</span></span>
                 <input
@@ -208,9 +258,10 @@ export default function SignIn({ onSignedIn }) {
                 />
               </label>
             )}
-            <button type="submit" className="auth-primary-button" disabled={busy || !validPhone || (mode === "signup" && !name.trim())}>
+            {!byEmail && phone.length >= 10 && !validPhone && <span role="alert">Enter a valid 10-digit Indian mobile number.</span>}
+            <button type="submit" className="auth-primary-button" disabled={busy || resendSeconds > 0 || !validPhone || (mode === "signup" && !name.trim())}>
               <span className="auth-button-label">
-                {busy ? "Sending code…" : mode === "signup" ? "Create account" : "Continue"}
+                {busy ? "Sending code…" : resendSeconds ? `Retry in ${resendSeconds}s` : mode === "signup" ? "Create account" : "Continue"}
               </span>
               <span className="auth-button-arrow" aria-hidden="true">→</span>
             </button>
@@ -267,14 +318,14 @@ export default function SignIn({ onSignedIn }) {
             </label>
             <div className="auth-resend-row">
               <button type="button" className="auth-resend" disabled={busy || resendSeconds > 0} onClick={requestCode}>
-                {resendSeconds > 0 ? `Resend in ${resendSeconds}s` : "Resend code"}
+                {sending ? "Sending…" : resendSeconds > 0 ? `Resend in ${resendSeconds}s` : "Resend code"}
               </button>
-              <button type="button" className="auth-change-number" onClick={() => chooseMode(mode)}>
-                Change number
+              <button type="button" className="auth-change-number" disabled={busy} onClick={() => chooseMode(mode)}>
+                {byEmail ? "Change email" : "Change number"}
               </button>
             </div>
             <button type="submit" className="auth-primary-button" disabled={busy || code.length !== 6}>
-              <span className="auth-button-label">{busy ? "Verifying…" : "Verify and continue"}</span>
+              <span className="auth-button-label">{busy && !sending ? "Verifying…" : "Verify and continue"}</span>
               <span className="auth-button-arrow" aria-hidden="true">→</span>
             </button>
           </form>
@@ -282,10 +333,10 @@ export default function SignIn({ onSignedIn }) {
 
         <Feedback error={error} success={message} />
         {import.meta.env.DEV && developmentCode && <p className="dev-code">Development code: <strong>{developmentCode}</strong></p>}
-        {stage === "details" && (
+        {!linking && stage === "details" && (
           <p className="auth-mode-switch">
             {mode === "signup" ? "Already registered?" : locale === "ta" ? "TrimTime-க்கு புதியவரா?" : "New to TrimTime?"}{" "}
-            <button type="button" onClick={() => chooseMode(mode === "signup" ? "signin" : "signup")}>
+            <button type="button" disabled={busy} onClick={() => chooseMode(mode === "signup" ? "signin" : "signup")}>
               {mode === "signup" ? "Sign in" : "Create account"}
             </button>
           </p>

@@ -1,3 +1,4 @@
+import { STAGING_RELAY_ORIGIN } from "./otp-providers.js";
 import crypto from "node:crypto";
 
 const DEVELOPMENT_ENVIRONMENTS = new Set(["development", "test"]);
@@ -45,11 +46,29 @@ export function validateRuntimeConfig(env = process.env) {
         throw new Error("CORS_ORIGINS entries must be exact HTTPS origins without paths or query strings");
       }
     }
-    if (!env.OTP_DELIVERY_URL || !env.OTP_DELIVERY_TOKEN) {
-      throw new Error("OTP_DELIVERY_URL and OTP_DELIVERY_TOKEN are required outside development and tests");
+    if (env.NODE_ENV === "staging" && env.OTP_PROVIDER === "staging-email") {
+      const relay = assertHttpsUrl(env.OTP_DELIVERY_URL, "OTP_DELIVERY_URL");
+      if (relay.origin !== STAGING_RELAY_ORIGIN ||
+          relay.username || relay.password || relay.search || relay.hash || !env.OTP_DELIVERY_TOKEN?.trim()) {
+        throw new Error("Configure the authorized staging OTP relay and OTP_DELIVERY_TOKEN");
+      }
+      if (!/^\+91[6-9]\d{9}$/.test(env.STAGING_OTP_TEST_PHONE || "")) {
+        throw new Error("STAGING_OTP_TEST_PHONE must identify an isolated Indian test account");
+      }
+    } else if (env.OTP_PROVIDER === "msg91-widget") {
+      if (!env.MSG91_AUTH_KEY?.trim()) throw new Error("MSG91_AUTH_KEY is required for Widget verification");
+    } else {
+      if (env.OTP_PROVIDER !== "msg91") throw new Error("OTP_PROVIDER=msg91 is required for SMS delivery");
+      if (!env.MSG91_AUTH_KEY?.trim() || !env.MSG91_TEMPLATE_ID?.trim()) {
+        throw new Error("MSG91_AUTH_KEY and MSG91_TEMPLATE_ID are required");
+      }
     }
-    assertHttpsUrl(env.OTP_DELIVERY_URL, "OTP_DELIVERY_URL");
+    if (!/^[A-Za-z0-9_-]{32,}$/.test(env.AUTH_PROXY_SECRET || "") || env.AUTH_PROXY_SECRET === authSecret) {
+      throw new Error("AUTH_PROXY_SECRET must be an independent random base64url secret");
+    }
   }
+  const dailyLimit = Number(env.OTP_DAILY_LIMIT ?? 500);
+  if (!Number.isSafeInteger(dailyLimit) || dailyLimit < 1) throw new Error("OTP_DAILY_LIMIT must be a positive integer");
 
   return {
     developmentEnvironment,
@@ -57,6 +76,7 @@ export function validateRuntimeConfig(env = process.env) {
     devAuth,
     authSecret,
     allowedOrigins,
+    dailyLimit,
     databaseUrl: env.DATABASE_URL,
   };
 }
@@ -73,10 +93,15 @@ export function databasePoolOptions(databaseUrl, env = process.env) {
   if (!["postgres:", "postgresql:"].includes(url.protocol)) {
     throw new Error("DATABASE_URL must use the postgres or postgresql scheme");
   }
-  if (!DEVELOPMENT_ENVIRONMENTS.has(env.NODE_ENV) && url.searchParams.get("sslmode") !== "verify-full") {
+  if (DEVELOPMENT_ENVIRONMENTS.has(env.NODE_ENV)) return { connectionString: databaseUrl };
+  const modes = url.searchParams.getAll("sslmode");
+  if (modes.length !== 1 || !["require", "verify-full"].includes(modes[0]) ||
+      ["ssl", "host", "hostaddr", "connectionString"].some(key => url.searchParams.has(key))) {
     throw new Error("Production PostgreSQL connections require sslmode=verify-full");
   }
-  return { connectionString: databaseUrl };
+  // Do not depend on pg's changing interpretation of "require".
+  if (modes[0] === "require") url.searchParams.set("sslmode", "verify-full");
+  return { connectionString: modes[0] === "require" ? url.href : databaseUrl };
 }
 
 export function assertDisposableTestDatabase(databaseUrl) {

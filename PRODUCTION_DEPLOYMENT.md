@@ -4,38 +4,9 @@
 
 This is a deployment checklist, not evidence that production is ready. No production database, OTP service, hosting account, credentials, or live JSON snapshot was supplied. The local JSON source is a 227-byte empty database; its dated snapshot and checksum are recorded in the migration plan. Do not treat it as production data.
 
-## Required API configuration
+## Required authentication configuration
 
-Set these in the deployment platform's secret/configuration manager. Do not commit credentials or put them in browser-exposed `VITE_*` variables.
-
-| Variable | Requirement |
-| --- | --- |
-| `NODE_ENV` | Must be explicitly `production`. The server and database scripts fail if it is absent. |
-| `TRIMTIME_STORAGE` | `postgres`; production JSON persistence is rejected. |
-| `DATABASE_URL` | PostgreSQL URL with `sslmode=verify-full`; use the provider's verified CA chain. Never use `sslmode=disable` or `require` for production. |
-| `AUTH_TOKEN_SECRET` | At least 32 bytes of cryptographically random secret material. Generate in the secret manager or with `node -e 'console.log(require("node:crypto").randomBytes(48).toString("base64url"))'`. Do not reuse the development key. |
-| `CORS_ORIGINS` | Comma-separated exact HTTPS origins, with no path, query, or wildcard. |
-| `OTP_DELIVERY_URL` | HTTPS endpoint for the approved OTP delivery relay. |
-| `OTP_DELIVERY_TOKEN` | Secret bearer credential for that relay. |
-| `TRIMTIME_DEV_AUTH` | Must be unset or `false`. `true` causes production startup to fail. |
-| `PORT` | Optional listen port; set to the platform's assigned port. |
-
-Access tokens last 15 minutes, refresh sessions last 30 days and rotate on use, and OTPs expire after five minutes. OTP verification allows five failed attempts; requests are limited to three per phone and ten per IP within 15 minutes. These policies are code constants rather than operator overrides. General API throttling is not implemented.
-
-Use the development profile only through `npm run dev` (the workspace script sets `NODE_ENV=development`). The sample `.env.example` contains local-only settings and must not be copied as a production secret file. Tests run with `NODE_ENV=test`.
-
-## OTP provider decision
-
-No vendor-specific integration or provider credential is present in the repository. Current code exposes a provider interface and a generic HTTPS relay adapter. The previously used Cloudflare Worker relay and Resend staging-email configuration were not independently verified in provider dashboards, and no delivery message was sent. The relay must implement TrimTime's request contract: JSON `{ phone, code, expiresInSeconds }`, Bearer authorization, and an `Idempotency-Key` header. The adapter retries one transient network/5xx response and a rate-limit response only when `Retry-After` is at most one second. Provider response bodies and credentials are not logged. A failure consumes the issued OTP; a user must request another, subject to the normal limits.
-
-Staging email delivery is not evidence of production customer SMS delivery. Confirm the existing relay endpoint, token, Resend sender/domain verification, and the SMS provider/route and regulatory setup through authorized provider dashboards before beta. Do not copy staging email settings into the production SMS path.
-
-Provider candidates reviewed:
-
-- **MSG91** documents a SendOTP endpoint and an OTP product for India ([API documentation](https://docs.msg91.com/otp/sendotp), [India OTP product](https://msg91.com/in/otp)). Confirm DLT/entity/template registration, sender/route requirements, delivery SLA, data handling, idempotency, and outage behavior with the provider before use.
-- **Twilio Verify** documents an HTTPS-managed verification API and SMS/voice/WhatsApp and other channels ([Verify API](https://www.twilio.com/docs/verify/api)). It owns code issuance/verification, so it is not a drop-in for TrimTime's locally generated and stored OTPs; a provider-specific verify/check adapter would be needed. Confirm current India country coverage, regulatory prerequisites, sender behavior, and pricing with Twilio before selecting it.
-
-The generic relay adapter is not proof of integration with either vendor. Select one vendor, provide test credentials, implement or configure its documented adapter, and run delivery, verification, rate-limit, expiry, retry, and outage tests before beta.
+Follow the [authentication rollout guide](AUTH_ROLLOUT.md) for the beta MSG91 Widget, legacy Flow adapter, DLT registration, the separate staging-only email relay, required Render and Pages settings, session policy, verification and rollback. The email login update requires the additive migration 014 through a separately approved release job. Keep existing infrastructure and delivery settings unchanged until an approved rollout. Do not use the database provisioning steps below for this authentication release.
 
 ## Trusted account onboarding
 
@@ -50,7 +21,7 @@ The repository does not yet include a self-service owner/barber invitation workf
 ## PostgreSQL provisioning and migration
 
 1. Provision a separate production database with TLS, a least-privilege application role, network allowlisting, managed credentials, and provider audit logging.
-2. Verify the connection URL's `sslmode=verify-full`; configure the provider CA in the database driver's trusted CA configuration when needed. Do not pass TLS-disabling overrides.
+2. Verify effective `sslmode=verify-full` (the application upgrades `sslmode=require` in memory); configure the provider CA in the database driver's trusted CA configuration when needed. Do not pass TLS-disabling overrides.
 3. Apply numbered migrations using a reviewed deployment job:
 
    ```sh

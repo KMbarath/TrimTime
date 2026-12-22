@@ -92,7 +92,7 @@ export default function MapView({
     const point = coordinates(center);
     if (point && map.current) {
       map.current.setView(point, Math.max(map.current.getZoom(), 13), {
-        animate: true,
+        animate: !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
         duration: 0.35,
         easeLinearity: 0.25
       });
@@ -129,19 +129,18 @@ export default function MapView({
   }, [locations, selectedId]);
 
   useEffect(() => {
-    if (!markerLayer.current) return;
-    const prior = markerLayer.current.getLayers().find((layer) => layer.options?.className === "trimtime-user-location");
-    if (prior) markerLayer.current.removeLayer(prior);
+    // Keep the selected point independent of salon marker refreshes.
     const point = coordinates(userLocation);
-    if (point) {
-      L.circleMarker(point, {
+    if (map.current && point) {
+      const marker = L.circleMarker(point, {
         className: "trimtime-user-location",
         radius: 8,
         weight: 3,
         color: "#245CFF",
         fillColor: "#FFFFFF",
         fillOpacity: 1
-      }).bindTooltip("Your selected location").addTo(markerLayer.current);
+      }).bindTooltip("Your selected location").addTo(map.current);
+      return () => marker.remove();
     }
   }, [userLocation?.latitude, userLocation?.longitude]);
 

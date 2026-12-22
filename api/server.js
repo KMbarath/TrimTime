@@ -1,4 +1,5 @@
 import express from "express";
+import { isIP } from "node:net";
 import cors from "cors";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -292,8 +293,11 @@ const get = (handler) => async (req, res) => {
   try { await handler(req, res); }
   catch (error) {
     const status = error.status || 500;
-    if (status >= 500) console.error(error);
-    res.status(status).json({ error: status >= 500 ? "Internal server error" : error.message });
+    if (status >= 500) console.error("API request failed", status);
+    res.status(status).json({ error: status === 503 && req.path === "/api/auth/request-otp"
+      ? "Delivery could not be confirmed. Please wait 30 seconds and try again."
+      : status === 503 && req.path === "/api/auth/verify-otp" ? "Verification is unavailable. Please try again later."
+      : status >= 500 ? "Internal server error" : error.message });
   }
 };
 
@@ -318,6 +322,8 @@ function publicRecord(collection, item) {
   return item;
 }
 
+const smsEnabled = ["msg91", "msg91-widget"].includes(process.env.OTP_PROVIDER);
+const stagingEmailEnabled = process.env.NODE_ENV === "staging" && process.env.OTP_PROVIDER === "staging-email";
 const authService = createAuthService({
   pool: pgRepositories?.pool,
   readJson: readData,
@@ -326,8 +332,19 @@ const authService = createAuthService({
   secret: authSecret,
   devAuth,
   production: !developmentEnvironment,
-  otpDeliveryUrl: process.env.OTP_DELIVERY_URL,
-  otpDeliveryToken: process.env.OTP_DELIVERY_TOKEN,
+  environment: process.env.NODE_ENV,
+  provider: process.env.OTP_PROVIDER,
+  pilotContacts: process.env.OTP_PILOT_CONTACTS,
+  dailyLimit: runtimeConfig.dailyLimit,
+  ...(smsEnabled && {
+    authKey: process.env.MSG91_AUTH_KEY,
+    templateId: process.env.OTP_PROVIDER === "msg91" ? process.env.MSG91_TEMPLATE_ID : undefined,
+  }),
+  ...(stagingEmailEnabled && {
+    stagingTestPhone: process.env.STAGING_OTP_TEST_PHONE,
+    otpDeliveryUrl: process.env.OTP_DELIVERY_URL,
+    otpDeliveryToken: process.env.OTP_DELIVERY_TOKEN,
+  }),
 });
 
 app.use(cors({
@@ -342,6 +359,22 @@ app.use((_req, res, next) => {
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Referrer-Policy", "no-referrer");
   if (secureCookies) res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  next();
+});
+
+app.use("/api/auth", (req, res, next) => {
+  res.setHeader("Cache-Control", "no-store");
+  const origin = req.get("origin");
+  if (origin && !allowedOrigins.includes(origin)) return res.status(403).json({ error: "Origin not allowed" });
+  if (req.method === "POST" && !developmentEnvironment) {
+    const proof = Buffer.from(req.get("x-trimtime-proxy") || "");
+    const expected = Buffer.from(process.env.AUTH_PROXY_SECRET);
+    const ip = req.get("x-trimtime-client-ip");
+    if (!origin || !isIP(ip || "") || proof.length !== expected.length || !crypto.timingSafeEqual(proof, expected)) {
+      return res.status(403).json({ error: "Use the authorized sign-in endpoint." });
+    }
+    req.otpClientIp = ip;
+  }
   next();
 });
 
@@ -368,14 +401,15 @@ app.use("/api", async (req, res, next) => {
     return next();
   } catch (error) {
     const status = error.status || 500;
-    if (status >= 500) console.error(error);
+    if (status >= 500) console.error("API request failed", status);
     return res.status(status).json({ error: status >= 500 ? "Internal server error" : error.message });
   }
 });
 
-function refreshCookie(value) {
+function refreshCookie(value, expiresAt) {
+  const maxAge = Math.max(0, Math.floor((expiresAt.getTime() - Date.now()) / 1000));
   const secure = secureCookies ? "; Secure" : "";
-  return `trimtime_refresh=${value}; HttpOnly; SameSite=Strict; Path=/api/auth; Max-Age=${30 * 24 * 60 * 60}${secure}`;
+  return `trimtime_refresh=${value}; HttpOnly; SameSite=Strict; Path=/api/auth; Max-Age=${maxAge}${secure}`;
 }
 
 function clearRefreshCookie() {
@@ -385,7 +419,7 @@ function clearRefreshCookie() {
 
 function requestRefreshToken(req) {
   const cookie = (req.get("cookie") || "").split(";").map((part) => part.trim()).find((part) => part.startsWith("trimtime_refresh="));
-  return req.body?.refreshToken || (cookie ? decodeURIComponent(cookie.slice("trimtime_refresh=".length)) : undefined);
+  return cookie?.slice("trimtime_refresh=".length);
 }
 
 app.get("/api/health", (_req, res) => res.json({ status: "ok", storage: postgresMode ? "postgres" : "json" }));
@@ -605,24 +639,40 @@ app.get("/api/availability", get(async (req, res) => {
     : buildJsonAppointmentAvailability(await readData(), options);
   res.json(result);
 }));
+// Apply to both ordinary and engine aliases, including Express trailing slashes.
+app.post(["/api/appointments", "/api/engine/appointments", "/api/visits", "/api/engine/visits"],
+  (req, res, next) => {
+    if (req.auth?.role === "customer" && !req.auth.phone) {
+      return res.status(403).json({ error: "Verify your mobile number before booking." });
+    }
+    next();
+  });
+
+app.post("/api/auth/request-mobile", get(async (req, res) => {
+  res.json(await authService.requestOtp(req.body?.phone, req.otpClientIp || req.ip, req.body?.requestId, req.auth, req.body));
+}));
+app.post("/api/auth/verify-mobile", get(async (req, res) => {
+  res.json(await authService.verifyOtp(req.body?.phone, req.body?.code, req.body || {}, req.auth));
+}));
+
 app.post("/api/auth/request-otp", get(async (req, res) => {
-  const result = await authService.requestOtp(req.body.phone, req.ip);
+  const result = await authService.requestOtp(req.body?.identifier ?? req.body?.phone, req.otpClientIp || req.ip, req.body?.requestId, undefined, req.body);
   res.json(result);
 }));
 app.post("/api/auth/verify-otp", get(async (req, res) => {
-  const result = await authService.verifyOtp(req.body.phone, req.body.code);
-  res.setHeader("Set-Cookie", refreshCookie(result.refreshToken));
-  res.json({ token: result.token, user: result.user });
+  const result = await authService.verifyOtp(req.body?.identifier ?? req.body?.phone, req.body?.code, req.body || {});
+  res.setHeader("Set-Cookie", refreshCookie(result.refreshToken, result.expiresAt));
+  res.json({ token: result.token, user: result.user, created: result.created });
 }));
 app.post("/api/auth/dev-login", get(async (req, res) => {
   const result = await authService.devLogin(req.body);
-  res.setHeader("Set-Cookie", refreshCookie(result.refreshToken));
+  res.setHeader("Set-Cookie", refreshCookie(result.refreshToken, result.expiresAt));
   res.json({ token: result.token, user: result.user });
 }));
 app.post("/api/auth/refresh", get(async (req, res) => {
   const token = requestRefreshToken(req);
-  const result = await authService.refresh(token);
-  res.setHeader("Set-Cookie", refreshCookie(result.refreshToken));
+  const result = await authService.refresh(token, { coordinated: req.body?.coordinated === true });
+  res.setHeader("Set-Cookie", refreshCookie(result.refreshToken, result.expiresAt));
   res.json({ token: result.token, user: result.user });
 }));
 app.post("/api/auth/logout", get(async (req, res) => {
@@ -684,6 +734,12 @@ app.patch("/api/me/profile", get(async (req, res) => {
     const email = req.body.email?.trim().toLowerCase() || null;
     assert(!email || (email.length <= 320 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)),
       "email must be a valid email address", 400);
+    if (postgresMode && process.env.OTP_PROVIDER === "msg91-widget") {
+      const identity = await pgRepositories.pool.query(
+        "SELECT user_id,email FROM verified_email_logins WHERE user_id=$1 OR email=$2", [req.auth.id, email]);
+      assert(identity.rows.every(row => row.user_id === req.auth.id && row.email === email),
+        "A verified login email cannot be changed through Profile.", 409);
+    }
     updates.email = email;
   }
   if (Object.hasOwn(req.body, "locale")) {
@@ -730,7 +786,7 @@ app.patch("/api/me/profile", get(async (req, res) => {
         const result = await pgRepositories.pool.query(
           `UPDATE users AS account SET email=$2,updated_at=now()
            WHERE account.id=$1 AND ($2::text IS NULL OR NOT EXISTS (
-             SELECT 1 FROM users other_account WHERE other_account.email=$2 AND other_account.id<>$1
+             SELECT 1 FROM users other_account WHERE lower(btrim(other_account.email))=$2 AND other_account.id<>$1
            )) RETURNING email`,
           [req.auth.id, updates.email],
         );
@@ -2556,7 +2612,7 @@ app.get("/api/admin/workspace", get(async (req, res) => {
       settings: {
         storage: "postgres",
         developmentAuth: devAuth,
-        otpDeliveryConfigured: Boolean(process.env.OTP_DELIVERY_URL),
+        otpDeliveryConfigured: smsEnabled || stagingEmailEnabled,
       },
     });
   }
@@ -2579,7 +2635,7 @@ app.get("/api/admin/workspace", get(async (req, res) => {
     settings: {
       storage: "json",
       developmentAuth: devAuth,
-      otpDeliveryConfigured: Boolean(process.env.OTP_DELIVERY_URL),
+      otpDeliveryConfigured: smsEnabled || stagingEmailEnabled,
       platformSettings: data.platformSettings || [],
     },
   });
@@ -2838,6 +2894,12 @@ app.patch("/api/admin/reviews/:id/verified", get(async (req, res) => {
   });
   res.json(result);
 }));
+
+// Express defaults can log request bodies and database error details.
+app.use((error, _req, res, _next) => {
+  const status = error.status === 413 ? 413 : error.status === 400 ? 400 : 500;
+  if (!res.headersSent) res.status(status).json({ error: status === 500 ? "Internal server error" : "Invalid request" });
+});
 
 export async function closePersistence() {
   if (postgresMode) await Promise.all([pgRepositories.close(),pgScheduling.close()]);

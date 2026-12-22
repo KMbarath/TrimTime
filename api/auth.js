@@ -1,9 +1,22 @@
+import { normalizeEmail, emailLogin, attachMobile } from "./email-login.js";
+import { checkWidgetClient, dispatchWidget, redeemWidget, WIDGET_ID } from "./widget.js";
 import crypto from "node:crypto";
 import { AuthError } from "./errors.js";
 import { createOtpProvider } from "./otp-providers.js";
 
 const ACCESS_SECONDS = 15 * 60;
-const REFRESH_DAYS = 30;
+const RESEND_SECONDS = 30;
+const sessionLifetime = (role) => {
+  if (role === "super_admin") return 8 * 3600_000;
+  if (role === "staff" || role === "barber") return 24 * 3600_000;
+  return 30 * 86400_000;
+};
+
+// A rotation cannot renew the family's absolute deadline or extend a privileged session.
+function deadline(user, previousExpiry, startedAt = Date.now()) {
+  const cap = new Date(startedAt).getTime() + sessionLifetime(user.role);
+  return new Date(previousExpiry ? Math.min(cap, new Date(previousExpiry).getTime()) : cap);
+}
 const OTP_SECONDS = 5 * 60;
 const OTP_ATTEMPT_LIMIT = 5;
 const OTP_PHONE_LIMIT = 3;
@@ -19,11 +32,13 @@ const base64url = (value) => Buffer.from(value).toString("base64url");
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 const uuid = () => crypto.randomUUID();
 
-function normalizePhone(phone) {
+export function normalizePhone(phone, allowTestNumbers = false) {
   if (typeof phone !== "string") throw new AuthError("Valid phone is required", 400);
   const normalized = phone.trim().replace(/[()\s.-]/g, "");
-  if (!/^\+?[1-9]\d{7,14}$/.test(normalized)) throw new AuthError("Valid phone is required", 400);
-  return normalized.startsWith("+") ? normalized : `+${normalized}`;
+  const india = /^(?:\+?91|0091|0)?([6-9]\d{9})$/.exec(normalized);
+  if (india) return "+91" + india[1];
+  if (allowTestNumbers && /^\+[1-9]\d{7,14}$/.test(normalized) && !normalized.startsWith("+91")) return normalized;
+  throw new AuthError("Enter a valid 10-digit Indian mobile number.", 400);
 }
 
 function safeEqual(left, right) {
@@ -72,21 +87,68 @@ function verifyAccessToken(secret, token) {
 }
 
 function userView(user) {
-  return { id: user.id, phone: user.phone, email: user.email, role: user.role, status: user.status };
+  return { id: user.id, phone: user.phone, email: user.email, role: user.role, status: user.status, displayName: user.display_name || user.displayName || null };
 }
 
-export function createAuthService({ pool, readJson, mutateJson, writeJson, secret, devAuth, production, otpDeliveryUrl, otpDeliveryToken }) {
+export function createAuthService({
+  pool, readJson, mutateJson, writeJson, secret, devAuth, production,
+  otpDeliveryUrl, otpDeliveryToken, environment, stagingTestPhone,
+  provider, authKey, templateId, fetchImplementation, dailyLimit = 500, pilotContacts = "",
+}) {
   if (!secret) throw new Error("AUTH_TOKEN_SECRET is required");
 
-  const otpProvider = createOtpProvider({
+  const widget = provider === "msg91-widget";
+  if (widget && (!pool || !authKey?.trim() || devAuth)) {
+    throw new Error("Widget requires PostgreSQL, MSG91_AUTH_KEY and disabled development auth");
+  }
+  // Restricted pilot. Missing configuration denies all Widget challenges.
+  const approved = new Set();
+  if (widget && pilotContacts.trim()) {
+    for (const entry of pilotContacts.split(",")) {
+      const contact = entry.trim();
+      if (/^\+91[6-9]\d{9}$/.test(contact)) approved.add(contact);
+      else if (contact.includes("@")) approved.add(normalizeEmail(contact));
+      else throw new Error("Invalid OTP_PILOT_CONTACTS format");
+    }
+  }
+
+  function requirePilotContact(contact) {
+    if (widget && !approved.has(contact)) throw new AuthError("Restricted pilot access.", 403);
+  }
+
+  const otpProvider = widget ? null : createOtpProvider({
     developmentEnvironment: !production,
     devAuth,
     url: otpDeliveryUrl,
     token: otpDeliveryToken,
+    environment, stagingTestPhone, provider, authKey, templateId, fetchImplementation,
   });
 
+  function challengePhone(rawPhone) {
+    const phone = normalizePhone(rawPhone, !production && devAuth);
+    if (provider === "staging-email" && phone !== stagingTestPhone) {
+      throw new AuthError("Use the authorized staging test number.", 403);
+    }
+    return phone;
+  }
+
+  function challengeIdentity(raw, actor) {
+    if (actor && (!widget || actor.role !== "customer" || actor.phone || !actor.sessionId)) {
+      throw new AuthError("Mobile verification is unavailable for this account.", 403);
+    }
+    if (widget && !actor && typeof raw === "string" && raw.includes("@")) {
+      const email = normalizeEmail(raw);
+      requirePilotContact(email);
+      // The existing 32-character challenge key holds no clear-text email.
+      return { email, phone: "e:" + hmac(secret, email).toString("base64url").slice(0, 30) };
+    }
+    const phone = challengePhone(raw);
+    requirePilotContact(phone);
+    return { phone };
+  }
+
   function otpDigest(phone, code) {
-    return hmac(secret, `otp\u0000${phone}\u0000${code}`).toString("hex");
+    return hmac(secret, `otp\u0000${provider || "local"}\u0000${phone}\u0000${code}`).toString("hex");
   }
 
   function issueTokens(userId, sessionId, familyId, refreshToken) {
@@ -98,17 +160,21 @@ export function createAuthService({ pool, readJson, mutateJson, writeJson, secre
     };
   }
 
-  async function createPgSession(client, user, familyId = uuid(), sessionId = uuid()) {
+  async function createPgSession(client, user, familyId = uuid(), previousExpiry) {
+    const createdAt = new Date();
+    const expiresAt = previousExpiry || deadline(user, null, createdAt);
+    const sessionId = uuid();
     const refreshToken = crypto.randomBytes(48).toString("base64url");
-    const expiresAt = new Date(Date.now() + REFRESH_DAYS * 86400_000);
     await client.query(
-      "INSERT INTO auth_sessions(id,family_id,user_id,refresh_token_hash,expires_at) VALUES($1,$2,$3,$4,$5)",
-      [sessionId, familyId, user.id, refreshHash(refreshToken), expiresAt],
+      "INSERT INTO auth_sessions(id,family_id,user_id,refresh_token_hash,expires_at,created_at) VALUES($1,$2,$3,$4,$5,$6)",
+      [sessionId, familyId, user.id, refreshHash(refreshToken), expiresAt, createdAt],
     );
-    return { ...issueTokens(user.id, sessionId, familyId, refreshToken), user: userView(user) };
+    const profile = await client.query("SELECT display_name FROM user_profiles WHERE user_id=$1", [user.id]);
+    return { ...issueTokens(user.id, sessionId, familyId, refreshToken), expiresAt,
+      user: userView({ ...user, display_name: profile.rows[0]?.display_name }) };
   }
 
-  async function createJsonSession(data, user, familyId = uuid()) {
+  async function createJsonSession(data, user, familyId = uuid(), expiresAt = deadline(user)) {
     const sessionId = uuid();
     const refreshToken = crypto.randomBytes(48).toString("base64url");
     data.authSessions ||= [];
@@ -118,37 +184,49 @@ export function createAuthService({ pool, readJson, mutateJson, writeJson, secre
       userId: user.id,
       refreshTokenHash: refreshHash(refreshToken),
       createdAt: new Date().toISOString(),
-      expiresAt: new Date(Date.now() + REFRESH_DAYS * 86400_000).toISOString(),
+      expiresAt: expiresAt.toISOString(),
       revokedAt: null,
     });
-    return { ...issueTokens(user.id, sessionId, familyId, refreshToken), user: userView(user) };
+    const profile = data.userProfiles?.find(item => item.userId === user.id);
+    return { ...issueTokens(user.id, sessionId, familyId, refreshToken), expiresAt,
+      user: userView({ ...user, display_name: profile?.displayName }) };
   }
 
-  async function requestOtp(rawPhone, ip) {
-    const phone = normalizePhone(rawPhone);
-    const code = String(crypto.randomInt(100000, 1000000));
-    const otpId = uuid();
+  async function requestOtp(rawPhone, ip, requestId, actor, widgetClient) {
+    if (widget) checkWidgetClient(widgetClient);
+    const { phone, email } = challengeIdentity(rawPhone, actor);
+    const code = widget ? null : String(crypto.randomInt(100000, 1000000));
+    if (requestId != null && (typeof requestId !== "string" ||
+        !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(requestId))) {
+      throw new AuthError("Invalid request ID", 400);
+    }
+    const otpId = requestId?.toLowerCase() ?? uuid();
+    const cooldown = () => new AuthError("Please wait 30 seconds before requesting another code.", 429);
     const ipHash = hmac(secret, `ip\u0000${ip || "unknown"}`).toString("hex");
     if (pool) {
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
-        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`otp:phone:${phone}`]);
-        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`otp:ip:${ipHash}`]);
-        const limits = await client.query(
-          `SELECT count(*) FILTER (WHERE phone=$1)::integer AS phone_count,
-                  count(*) FILTER (WHERE ip_hash=$2)::integer AS ip_count
-           FROM otp_verifications WHERE created_at > now() - ($3::integer * interval '1 minute')`,
-          [phone, ipHash, OTP_WINDOW_MINUTES],
+        // Serialize the short reservation transaction across API instances, never the SMS call.
+        await client.query("SELECT pg_advisory_xact_lock(hashtext('trimtime:otp-budget'))");
+        const { rows: [limits] } = await client.query(
+          `SELECT count(*)::integer AS total,
+            count(*) FILTER (WHERE phone=$1 AND created_at > statement_timestamp() - $3 * interval '1 minute')::integer AS per_phone,
+            count(*) FILTER (WHERE ip_hash=$2 AND created_at > statement_timestamp() - $3 * interval '1 minute')::integer AS per_ip,
+            bool_or(phone=$1 AND created_at > statement_timestamp() - $4 * interval '1 second') AS cooling
+           FROM otp_verifications WHERE created_at > statement_timestamp() - interval '24 hours'`,
+          [phone, ipHash, OTP_WINDOW_MINUTES, RESEND_SECONDS],
         );
-        if (limits.rows[0].phone_count >= OTP_PHONE_LIMIT || limits.rows[0].ip_count >= OTP_IP_LIMIT) {
-          await client.query("COMMIT");
-          throw new AuthError("Too many OTP requests; try again later", 429);
+        if (limits.cooling) throw cooldown();
+        if (limits.total >= dailyLimit || limits.per_phone >= OTP_PHONE_LIMIT || limits.per_ip >= OTP_IP_LIMIT) {
+          throw new AuthError("Too many OTP requests. Please try again later.", 429);
         }
-        await client.query(
-          "INSERT INTO otp_verifications(id,phone,otp_hash,expires_at,ip_hash) VALUES($1,$2,$3,$4,$5)",
-          [otpId, phone, otpDigest(phone, code), new Date(Date.now() + OTP_SECONDS * 1000), ipHash],
+        await client.query("UPDATE otp_verifications SET consumed_at=now() WHERE phone=$1 AND consumed_at IS NULL", [phone]);
+        const inserted = await client.query(
+          "INSERT INTO otp_verifications(id,phone,otp_hash,expires_at,ip_hash,created_at) VALUES($1,$2,$3,$4,$5,clock_timestamp()) ON CONFLICT(id) DO NOTHING",
+          [otpId, phone, otpDigest(phone, widget ? (actor ? actor.id + ":" + otpId : otpId) : code), new Date(Date.now() + OTP_SECONDS * 1000), ipHash],
         );
+        if (!inserted.rowCount) throw cooldown();
         await client.query("COMMIT");
       } catch (error) {
         await client.query("ROLLBACK").catch(() => {});
@@ -161,9 +239,15 @@ export function createAuthService({ pool, readJson, mutateJson, writeJson, secre
         data.otpVerifications ||= [];
         const windowStart = Date.now() - OTP_WINDOW_MINUTES * 60_000;
         const recent = data.otpVerifications.filter((item) => Date.parse(item.createdAt) > windowStart);
-        if (recent.filter((item) => item.phone === phone).length >= OTP_PHONE_LIMIT ||
+        if (data.otpVerifications.some(item => item.id === otpId) ||
+            recent.some(item => item.phone === phone && Date.parse(item.createdAt) > Date.now() - RESEND_SECONDS * 1000)) throw cooldown();
+        if (data.otpVerifications.filter(item => Date.parse(item.createdAt) > Date.now() - 86400_000).length >= dailyLimit ||
+            recent.filter((item) => item.phone === phone).length >= OTP_PHONE_LIMIT ||
             recent.filter((item) => item.ipHash === ipHash).length >= OTP_IP_LIMIT) {
           throw new AuthError("Too many OTP requests; try again later", 429);
+        }
+        for (const item of recent) {
+          if (item.phone === phone && !item.consumedAt) item.consumedAt = new Date().toISOString();
         }
         data.otpVerifications.push({
           id: otpId, phone, otpHash: otpDigest(phone, code),
@@ -173,8 +257,22 @@ export function createAuthService({ pool, readJson, mutateJson, writeJson, secre
         await writeJson(data);
       });
     }
+
     let deliveryResult;
     try {
+      if (widget) {
+        // A new reservation always means a new provider request. Never extend an
+        // old reqId with retryOtp. Bind the response to this reservation only.
+        const reqId = await dispatchWidget(email || phone, widgetClient, fetchImplementation);
+        const binding = otpDigest(phone, JSON.stringify([actor?.id, otpId, widgetClient.tokenAuth]));
+        const bound = await pool.query(
+          `UPDATE otp_verifications SET otp_hash=$2
+           WHERE id=$1 AND consumed_at IS NULL AND expires_at>clock_timestamp()
+           AND NOT EXISTS (SELECT 1 FROM otp_verifications WHERE split_part(otp_hash, ':', 2)=$3)`,
+          [otpId, binding + ":" + reqId, reqId]);
+        if (!bound.rowCount) throw new AuthError("Request expired. Please try again.", 409);
+        return { accepted: true, widgetId: WIDGET_ID, challengeId: otpId, resendAfterSeconds: RESEND_SECONDS };
+      }
       deliveryResult = await otpProvider.deliver({
         phone,
         code,
@@ -190,13 +288,35 @@ export function createAuthService({ pool, readJson, mutateJson, writeJson, secre
       });
       throw error;
     }
-    return { delivered: true, phone, ...deliveryResult };
+    return { accepted: true, resendAfterSeconds: RESEND_SECONDS, ...deliveryResult };
   }
 
-  async function verifyOtp(rawPhone, rawCode) {
-    const phone = normalizePhone(rawPhone);
-    const code = typeof rawCode === "string" ? rawCode : String(rawCode || "");
-    if (!/^\d{6}$/.test(code)) throw new AuthError("Invalid or expired OTP", 401);
+  async function verifyOtp(rawPhone, rawCode, registration = {}, actor) {
+    const { phone, email } = challengeIdentity(rawPhone, actor);
+    const name = registration.mode === "signup" && typeof registration.displayName === "string" ? registration.displayName.trim() : null;
+    if (registration.mode === "signup" && (!name || name.length > 80)) throw new AuthError("Enter your full name.", 400);
+    const code = typeof rawCode === "string" || typeof rawCode === "number" ? String(rawCode) : "";
+    let proof;
+    if (widget) {
+      const { challengeId, tokenAuth } = registration;
+      if (registration.widgetToken !== undefined || registration.reqId !== undefined ||
+          typeof tokenAuth !== "string" || !/^[!-~]{1,4096}$/.test(tokenAuth) || !/^\d{6}$/.test(code)) {
+        throw new AuthError("Invalid verification request", 401);
+      }
+      if (typeof challengeId !== "string" || !/^[a-f0-9-]{36}$/.test(challengeId)) {
+        throw new AuthError("Invalid verification request", 401);
+      }
+      // Reserve an attempt before any outbound call. No database lock spans provider I/O.
+      const attempt = await pool.query(
+        `UPDATE otp_verifications SET attempts=attempts+1
+         WHERE id::text=$1 AND phone=$2 AND split_part(otp_hash, ':', 1)=$3 AND consumed_at IS NULL
+           AND expires_at>clock_timestamp() AND attempts<$4 RETURNING split_part(otp_hash, ':', 2) AS request_id`,
+        [challengeId, phone, otpDigest(phone, JSON.stringify([actor?.id, challengeId, tokenAuth])), OTP_ATTEMPT_LIMIT]);
+      if (!attempt.rowCount) throw new AuthError("Verification expired. Request a new code.", 401);
+      const widgetToken = await redeemWidget(attempt.rows[0].request_id, code, tokenAuth,
+        email || phone, authKey, fetchImplementation);
+      proof = refreshHash(widgetToken);
+    } else if (!/^\d{6}$/.test(code)) throw new AuthError("Invalid or expired OTP", 401);
 
     if (pool) {
       const client = await pool.connect();
@@ -209,13 +329,16 @@ export function createAuthService({ pool, readJson, mutateJson, writeJson, secre
           [phone],
         );
         const record = otp.rows[0];
+        if (widget && (!record || record.id !== registration.challengeId)) {
+          throw new AuthError("Verification expired. Request a new code.", 401);
+        }
         if (!record || new Date(record.expires_at).getTime() <= Date.now()) {
           if (record) await client.query("UPDATE otp_verifications SET consumed_at=now() WHERE id=$1", [record.id]);
           outcome = { error: new AuthError("Invalid or expired OTP") };
-        } else if (record.attempts >= OTP_ATTEMPT_LIMIT) {
+        } else if (!widget && record.attempts >= OTP_ATTEMPT_LIMIT) {
           await client.query("UPDATE otp_verifications SET consumed_at=now() WHERE id=$1", [record.id]);
           outcome = { error: new AuthError("OTP attempt limit reached", 429) };
-        } else if (!safeEqual(otpDigest(phone, code), record.otp_hash)) {
+        } else if (!widget && !safeEqual(otpDigest(phone, code), record.otp_hash)) {
           const attempts = record.attempts + 1;
           await client.query(
             "UPDATE otp_verifications SET attempts=$2::integer,consumed_at=CASE WHEN $2::integer >= 5 THEN now() ELSE consumed_at END WHERE id=$1",
@@ -224,18 +347,52 @@ export function createAuthService({ pool, readJson, mutateJson, writeJson, secre
           outcome = { error: new AuthError(attempts >= OTP_ATTEMPT_LIMIT ? "OTP attempt limit reached" : "Invalid or expired OTP", attempts >= OTP_ATTEMPT_LIMIT ? 429 : 401) };
         } else {
           await client.query("UPDATE otp_verifications SET consumed_at=now() WHERE id=$1", [record.id]);
-          let result = await client.query("SELECT * FROM users WHERE phone=$1", [phone]);
-          if (!result.rowCount) {
-            result = await client.query(
-              "INSERT INTO users(id,phone,role,status) VALUES($1,$2,'customer','active') ON CONFLICT(phone) DO NOTHING RETURNING *",
-              [uuid(), phone],
-            );
-            if (!result.rowCount) result = await client.query("SELECT * FROM users WHERE phone=$1", [phone]);
-            await client.query("INSERT INTO customer_profiles(user_id,phone) VALUES($1,$2) ON CONFLICT(user_id) DO NOTHING", [result.rows[0].id, phone]);
+          if (widget) {
+            // Keep a one-way redemption receipt across challenges, sessions and API instances.
+            await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [proof]);
+            const used = await client.query("SELECT 1 FROM otp_verifications WHERE split_part(otp_hash, ':', 1)=$1 LIMIT 1", [proof]);
+            if (used.rowCount) throw new AuthError("Verification already used.", 401);
+            await client.query("UPDATE otp_verifications SET otp_hash=$2 || ':' || split_part(otp_hash, ':', 2) WHERE id=$1", [record.id, proof]);
           }
-          const user = result.rows[0];
-          if (user.status !== "active") outcome = { error: new AuthError("Account is disabled", 403) };
-          else outcome = { result: await createPgSession(client, user) };
+          // Match legacy national formatting without changing an existing account or guessing between duplicates.
+          const aliases = phone.startsWith("+91")
+            ? [phone, phone.slice(1), phone.slice(3), "0" + phone.slice(3), "00" + phone.slice(1)]
+            : [phone];
+          if (email) {
+            outcome = await emailLogin(client, email, registration.mode, name, createPgSession);
+          } else if (actor) {
+            outcome = await attachMobile(client, actor, phone, aliases);
+          } else {
+            let result = await client.query(
+              "SELECT * FROM users WHERE regexp_replace(phone, '[()[:space:].-]', '', 'g') = ANY($1::text[]) LIMIT 2 FOR UPDATE", [aliases]);
+            // The old generic normalizer could prefix a bare national number with just "+".
+            // That resembles a foreign number. Never transfer its account based on an Indian OTP.
+            if (!result.rowCount && phone.startsWith("+91")) {
+              const ambiguous = await client.query(
+                "SELECT 1 FROM users WHERE regexp_replace(phone, '[()[:space:].-]', '', 'g')=$1 LIMIT 1",
+                ["+" + phone.slice(3)],
+              );
+              if (ambiguous.rowCount) outcome = { error: new AuthError("Please contact support to verify your account.", 409) };
+            }
+            let created = false;
+            if (!outcome && !result.rowCount && registration.mode !== "signin") {
+              result = await client.query(
+                "INSERT INTO users(id,phone,role,status) VALUES($1,$2,'customer','active') ON CONFLICT(phone) DO NOTHING RETURNING *",
+                [uuid(), phone],
+              );
+              created = !!result.rowCount;
+              if (!created) result = await client.query("SELECT * FROM users WHERE phone=$1", [phone]);
+              else {
+                await client.query("INSERT INTO customer_profiles(user_id,phone) VALUES($1,$2)", [result.rows[0].id, phone]);
+                if (name) await client.query("INSERT INTO user_profiles(user_id,display_name) VALUES($1,$2)", [result.rows[0].id, name]);
+              }
+            }
+            const user = result.rows[0];
+            if (!user) outcome ||= { error: new AuthError("Number verified. Please sign up first.", 409) };
+            else if (result.rowCount > 1) outcome = { error: new AuthError("Please contact support to verify your account.", 409) };
+            else if (user.status !== "active") outcome = { error: new AuthError("Account is disabled", 403) };
+            else outcome = { result: { ...await createPgSession(client, user), created } };
+          }
         }
         await client.query("COMMIT");
       } catch (error) {
@@ -267,13 +424,20 @@ export function createAuthService({ pool, readJson, mutateJson, writeJson, secre
       } else {
         record.consumedAt = new Date().toISOString();
         data.users ||= [];
-        let user = data.users.find((item) => item.phone === phone);
-        if (!user) {
+        const matches = data.users.filter((item) => {
+          try { return normalizePhone(item.phone, devAuth) === phone; } catch { return false; }
+        });
+        let user = matches[0];
+        const created = !user;
+        if (!user && registration.mode !== "signin") {
           user = { id: uuid(), phone, role: "customer", status: "active", createdAt: new Date().toISOString() };
           data.users.push(user);
+          if (name) (data.userProfiles ||= []).push({ userId: user.id, displayName: name });
         }
-        if (user.status && user.status !== "active") outcome = { error: new AuthError("Account is disabled", 403) };
-        else outcome = { result: await createJsonSession(data, user) };
+        if (!user) outcome = { error: new AuthError("Number verified. Please sign up first.", 409) };
+        else if (matches.length > 1) outcome = { error: new AuthError("Please contact support to verify your account.", 409) };
+        else if (user.status && user.status !== "active") outcome = { error: new AuthError("Account is disabled", 403) };
+        else outcome = { result: { ...await createJsonSession(data, user), created } };
       }
       await writeJson(data);
     });
@@ -284,7 +448,7 @@ export function createAuthService({ pool, readJson, mutateJson, writeJson, secre
   async function devLogin({ phone: rawPhone, role = "customer", salonId, branchId } = {}) {
     if (production || !devAuth) throw new AuthError("Development authentication is disabled", 404);
     if (!roles.has(role)) throw new AuthError("Invalid development role", 400);
-    const phone = normalizePhone(rawPhone);
+    const phone = normalizePhone(rawPhone, !production && devAuth);
     if (pool) {
       const client = await pool.connect();
       try {
@@ -379,17 +543,28 @@ export function createAuthService({ pool, readJson, mutateJson, writeJson, secre
     return { ...userView(user), sessionId: claims.sid };
   }
 
-  async function refresh(rawToken) {
+  async function refresh(rawToken, { coordinated = false } = {}) {
+    // A losing browser tab can retry with the new cookie, never with a returned secret.
+    function rotating(replacedBy, revokedAt) {
+      return coordinated && replacedBy && Date.now() - new Date(revokedAt).getTime() < 10000;
+    }
     if (typeof rawToken !== "string" || rawToken.length < 40) throw new AuthError("Refresh session is invalid");
     if (pool) {
       const client = await pool.connect();
       let outcome;
       try {
         await client.query("BEGIN");
-        const result = await client.query("SELECT * FROM auth_sessions WHERE refresh_token_hash=$1 FOR UPDATE", [refreshHash(rawToken)]);
+        const hash = refreshHash(rawToken);
+        // Serialize logout and rotation for this device even if the presented token is stale.
+        await client.query("SELECT pg_advisory_xact_lock(hashtext(family_id::text)) FROM auth_sessions WHERE refresh_token_hash=$1", [hash]);
+        const result = await client.query(
+          `SELECT s.*, (SELECT min(created_at) FROM auth_sessions WHERE family_id=s.family_id) AS started_at
+           FROM auth_sessions s WHERE s.refresh_token_hash=$1 FOR UPDATE`, [hash]);
         const session = result.rows[0];
         if (!session) outcome = { error: new AuthError("Refresh session is invalid") };
-        else if (session.revoked_at) {
+        else if (rotating(session.replaced_by, session.revoked_at)) {
+          outcome = { error: new AuthError("Session rotation in progress.", 409) };
+        } else if (session.revoked_at) {
           await client.query("UPDATE auth_sessions SET revoked_at=COALESCE(revoked_at,now()) WHERE family_id=$1", [session.family_id]);
           outcome = { error: new AuthError("Refresh session reuse detected; sign in again") };
         } else if (new Date(session.expires_at).getTime() <= Date.now()) {
@@ -397,11 +572,13 @@ export function createAuthService({ pool, readJson, mutateJson, writeJson, secre
           outcome = { error: new AuthError("Refresh session expired") };
         } else {
           const userResult = await client.query("SELECT * FROM users WHERE id=$1 AND status='active'", [session.user_id]);
-          if (!userResult.rowCount) {
+          const user = userResult.rows[0];
+          const expiresAt = user && deadline(user, session.expires_at, session.started_at);
+          if (!user || expiresAt.getTime() <= Date.now()) {
             await client.query("UPDATE auth_sessions SET revoked_at=now() WHERE family_id=$1 AND revoked_at IS NULL", [session.family_id]);
-            outcome = { error: new AuthError("Account is disabled", 403) };
+            outcome = { error: new AuthError("Session is disabled or expired") };
           } else {
-            const next = await createPgSession(client, userResult.rows[0], session.family_id);
+            const next = await createPgSession(client, user, session.family_id, expiresAt);
             await client.query("UPDATE auth_sessions SET revoked_at=now(),replaced_by=$2 WHERE id=$1", [session.id, next.sessionId]);
             outcome = { result: next };
           }
@@ -421,7 +598,9 @@ export function createAuthService({ pool, readJson, mutateJson, writeJson, secre
       data.authSessions ||= [];
       const session = data.authSessions.find((item) => item.refreshTokenHash === refreshHash(rawToken));
       if (!session) outcome = { error: new AuthError("Refresh session is invalid") };
-      else if (session.revokedAt) {
+      else if (rotating(session.replacedBy, session.revokedAt)) {
+        outcome = { error: new AuthError("Session rotation in progress.", 409) };
+      } else if (session.revokedAt) {
         for (const item of data.authSessions) if (item.familyId === session.familyId) item.revokedAt ||= new Date().toISOString();
         outcome = { error: new AuthError("Refresh session reuse detected; sign in again") };
       } else if (Date.parse(session.expiresAt) <= Date.now()) {
@@ -429,12 +608,14 @@ export function createAuthService({ pool, readJson, mutateJson, writeJson, secre
         outcome = { error: new AuthError("Refresh session expired") };
       } else {
         const user = (data.users || []).find((item) => item.id === session.userId && (!item.status || item.status === "active"));
-        if (!user) {
+        const first = data.authSessions.find(item => item.familyId === session.familyId);
+        const expiresAt = user && deadline(user, session.expiresAt, first.createdAt);
+        if (!user || expiresAt.getTime() <= Date.now()) {
           for (const item of data.authSessions) if (item.familyId === session.familyId) item.revokedAt ||= new Date().toISOString();
           outcome = { error: new AuthError("Account is disabled", 403) };
         } else {
           session.revokedAt = new Date().toISOString();
-          outcome = { result: await createJsonSession(data, user, session.familyId) };
+          outcome = { result: await createJsonSession(data, user, session.familyId, expiresAt) };
           session.replacedBy = outcome.result.sessionId;
         }
       }
@@ -446,10 +627,21 @@ export function createAuthService({ pool, readJson, mutateJson, writeJson, secre
 
   async function logout(sessionId) {
     if (pool) {
-      await pool.query(
-        "UPDATE auth_sessions SET revoked_at=now() WHERE family_id=(SELECT family_id FROM auth_sessions WHERE id=$1) AND revoked_at IS NULL",
-        [sessionId],
-      );
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        await client.query("SELECT pg_advisory_xact_lock(hashtext(family_id::text)) FROM auth_sessions WHERE id=$1", [sessionId]);
+        await client.query(
+          "UPDATE auth_sessions SET revoked_at=now() WHERE family_id=(SELECT family_id FROM auth_sessions WHERE id=$1) AND revoked_at IS NULL",
+          [sessionId],
+        );
+        await client.query("COMMIT");
+      } catch (error) {
+        await client.query("ROLLBACK").catch(() => {});
+        throw error;
+      } finally {
+        client.release();
+      }
       return;
     }
     await mutateJson(async (data) => {

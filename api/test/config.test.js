@@ -14,14 +14,18 @@ const productionEnv = {
   DATABASE_URL: "postgresql://trimtime:secret@db.example/trimtime?sslmode=verify-full",
   AUTH_TOKEN_SECRET: "a-production-key-with-more-than-thirty-two-bytes",
   CORS_ORIGINS: "https://app.trimtime.example",
-  OTP_DELIVERY_URL: "https://otp-gateway.example/send",
-  OTP_DELIVERY_TOKEN: "provider-token",
+  OTP_PROVIDER: "msg91",
+  MSG91_AUTH_KEY: "mock",
+  MSG91_TEMPLATE_ID: "test-template",
+  AUTH_PROXY_SECRET: "x".repeat(43),
 };
 
 test("runtime configuration requires explicit environment and production security settings", () => {
   assert.throws(() => validateRuntimeConfig({}), /NODE_ENV must be explicitly configured/);
-  assert.throws(() => validateRuntimeConfig({ ...productionEnv, OTP_DELIVERY_TOKEN: "" }), /OTP_DELIVERY_URL and OTP_DELIVERY_TOKEN/);
-  assert.throws(() => validateRuntimeConfig({ ...productionEnv, OTP_DELIVERY_URL: "http://otp.example/send" }), /must use HTTPS/);
+  assert.throws(() => validateRuntimeConfig({ ...productionEnv, MSG91_AUTH_KEY: "" }), /MSG91_AUTH_KEY/);
+  assert.throws(() => validateRuntimeConfig({ ...productionEnv, AUTH_PROXY_SECRET: "" }), /AUTH_PROXY_SECRET/);
+  assert.throws(() => validateRuntimeConfig({ ...productionEnv, OTP_DAILY_LIMIT: "0" }), /OTP_DAILY_LIMIT/);
+  assert.throws(() => validateRuntimeConfig({ ...productionEnv, OTP_PROVIDER: "relay", OTP_DELIVERY_URL: "https://relay.example" }), /OTP_PROVIDER/);
   assert.throws(() => validateRuntimeConfig({ ...productionEnv, CORS_ORIGINS: "http://app.trimtime.example" }), /must use HTTPS/);
   assert.throws(() => validateRuntimeConfig({ ...productionEnv, AUTH_TOKEN_SECRET: "short" }), /at least 32 bytes/);
   assert.throws(() => validateRuntimeConfig({ ...productionEnv, TRIMTIME_STORAGE: "json" }), /PostgreSQL is required/);
@@ -60,4 +64,40 @@ test("live migrations and JSON imports require explicit authorization", () => {
     ...productionEnv,
     TRIMTIME_ALLOW_DATA_IMPORT: "true",
   }));
+});
+
+test("existing email relay requires an explicit staging environment and one authorized test account", () => {
+  const staging = {
+    ...productionEnv, NODE_ENV: "staging", OTP_PROVIDER: "staging-email",
+    OTP_DELIVERY_URL: "https://trimtime-otp-relay.uzhavan-udhavi.workers.dev/",
+    OTP_DELIVERY_TOKEN: "fixture", STAGING_OTP_TEST_PHONE: "+916000000001",
+  };
+  assert.equal(validateRuntimeConfig(staging).devAuth, false);
+  assert.throws(() => validateRuntimeConfig({ ...staging, NODE_ENV: "production" }), /OTP_PROVIDER/);
+  assert.throws(() => validateRuntimeConfig({ ...staging, STAGING_OTP_TEST_PHONE: "" }), /STAGING_OTP_TEST_PHONE/);
+  assert.throws(() => validateRuntimeConfig({ ...staging, OTP_DELIVERY_URL: "https://other.invalid" }), /authorized staging/);
+});
+
+test("Widget verification needs a private key but no Flow template or email credentials", () => {
+  const widget = { ...productionEnv, OTP_PROVIDER: "msg91-widget", MSG91_TEMPLATE_ID: undefined };
+  assert.doesNotThrow(() => validateRuntimeConfig(widget));
+  assert.throws(() => validateRuntimeConfig({ ...widget, MSG91_AUTH_KEY: "" }), /MSG91_AUTH_KEY/);
+});
+
+test("Require upgrades to verify-full on direct and pooled Neon URLs and rejects conflicting settings", async () => {
+  const { default: pg } = await import("pg");
+  for (const suffix of ["", "-pooler"]) {
+    const host = "ep-test" + suffix + ".example.invalid";
+    const input = "postgresql://" + host + "/trimtime?sslmode=require&channel_binding=require";
+    const config = databasePoolOptions(input, productionEnv);
+    const parsed = new URL(config.connectionString);
+    assert.equal(parsed.searchParams.get("sslmode"), "verify-full");
+    assert.equal(parsed.searchParams.get("channel_binding"), "require");
+    const params = new pg.Client(config).connectionParameters;
+    assert.equal(params.host, host);
+    assert.ok(params.ssl && params.ssl.rejectUnauthorized !== false);
+    for (const extra of ["&sslmode=disable", "&ssl=false", "&host=other.invalid"]) {
+      assert.throws(() => databasePoolOptions(input + extra, productionEnv), /verify-full/);
+    }
+  }
 });

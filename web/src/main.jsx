@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { refreshSession, request, setAccessToken } from "./api.js";
+import { refreshSession, request, endSession } from "./api.js";
 import SignIn from "./components/SignIn.jsx";
 import {
   AccountWorkspace,
@@ -228,23 +228,53 @@ function App() {
     }
   }
 
+  const [restoreError, setRestoreError] = useState("");
+  const [restoreAttempt, setRestoreAttempt] = useState(0);
+
   useEffect(() => {
-    let active = true;
-    refreshSession()
-      .then((session) => {
-        if (active) setUser(session.user);
-      })
-      .catch((sessionError) => {
-        const normalSignedOutState = /authentication required|refresh token required|invalid refresh token|refresh session is invalid/i.test(sessionError.message);
-        if (active && !normalSignedOutState) setError(`Could not restore your session: ${sessionError.message}`);
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+    function signedOut() {
+      setUser(null);
+      setError("");
+      setRestoreError("");
+      setLoading(false);
+      setPage("signin");
+      window.history.replaceState({ trimtimeSignedOut: true }, "", `${window.location.pathname}#/signin`);
+    }
+    function resume(event) {
+      // A page restored from the back/forward cache may predate a sign-out in another tab.
+      if (event.persisted) window.location.reload();
+    }
+    window.addEventListener("trimtime:signed-out", signedOut);
+    window.addEventListener("pageshow", resume);
     return () => {
-      active = false;
+      window.removeEventListener("trimtime:signed-out", signedOut);
+      window.removeEventListener("pageshow", resume);
     };
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setRestoreError("");
+    refreshSession()
+      .then(session => {
+        if (active) setUser(session.user);
+      })
+      .catch(error => {
+        if (active && error.status !== 401 && error.status !== 403) {
+          setRestoreError("We couldn’t reconnect to TrimTime. Please try again.");
+        }
+      })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [restoreAttempt]);
+
+  useEffect(() => {
+    if (!restoreError) return;
+    const retry = () => setRestoreAttempt(value => value + 1);
+    window.addEventListener("online", retry);
+    return () => window.removeEventListener("online", retry);
+  }, [restoreError]);
 
   useEffect(() => {
     const previous = window.history.scrollRestoration;
@@ -302,10 +332,7 @@ function App() {
     setError("");
     try {
       await request("/api/auth/logout", { method: "POST" });
-      setAccessToken(null);
-      window.history.replaceState({ trimtimeSignedOut: true }, "", `${window.location.pathname}#/signin`);
-      setUser(null);
-      setPage("signin");
+      endSession();
     } catch (logoutError) {
       setError(`Could not end the server session: ${logoutError.message}`);
     }
@@ -342,6 +369,16 @@ function App() {
     );
   }
 
+  if (restoreError && !user) {
+    return <main className="loading-screen">
+      <div className="splash-lockup">
+        <strong>Trim<span>Time</span></strong>
+      </div>
+      <p role="alert">{restoreError}</p>
+      <button type="button" className="button" onClick={() => setRestoreAttempt(value => value + 1)}>Try again</button>
+    </main>;
+  }
+
   if (!user) {
     return <div className="app-shell signed-out"><Feedback error={error} /><SignIn onSignedIn={signedIn} /></div>;
   }
@@ -363,7 +400,7 @@ function App() {
   let workspace;
 
   if (user.role === "customer") {
-    workspace = <CustomerWorkspace page={currentPage} data={data} user={user} refresh={refresh} setPage={navigatePage} signOut={signOut} dataLoading={!dataLoaded} />;
+    workspace = <CustomerWorkspace onMobileVerified={phone => setUser(current => current?.id === user.id ? { ...current, phone } : current)} page={currentPage} data={data} user={user} refresh={refresh} setPage={navigatePage} signOut={signOut} dataLoading={!dataLoaded} />;
   } else if (user.role === "owner" || user.role === "staff") {
     workspace = <OwnerWorkspace page={currentPage} data={data} user={user} refresh={refresh} setPage={navigatePage} signOut={signOut} dataLoading={!dataLoaded} />;
   } else if (user.role === "barber") {

@@ -34,10 +34,10 @@ For local development, set `TRIMTIME_DEV_AUTH=true` to enable the development-on
 The server requires an explicit `NODE_ENV`. The development script sets it locally; deployments must set `NODE_ENV=production`. Outside development and tests, configure:
 
 - `TRIMTIME_STORAGE=postgres` and `DATABASE_URL`
-- `DATABASE_URL` must use `sslmode=verify-full` so PostgreSQL validates the server certificate
+- `DATABASE_URL` accepts `sslmode=require` or `sslmode=verify-full`. Outside local development and tests both use full certificate and hostname verification.
 - `AUTH_TOKEN_SECRET` with at least 32 bytes of high-entropy secret material
 - `CORS_ORIGINS` as a comma-separated allowlist of trusted HTTPS origins
-- `OTP_DELIVERY_URL` using HTTPS and `OTP_DELIVERY_TOKEN` for a real OTP provider
+- `OTP_PROVIDER=msg91-widget`, server-only `MSG91_AUTH_KEY`, public Pages build variable `VITE_MSG91_WIDGET_TOKEN` and an independent `AUTH_PROXY_SECRET` shared with the Pages Function. Follow [authentication rollout](AUTH_ROLLOUT.md) for same-origin routing, environment separation and staging email.
 
 OTP verification has five-minute expiry, single-use codes, attempt limits, and request throttling. Real provider delivery, production provisioning of owner/barber/admin accounts, production deployment, and backup/recovery have not been verified. See [SECURITY_AUDIT.md](./SECURITY_AUDIT.md) and [PROGRESS_REPORT.md](./PROGRESS_REPORT.md); do not treat this repository as production-ready based on local tests alone.
 

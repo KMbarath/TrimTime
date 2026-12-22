@@ -1,66 +1,121 @@
 const API = import.meta.env.VITE_API_URL || "http://localhost:3001";
+const AUTH = import.meta.env.VITE_AUTH_SAME_ORIGIN === "true" ? "" : API;
 export const API_BASE_URL = API;
 let accessToken = null;
+let currentUserId = null;
 let refreshInFlight = null;
+let generation = 0;
+const sessions = typeof BroadcastChannel === "function" ? new BroadcastChannel("trimtime-session") : null;
 
-export function setAccessToken(token) {
-  accessToken = token || null;
+function clearSession() {
+  generation += 1;
+  accessToken = null;
+  currentUserId = null;
+  window.dispatchEvent(new Event("trimtime:signed-out"));
 }
+
+export function endSession() {
+  sessions?.postMessage({ type: "logout" });
+  clearSession();
+}
+
+export function startSession(session) {
+  generation += 1;
+  accessToken = session.token;
+  currentUserId = session.user.id;
+  sessions?.postMessage({ type: "login" });
+}
+
+if (sessions) sessions.onmessage = ({ data }) => {
+  if (data?.type === "logout") clearSession();
+  if (data?.type === "login" && currentUserId) window.location.reload();
+  // Only the short-lived bearer is shared in memory between already signed-in tabs.
+  if (data?.type === "rotated" && currentUserId && data.userId === currentUserId) {
+    accessToken = data.token;
+  }
+};
 
 async function parseResponse(response) {
   if (response.status === 204) return null;
   const text = await response.text();
   let result = null;
   if (text) {
-    try {
-      result = JSON.parse(text);
-    } catch {
+    try { result = JSON.parse(text); }
+    catch {
       if (response.ok) throw new Error("The API returned an unreadable response.");
     }
   }
   if (!response.ok) {
-    throw new Error(result?.error || `Request failed (${response.status}).`);
+    const error = new Error(result?.error || "The service is temporarily unavailable. Please try again.");
+    error.status = response.status;
+    throw error;
   }
   return result;
 }
 
-export async function refreshSession() {
+async function send(url, options) {
+  try {
+    return await fetch(url, { credentials: "include", ...options });
+  } catch (error) {
+    if (error.name === "AbortError") throw error;
+    throw new Error("Unable to connect. Check your connection and try again.");
+  }
+}
+
+async function rotate(expectedGeneration) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (expectedGeneration !== generation) throw new Error("Session changed.");
+    const response = await send(`${AUTH}/api/auth/refresh`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ coordinated: true }),
+      signal: AbortSignal.timeout?.(30000),
+    });
+    if (response.status === 409 && attempt < 2) {
+      await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
+      continue;
+    }
+    const session = await parseResponse(response);
+    if (expectedGeneration !== generation) throw new Error("Session changed.");
+    if (!session?.token || !session.user?.id) throw new Error("Invalid session response.");
+    if (currentUserId && currentUserId !== session.user.id) {
+      throw Object.assign(new Error("Account changed."), { status: 401 });
+    }
+    accessToken = session.token;
+    currentUserId = session.user.id;
+    sessions?.postMessage({ type: "rotated", userId: currentUserId, token: accessToken });
+    return session;
+  }
+}
+
+export function refreshSession() {
   if (!refreshInFlight) {
-    refreshInFlight = fetch(`${API}/api/auth/refresh`, {
-      method: "POST",
-      credentials: "include",
-      headers: { "Content-Type": "application/json" }
-    })
-      .then(async (response) => {
-        const session = await parseResponse(response);
-        setAccessToken(session.token);
-        return session;
-      })
-      .finally(() => {
-        refreshInFlight = null;
-      });
+    const expected = generation;
+    const run = () => rotate(expected);
+    const operation = navigator.locks ? navigator.locks.request("trimtime-refresh", run) : run();
+    refreshInFlight = operation.catch(error => {
+      if (expected === generation && (error.status === 401 || error.status === 403)) clearSession();
+      throw error;
+    }).finally(() => { refreshInFlight = null; });
   }
   return refreshInFlight;
 }
 
 export async function request(path, options = {}, retry = true) {
   const { headers: requestHeaders, ...fetchOptions } = options;
-  const response = await fetch(`${API}${path}`, {
+  const authPost = path.startsWith("/api/auth/") && options.method === "POST";
+  const token = accessToken;
+  const expected = generation;
+  const response = await send(`${authPost ? AUTH : API}${path}`, {
     ...fetchOptions,
-    credentials: "include",
     headers: {
       "Content-Type": "application/json",
-      ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(requestHeaders || {})
     }
   });
-  if (response.status === 401 && retry && accessToken && !path.startsWith("/api/auth/")) {
-    try {
-      await refreshSession();
-    } catch {
-      setAccessToken(null);
-      throw new Error("Your session has expired. Sign in again.");
-    }
+  if (response.status === 401 && retry && token && (!authPost || path === "/api/auth/logout" || path.endsWith("-mobile"))) {
+    if (token === accessToken) await refreshSession();
+    if (expected !== generation || !accessToken) throw new Error("Session changed.");
     return request(path, options, false);
   }
   return parseResponse(response);

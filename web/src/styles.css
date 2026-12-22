@@ -2950,3 +2950,53 @@ button.profile-setting-row:active { transform: scale(.99); }
   background: #7932b5;
   color: white;
 }
+
+.map-permission-sheet { max-width: 480px; background: var(--paper); }
+.map-permission-sheet .bottom-sheet-header { margin-bottom: 0; padding-bottom: 4px; background: var(--paper); }
+.map-permission-sheet .bottom-sheet-title-row h2 { font-size: clamp(1.25rem, 6vw, 1.55rem); }
+.map-permission-content { display: grid; gap: 8px; }
+.map-permission-content p { margin: 0 0 14px; color: #58566d; line-height: 1.5; }
+.map-permission-content .map-permission-primary {
+  gap: 9px;
+  font-size: .94rem;
+  min-height: 54px;
+  border: 0;
+  border-radius: 17px;
+  background: linear-gradient(115deg, #8635cb, #7224bb);
+  color: white;
+  box-shadow: 0 6px 16px rgba(114,36,187,.18);
+}
+.map-permission-content .map-permission-primary:hover:not(:disabled) { background: #7022b2; }
+.map-permission-skip {
+  min-height: 46px;
+  border: 0;
+  background: transparent;
+  color: var(--midnight-navy);
+  font-weight: 700;
+}
+.map-location-guidance { margin: 8px 16px 0; color: #58566d; font-size: .88rem; line-height: 1.45; }
+.map-location-button.location-hint::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: 0 0 0 3px rgba(157,78,221,.32), 0 0 18px rgba(157,78,221,.48);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .map-location-button.location-hint::after { animation: map-location-pulse 2s ease-in-out 2; }
+  @keyframes map-location-pulse {
+    0%, 100% { opacity: 0; }
+    50% { opacity: 1; }
+  }
+}
+
+.auth-contact { position: relative; }
+.auth-contact .contact-switch {
+  position: absolute; right: 0; top: -12px; min-height: 40px;
+  font-size: .83rem; color: #6735d3; background: transparent; border: 0;
+}
+.auth-page .auth-sheet-subtitle { overflow-wrap: anywhere; }
+.widget-captcha, .widget-cancel { position: fixed; z-index: 2147483646; left: 0; width: 100%; border: 0; background: white; }
+.widget-captcha { top: 0; height: 100%; padding: max(24px,env(safe-area-inset-top)) 8px 72px; box-sizing: border-box; }
+.widget-cancel { bottom: env(safe-area-inset-bottom,0px); min-height: 56px; color: #6735d3; font-weight: 600; z-index: 2147483647; }

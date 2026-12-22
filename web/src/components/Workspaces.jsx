@@ -1,3 +1,4 @@
+import SignIn from "./SignIn.jsx";
 import React, { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { API_BASE_URL, request } from "../api.js";
 import { QRCodeSVG } from "qrcode.react";
@@ -13,6 +14,7 @@ import {
   StatusPill
 } from "./ui.jsx";
 import BottomSheet from "./BottomSheet.jsx";
+import useMapLocation from "./useMapLocation.js";
 import DiscoveryFilters, { emptyDiscoveryFilters } from "./DiscoveryFilters.jsx";
 import SalonDetailsSheet from "./SalonDetailsSheet.jsx";
 
@@ -464,7 +466,7 @@ function SalonSelect({ salons, value, onChange, required = true }) {
   );
 }
 
-function CustomerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoading }) {
+function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPage, signOut, dataLoading }) {
   const salons = data.salons.filter(salonIsBookable);
   const [query, setQuery] = useState("");
   const [locationQuery, setLocationQuery] = useState("");
@@ -490,9 +492,10 @@ function CustomerWorkspace({ page, data, user, refresh, setPage, signOut, dataLo
   const [viewMode, setViewMode] = useState("list");
   const [mapBounds, setMapBounds] = useState(null);
   const [searchedBounds, setSearchedBounds] = useState(null);
-  const [origin, setOrigin] = useState(null);
-  const [selectingOrigin, setSelectingOrigin] = useState(false);
-  const [locationMessage, setLocationMessage] = useState("");
+  const {
+    origin, selectingOrigin, promptOpen, highlight, guidance, announcement,
+    dismissPrompt, requestCurrentLocation, stopLocationRequest, toggleMapPick, chooseMapLocation
+  } = useMapLocation({ userId: user.id, mapOpen: page === "explore" && viewMode === "map", setSort });
   const [selectedLocationId, setSelectedLocationId] = useState(null);
   const [detailLocationId, setDetailLocationId] = useState(null);
   const [salonId, setSalonId] = useState("");
@@ -749,35 +752,6 @@ function CustomerWorkspace({ page, data, user, refresh, setPage, signOut, dataLo
     setPage("book");
   }
 
-  function requestCurrentLocation() {
-    setLocationMessage("");
-    if (!navigator.geolocation) {
-      setLocationMessage("Location access is unavailable in this browser. Enter an area or PIN, or select a point on the map.");
-      return;
-    }
-    navigator.geolocation.getCurrentPosition(
-      ({ coords }) => {
-        setOrigin({ latitude: coords.latitude, longitude: coords.longitude });
-        setSort("nearest");
-        setSelectingOrigin(false);
-        setLocationMessage("Using your current location. Distance is straight-line, not travel time.");
-      },
-      (error) => {
-        const message = error.code === error.PERMISSION_DENIED
-          ? "Location permission was denied. Search by area/PIN or choose a point on the map."
-          : "Could not read your location. Search by area/PIN or choose a point on the map.";
-        setLocationMessage(message);
-      },
-      { enableHighAccuracy: false, maximumAge: 60000, timeout: 10000 }
-    );
-  }
-
-  function chooseMapLocation(point) {
-    setOrigin(point);
-    setSelectingOrigin(false);
-    setLocationMessage("Manual map location selected. Distance is straight-line, not travel time.");
-  }
-
   async function loadMoreDiscovery() {
     setDiscoveryLoading(true);
     setDiscoveryError("");
@@ -983,9 +957,6 @@ function CustomerWorkspace({ page, data, user, refresh, setPage, signOut, dataLo
         && barber.active !== false
         && (!detailLocation.branchId || !barber.branchId || barber.branchId === detailLocation.branchId))
       : [];
-    const locationError = /location access is unavailable|permission was denied|could not read your location/i.test(locationMessage)
-      ? locationMessage
-      : "";
     const selectedLocationLabel = locationQuery.trim()
       || (origin ? "Current location" : "Choose location");
     const safeImageUrl = (location) => {
@@ -1002,7 +973,7 @@ function CustomerWorkspace({ page, data, user, refresh, setPage, signOut, dataLo
             </svg>
             <span>TrimTime</span>
           </button>
-          <button type="button" className="customer-location-button" onClick={() => setLocationPickerOpen(true)} aria-label={`Choose search location. Current: ${selectedLocationLabel}`}>
+          <button type="button" className="customer-location-button" onClick={() => { stopLocationRequest(); setLocationPickerOpen(true); }} aria-label={`Choose search location. Current: ${selectedLocationLabel}`}>
             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
               <path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z" /><circle cx="12" cy="10" r="2.5" />
             </svg>
@@ -1074,8 +1045,9 @@ function CustomerWorkspace({ page, data, user, refresh, setPage, signOut, dataLo
               </button>;
             })}
         </div>
-        <Feedback error={error || discoveryError || locationError} success={success} />
-        <span className="sr-only" role="status">{locationMessage}</span>
+        <Feedback error={error || discoveryError} success={success} />
+        <span className="sr-only" role="status">{announcement}</span>
+        {guidance && <p className="map-location-guidance" role="status">{guidance}</p>}
         <div className="customer-results-heading">
           <h2>{viewMode === "map" ? "Explore map" : origin ? "Near you" : locationQuery.trim() ? `Salons in ${locationQuery.trim()}` : "Explore salons"}</h2>
           <div className="customer-results-actions">
@@ -1103,9 +1075,9 @@ function CustomerWorkspace({ page, data, user, refresh, setPage, signOut, dataLo
             {!selectingOrigin && (
               <button
                 type="button"
-                className="map-location-button"
+                className={`map-location-button${highlight ? " location-hint" : ""}`}
                 aria-label="Use current location"
-                onClick={requestCurrentLocation}
+                onClick={() => requestCurrentLocation()}
               >
                 <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
                   <circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="2" /><path d="M12 2v3M22 12h-3M12 22v-3M2 12h3" />
@@ -1269,6 +1241,22 @@ function CustomerWorkspace({ page, data, user, refresh, setPage, signOut, dataLo
             chooseSalon(detailLocation.salonId, detailLocation.branchId, serviceIds, preferredBarberId);
           }}
         />}
+        {promptOpen && <BottomSheet title="Find salons near you" className="map-permission-sheet" onClose={dismissPrompt}>
+          <div className="map-permission-content">
+            <p>Enable your location to discover nearby salons and view accurate distances.</p>
+            <button type="button" className="button map-permission-primary" onClick={() => {
+              requestCurrentLocation();
+              window.history.back();
+            }}>
+              <svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="3" fill="var(--yellow)" stroke="none" />
+                <path d="M12 1v3M23 12h-3M12 23v-3M1 12h3" />
+              </svg>
+              Use Current Location
+            </button>
+            <button type="button" className="map-permission-skip" onClick={() => window.history.back()}>Skip for Now</button>
+          </div>
+        </BottomSheet>}
         {locationPickerOpen && <BottomSheet title="Choose your location" onClose={() => setLocationPickerOpen(false)}>
           <div className="customer-location-picker">
             <Field
@@ -1279,16 +1267,15 @@ function CustomerWorkspace({ page, data, user, refresh, setPage, signOut, dataLo
               placeholder="Enter an area or six-digit PIN"
             />
             <button type="button" className="button button-secondary" onClick={() => {
-              setLocationPickerOpen(false);
               requestCurrentLocation();
+              window.history.back();
             }}>
               Use current location
             </button>
             <button type="button" className={`button ${selectingOrigin ? "button-active" : "button-quiet"}`} onClick={() => {
               setViewMode("map");
-              setSelectingOrigin((current) => !current);
-              setLocationPickerOpen(false);
-              setLocationMessage("Select a point on the map to set a manual location.");
+              toggleMapPick();
+              window.history.back();
             }}>{selectingOrigin ? "Cancel map pick" : "Choose a point on the map"}</button>
           </div>
         </BottomSheet>}
@@ -1471,6 +1458,7 @@ function CustomerWorkspace({ page, data, user, refresh, setPage, signOut, dataLo
     const slotsToShow = showAllSlots ? availabilitySlots : availabilitySlots.slice(0, 3);
     const showServiceChoices = servicePickerOpen || selectedServiceIds.length === 0;
 
+    if (!user.phone && user.email) return <SignIn onMobileVerified={onMobileVerified} />;
     return (
       <section className="workspace customer-booking">
         <div className="page-intro compact-intro">
