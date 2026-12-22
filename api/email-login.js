@@ -14,7 +14,7 @@ export function normalizeEmail(value) {
 
 const conflict = () => ({ error: new AuthError("This contact is already in use. Sign in with your original method.", 409) });
 
-export async function emailLogin(client, email, mode, name, createSession) {
+export async function emailLogin(client, email, name, createSession) {
   // Only a verified mapping can authenticate an account, never an editable profile.
   await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [email]);
   const found = await client.query(
@@ -22,7 +22,6 @@ export async function emailLogin(client, email, mode, name, createSession) {
   let user = found.rows[0];
   const created = !user;
   if (!user) {
-    if (mode !== "signup") return { error: new AuthError("Use your original sign-in method or create an account.", 409) };
     if ((await client.query("SELECT 1 FROM users WHERE lower(btrim(email))=$1 LIMIT 1", [email])).rowCount) return conflict();
     const inserted = await client.query(
       "INSERT INTO users(id,email,role,status) VALUES($1,$2,'customer','active') ON CONFLICT DO NOTHING RETURNING *",
@@ -31,7 +30,7 @@ export async function emailLogin(client, email, mode, name, createSession) {
     if (!user) return conflict();
     await client.query("INSERT INTO verified_email_logins(user_id,email) VALUES($1,$2)", [user.id, email]);
     await client.query("INSERT INTO customer_profiles(user_id) VALUES($1)", [user.id]);
-    await client.query("INSERT INTO user_profiles(user_id,display_name) VALUES($1,$2)", [user.id, name]);
+    if (name) await client.query("INSERT INTO user_profiles(user_id,display_name) VALUES($1,$2)", [user.id, name]);
   }
   if (user.status !== "active" || user.role !== "customer") {
     return { error: new AuthError("Use your authorized mobile sign-in.", 403) };

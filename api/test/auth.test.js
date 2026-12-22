@@ -189,8 +189,6 @@ const testCode = "012345";
 function widgetFixture(pool, identityResponse) {
   const issued = new Map();
   const { auth } = fixture({ pool, provider: "msg91-widget",
-    pilotContacts: [81, 85, 87, 94, 96].map(number).concat(
-      "recipient@example.invalid", "admin@example.invalid", "other@example.invalid").join(","),
     fetchImplementation: async (url, options) => {
     const body = JSON.parse(options.body);
     if (url.endsWith("/sendOtp")) {
@@ -394,7 +392,7 @@ test("Widget rejects missing CAPTCHA, repeated provider IDs and repeated server-
     t.after(() => pool.end());
     const phone = number(97);
     let sends = 0;
-    const { auth } = fixture({ pool, provider: "msg91-widget", pilotContacts: phone, fetchImplementation: async endpoint => {
+    const { auth } = fixture({ pool, provider: "msg91-widget", fetchImplementation: async endpoint => {
       if (endpoint.endsWith("/sendOtp")) {
         sends++;
         return Response.json({ type: "success", message: sends === 3 ? "request-new" : "request-first" });
@@ -417,17 +415,28 @@ test("Widget rejects missing CAPTCHA, repeated provider IDs and repeated server-
     assert.equal((await pool.query("SELECT 1 FROM auth_sessions WHERE user_id=$1", [first.user.id])).rowCount, 1);
   });
 
-test("Pilot denies unlisted and missing contacts before DB access or dispatch", async () => {
-  const options = { pool: {}, provider: "msg91-widget", fetchImplementation: () => assert.fail() };
-  assert.throws(() => fixture({ ...options, pilotContacts: "*" }), /OTP_PILOT_CONTACTS/);
-  for (const pilotContacts of [undefined, "", number(1) + ",approved@example.invalid"]) {
-    const { auth } = fixture({ ...options, pilotContacts });
-    for (const contact of [number(2), "other@example.invalid", "approved+alias@example.invalid"]) {
-      await assert.rejects(auth.requestOtp(contact, "test", undefined, undefined, widgetClient), status(403));
-      await assert.rejects(auth.verifyOtp(contact, testCode), status(403));
-    }
-    const actor = { role: "customer", sessionId: "fixture" };
-    await assert.rejects(auth.requestOtp(number(2), "test", undefined, actor, widgetClient), status(403));
-    await assert.rejects(auth.verifyOtp(number(2), testCode, {}, actor), status(403));
-  }
-});
+for (const channel of ["mobile", "email"]) {
+  test(`Public Widget ${channel} sign-in creates only customers and restores the same account`,
+    { skip: !url && "Disposable database required" }, async t => {
+      assertDisposableTestDatabase(url);
+      const pool = new pg.Pool({ connectionString: url });
+      t.after(() => pool.end());
+      const mobile = channel === "mobile";
+      const contact = mobile ? "+919" + crypto.randomInt(100000000, 1000000000)
+        : "new+" + crypto.randomUUID() + "@example.invalid";
+      const identity = mobile ? contact.slice(1) : contact;
+      const { auth } = widgetFixture(pool, async () => Response.json({ type: "success", message: identity }));
+      let id;
+      for (const role of ["super_admin", "owner", "barber"]) {
+        const input = id ? (mobile ? contact.slice(3) : contact.toUpperCase()) : contact;
+        const { challengeId } = await auth.requestOtp(input, channel);
+        const session = await auth.verifyOtp(input, null, { challengeId, mode: "signin", role });
+        assert.equal(session.created, !id);
+        id ??= session.user.id;
+        assert.equal(session.user.id, id);
+        assert.equal((await auth.authenticate(session.token)).role, "customer");
+        await pool.query("UPDATE otp_verifications SET created_at=now()-interval '1 minute' WHERE id=$1", [challengeId]);
+      }
+      assert.equal((await pool.query("SELECT 1 FROM customer_profiles WHERE user_id=$1", [id])).rowCount, 1);
+    });
+}

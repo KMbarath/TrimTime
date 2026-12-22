@@ -93,7 +93,7 @@ function userView(user) {
 export function createAuthService({
   pool, readJson, mutateJson, writeJson, secret, devAuth, production,
   otpDeliveryUrl, otpDeliveryToken, environment, stagingTestPhone,
-  provider, authKey, templateId, fetchImplementation, dailyLimit = 500, pilotContacts = "",
+  provider, authKey, templateId, fetchImplementation, dailyLimit = 500,
 }) {
   if (!secret) throw new Error("AUTH_TOKEN_SECRET is required");
 
@@ -101,21 +101,6 @@ export function createAuthService({
   if (widget && (!pool || !authKey?.trim() || devAuth)) {
     throw new Error("Widget requires PostgreSQL, MSG91_AUTH_KEY and disabled development auth");
   }
-  // Restricted pilot. Missing configuration denies all Widget challenges.
-  const approved = new Set();
-  if (widget && pilotContacts.trim()) {
-    for (const entry of pilotContacts.split(",")) {
-      const contact = entry.trim();
-      if (/^\+91[6-9]\d{9}$/.test(contact)) approved.add(contact);
-      else if (contact.includes("@")) approved.add(normalizeEmail(contact));
-      else throw new Error("Invalid OTP_PILOT_CONTACTS format");
-    }
-  }
-
-  function requirePilotContact(contact) {
-    if (widget && !approved.has(contact)) throw new AuthError("Restricted pilot access.", 403);
-  }
-
   const otpProvider = widget ? null : createOtpProvider({
     developmentEnvironment: !production,
     devAuth,
@@ -138,13 +123,10 @@ export function createAuthService({
     }
     if (widget && !actor && typeof raw === "string" && raw.includes("@")) {
       const email = normalizeEmail(raw);
-      requirePilotContact(email);
       // The existing 32-character challenge key holds no clear-text email.
       return { email, phone: "e:" + hmac(secret, email).toString("base64url").slice(0, 30) };
     }
-    const phone = challengePhone(raw);
-    requirePilotContact(phone);
-    return { phone };
+    return { phone: challengePhone(raw) };
   }
 
   function otpDigest(phone, code) {
@@ -359,7 +341,7 @@ export function createAuthService({
             ? [phone, phone.slice(1), phone.slice(3), "0" + phone.slice(3), "00" + phone.slice(1)]
             : [phone];
           if (email) {
-            outcome = await emailLogin(client, email, registration.mode, name, createPgSession);
+            outcome = await emailLogin(client, email, name, createPgSession);
           } else if (actor) {
             outcome = await attachMobile(client, actor, phone, aliases);
           } else {
@@ -375,7 +357,7 @@ export function createAuthService({
               if (ambiguous.rowCount) outcome = { error: new AuthError("Please contact support to verify your account.", 409) };
             }
             let created = false;
-            if (!outcome && !result.rowCount && registration.mode !== "signin") {
+            if (!outcome && !result.rowCount && (widget || registration.mode !== "signin")) {
               result = await client.query(
                 "INSERT INTO users(id,phone,role,status) VALUES($1,$2,'customer','active') ON CONFLICT(phone) DO NOTHING RETURNING *",
                 [uuid(), phone],

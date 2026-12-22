@@ -334,7 +334,6 @@ const authService = createAuthService({
   production: !developmentEnvironment,
   environment: process.env.NODE_ENV,
   provider: process.env.OTP_PROVIDER,
-  pilotContacts: process.env.OTP_PILOT_CONTACTS,
   dailyLimit: runtimeConfig.dailyLimit,
   ...(smsEnabled && {
     authKey: process.env.MSG91_AUTH_KEY,
