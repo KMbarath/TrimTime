@@ -73,3 +73,59 @@ test("Widget waits for a real same-origin CAPTCHA document before loading the SD
   assert.equal(scripts, 2);
   assert.equal(removed, 3);
 });
+
+test("Widget recognizes SDK request ID variants without repeating sends", async () => {
+  for (const key of ["request_id", "requestId", "reqId"]) {
+    const id = "fixture-request";
+    for (const fields of [{ [key]: id }, { data: { [key]: id } }]) {
+      let calls = 0;
+      assert.equal(await dispatchWidget("test@example.invalid", {}, async () => {
+        calls++;
+        return Response.json({ type: "success", ...fields });
+      }), id);
+      assert.equal(calls, 1);
+    }
+  }
+});
+
+test("Widget failure diagnostics never include provider or customer values", async t => {
+  const log = t.mock.method(console, "warn", () => {});
+  for (const [reason, status, response] of [
+    ["captcha_rejected", 200, () => Response.json({ type: "error", message: "Invalid Captcha Token private" })],
+    ["auth_rejected", 403, () => Response.json({ error: "Invalid Auth Value private" }, { status: 403 })],
+    ["invalid_response", 502, () => new Response("private", { status: 502 })],
+    ["timeout", 0, () => { throw new DOMException("private", "TimeoutError"); }],
+    ["transport", 0, () => { throw new Error("private"); }],
+    ["conflicting_ids", 200, () => Response.json({ type: "success", reqId: "private1", requestId: "private2" })],
+    ["invalid_request_id", 200, () => Response.json({ type: "success", message: "private value" })],
+  ]) {
+    const index = log.mock.callCount();
+    await assert.rejects(dispatchWidget("private@example.invalid", { tokenAuth: "private", captcha: "private" }, response), { status: 503 });
+    assert.equal(log.mock.callCount(), index + 1);
+    assert.deepEqual(log.mock.calls[index].arguments, ["MSG91 widget", { action: "sendOtp", status, reason }]);
+  }
+});
+
+test("only allowlisted symbolic error codes reach widget diagnostics", async t => {
+  const log = t.mock.method(console, "warn", () => {});
+  const contact = "synthetic@example.invalid";
+  const secrets = { tokenAuth: "fixture-key", captcha: "fixture-captcha" };
+  for (const code of ["INVALID_CAPTCHA_TOKEN", "123456", 123456, contact, "+916000000081",
+    secrets.tokenAuth, secrets.captcha, "INVALID_CAPTCHA_TOKEN\nprivate"]) {
+    const response = () => Response.json({ type: "error", error: { code }, data: secrets, message: contact });
+    await assert.rejects(dispatchWidget(contact, secrets, response), { status: 503 });
+    const expected = code === "INVALID_CAPTCHA_TOKEN"
+      ? { reason: "captcha_rejected", providerCode: "INVALID_CAPTCHA_TOKEN" }
+      : { reason: "unexpected_response" };
+    assert.deepEqual(log.mock.calls.at(-1).arguments,
+      ["MSG91 widget", { action: "sendOtp", status: 200, ...expected }]);
+  }
+  assert.equal(log.mock.callCount(), 8);
+});
+
+test("Widget rejects conflicting top-level and nested request IDs", async t => {
+  t.mock.method(console, "warn", () => {});
+  await assert.rejects(dispatchWidget("synthetic@example.invalid", {}, async () =>
+    Response.json({ type: "success", requestId: "request-first", data: { reqId: "request-second" } })),
+  { status: 503 });
+});

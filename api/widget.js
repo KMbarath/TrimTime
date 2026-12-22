@@ -29,22 +29,65 @@ export async function verifyWidgetIdentity(token, identifier, authKey, transport
   }
 }
 
-// Use only the fixed Widget SDK transport for CAPTCHA-bearing sends. Neither
-// endpoint nor Widget ID nor recipient is supplied by the browser transport.
+// The provider may echo contact details and credentials even on errors.
+// Never emit raw values. Only exact, pre-approved symbolic codes may leave this module.
+const safeCodes = new Map([
+  ["INVALID_CAPTCHA_TOKEN", "captcha_rejected"],
+  ["INVALID_WIDGET_ID", "invalid_widget"],
+  ["INVALID_AUTH_VALUE", "auth_rejected"],
+  ["INVALID_IDENTIFIER", "invalid_identifier"],
+  ["INSUFFICIENT_BALANCE", "balance"],
+  ["RATE_LIMIT_EXCEEDED", "limited"],
+  ["DOMAIN_NOT_ALLOWED", "origin_rejected"],
+]);
+
+function providerCode(result) {
+  return [result?.errorCode, result?.error_code, result?.code, result?.error?.code,
+    result?.errors?.[0]?.code, result?.data?.code, result?.data?.errorCode]
+    .find(code => safeCodes.has(code));
+}
+
+function rejectionReason(result, status) {
+  const message = [result?.message, result?.errors?.[0], result?.error, result?.error?.message,
+    result?.errors?.[0]?.message, result?.data?.message]
+    .filter(value => typeof value === "string").join(" ");
+  if (/captcha/i.test(message)) return "captcha_rejected";
+  if (/domain|origin|referrer/i.test(message)) return "origin_rejected";
+  if (/invalid widget/i.test(message)) return "invalid_widget";
+  if (/authentication failure|authkey|tokenauth|invalid auth/i.test(message)) return "auth_rejected";
+  if (/balance|wallet|credit/i.test(message)) return "balance";
+  if (/limit exceeded|too many requests/i.test(message) || status === 429) return "limited";
+  if (/invalid (email|mobile|identifier)/i.test(message)) return "invalid_identifier";
+  return status >= 300 ? "upstream_http" : "unexpected_response";
+}
+
+function unavailable(action, status, reason, code) {
+  const diagnostic = { action, status, reason };
+  if (safeCodes.has(code)) diagnostic.providerCode = code;
+  console.warn("MSG91 widget", diagnostic);
+  throw new AuthError("Mobile or email verification unavailable.", 503);
+}
+
+// Existing SDK transport. Do not automatically retry ambiguous dispatches.
 async function widgetCall(action, payload, tokenAuth, transport = fetch) {
+  let status = 0;
   try {
     const response = await transport("https://control.msg91.com/api/v5/widget/" + action, {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(6000),
       headers: { Accept: "application/json", "Content-Type": "application/json", tokenAuth },
       body: JSON.stringify({ ...payload, widgetId: WIDGET_ID, tokenAuth }),
     });
-    if (response.ok) {
-      const result = await response.json();
-      if (result?.type === "success") return result;
-      if (action === "verifyOtp" && result?.type === "error") return null;
-    }
-  } catch { /* Never propagate SDK responses or request details. */ }
-  throw new AuthError("Mobile or email verification unavailable.", 503);
+    status = response.status;
+    const result = await response.json();
+    if (response.ok && result?.type === "success") return { result, status };
+    if (response.ok && action === "verifyOtp" && result?.type === "error") return null;
+    const code = providerCode(result);
+    return unavailable(action, status, safeCodes.get(code) ?? rejectionReason(result, status), code);
+  } catch (error) {
+    if (error instanceof AuthError) throw error;
+    const timeout = ["TimeoutError", "AbortError"].includes(error?.name);
+    return unavailable(action, status, timeout ? "timeout" : status ? "invalid_response" : "transport");
+  }
 }
 
 export function checkWidgetClient({ tokenAuth, captcha } = {}) {
@@ -55,19 +98,23 @@ export function checkWidgetClient({ tokenAuth, captcha } = {}) {
 }
 
 export async function dispatchWidget(identifier, client, transport) {
-  const result = await widgetCall("sendOtp", {
+  const { result, status } = await widgetCall("sendOtp", {
     identifier: identifier.startsWith("+91") && !identifier.includes("@") ? identifier.slice(1) : identifier,
     token: client.captcha,
   }, client.tokenAuth, transport);
-  const id = result.data?.request_id || result.data?.reqId || result.message;
-  if (result.invisibleVerified || typeof id !== "string" || !/^[a-zA-Z0-9_-]{8,160}$/.test(id)) {
-    throw new AuthError("Delivery could not be confirmed.", 503);
+  if (result.invisibleVerified) return unavailable("sendOtp", status, "unexpected_invisible");
+  const ids = [result, result.data].flatMap(data => [data?.request_id, data?.requestId, data?.reqId])
+    .filter(value => value != null);
+  if (new Set(ids).size > 1) return unavailable("sendOtp", status, "conflicting_ids");
+  const id = ids[0] ?? result.message;
+  if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{8,160}$/.test(id)) {
+    return unavailable("sendOtp", status, "invalid_request_id");
   }
   return id;
 }
 
 export async function redeemWidget(reqId, otp, tokenAuth, identifier, authKey, transport) {
-  const result = await widgetCall("verifyOtp", { reqId, otp }, tokenAuth, transport);
+  const result = (await widgetCall("verifyOtp", { reqId, otp }, tokenAuth, transport))?.result;
   const token = result?.["access-token"] || result?.message;
   await verifyWidgetIdentity(token, identifier, authKey, transport);
   return token;
