@@ -93,7 +93,7 @@ export function refreshSession() {
     const run = () => rotate(expected);
     const operation = navigator.locks ? navigator.locks.request("trimtime-refresh", run) : run();
     refreshInFlight = operation.catch(error => {
-      if (expected === generation && (error.status === 401 || error.status === 403)) clearSession();
+      if (expected === generation && error.status === 401) clearSession();
       throw error;
     }).finally(() => { refreshInFlight = null; });
   }

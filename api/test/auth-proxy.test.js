@@ -34,7 +34,9 @@ test("Pages limits routes, origin, request type and credential forwarding", asyn
   assert.equal(calls[0].headers.get("x-trimtime-client-ip"), "192.0.2.3");
   assert.equal(calls[0].headers.get("cookie"), "trimtime_refresh=fixture");
   assert.equal(calls[0].headers.has("authorization"), false);
-  assert.equal(calls[0].redirect, "error");
+  assert.equal(calls[0].redirect, "manual");
+  assert.equal("cache" in calls[0], false);
+  assert.match(calls[0].headers.get("cache-control"), /no-store/);
   assert.equal(response.headers.get("cache-control"), "no-store");
   assert.match(response.headers.get("set-cookie"), /Secure; HttpOnly; SameSite=Strict/);
 });
@@ -50,4 +52,46 @@ test("Pages forwards bearer credentials only to authenticated mobile linking act
   }
   assert.deepEqual(calls.map(h => h.has("authorization")), [true, true, false, false]);
   assert.ok(calls.every(h => !h.has("cookie")));
+});
+
+test("new visitors get a local 401 without contacting Render, after origin checks", async t => {
+  const fetchMock = t.mock.method(globalThis, "fetch", () => assert.fail());
+  for (const cookie of ["", "unrelated=fixture", "trimtime_refresh="]) {
+    const response = await proxy("refresh", { cookie });
+    assert.equal(response.status, 401);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(response.headers.has("set-cookie"), false);
+  }
+  assert.equal((await proxy("refresh", { origin: "https://wrong.invalid" })).status, 403);
+  assert.equal(fetchMock.mock.callCount(), 0);
+});
+
+test("Pages rejects redirects without forwarding credentials or exposing responses", async t => {
+  for (const status of [301, 302, 303, 307, 308]) {
+    const mock = t.mock.method(globalThis, "fetch", async () => Response.json({ error: "private" }, {
+      status, headers: { location: "https://elsewhere.invalid", "set-cookie": "trimtime_refresh=discard" },
+    }));
+    const result = await proxy("request-otp");
+    assert.equal(mock.mock.callCount(), 1);
+    assert.equal(mock.mock.calls[0].arguments[1].redirect, "manual");
+    assert.equal(result.status, 503);
+    assert.equal(result.headers.has("location"), false);
+    assert.equal(result.headers.has("set-cookie"), false);
+    assert.equal((await result.text()).includes("private"), false);
+    mock.mock.restore();
+  }
+});
+
+test("refresh preserves expired, forbidden, rotation and outage distinctions", async t => {
+  const headers = { cookie: "trimtime_refresh=fixture" };
+  for (const status of [401, 403, 409, 503]) {
+    const mock = t.mock.method(globalThis, "fetch", async () => Response.json({ error: "fixture" }, { status }));
+    assert.equal((await proxy("refresh", headers)).status, status);
+    mock.mock.restore();
+  }
+  for (const failure of [async () => new Response("<html>unavailable</html>"), async () => { throw new Error("offline"); }]) {
+    const mock = t.mock.method(globalThis, "fetch", failure);
+    assert.equal((await proxy("refresh", headers)).status, 503);
+    mock.mock.restore();
+  }
 });

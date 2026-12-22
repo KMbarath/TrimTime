@@ -261,7 +261,7 @@ function App() {
         if (active) setUser(session.user);
       })
       .catch(error => {
-        if (active && error.status !== 401 && error.status !== 403) {
+        if (active && error.status !== 401) {
           setRestoreError("We couldn’t reconnect to TrimTime. Please try again.");
         }
       })
