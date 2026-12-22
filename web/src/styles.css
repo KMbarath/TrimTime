@@ -2998,5 +2998,5 @@ button.profile-setting-row:active { transform: scale(.99); }
 }
 .auth-page .auth-sheet-subtitle { overflow-wrap: anywhere; }
 .widget-captcha, .widget-cancel { position: fixed; z-index: 2147483646; left: 0; width: 100%; border: 0; background: white; }
-.widget-captcha { top: 0; height: 100%; padding: max(24px,env(safe-area-inset-top)) 8px 72px; box-sizing: border-box; }
+.widget-captcha { top: 0; height: 100%; padding: env(safe-area-inset-top,0px) 0 calc(56px + env(safe-area-inset-bottom,0px)); box-sizing: border-box; }
 .widget-cancel { bottom: env(safe-area-inset-bottom,0px); min-height: 56px; color: #6735d3; font-weight: 600; z-index: 2147483647; }

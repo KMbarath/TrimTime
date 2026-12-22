@@ -30,14 +30,27 @@ export async function openWidget(tokenAuth) {
     const frame = document.createElement("iframe");
     frame.hidden = true;
     frame.title = "Mobile verification";
-    document.body.append(frame);
+    // about:blank inherits the origin but has no hostname for hCaptcha.
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(reject, 10000);
+        frame.onload = () => {
+          clearTimeout(timer);
+          frame.onload = null;
+          resolve();
+        };
+        frame.src = "/captcha-frame.html";
+        document.body.append(frame);
+      });
+      if (frame.contentWindow.location.origin !== location.origin ||
+          !frame.contentDocument.getElementById("trimtime-captcha")) throw new Error();
+    } catch {
+      frame.remove();
+      throw new Error(unavailable);
+    }
     const sdk = frame.contentWindow;
     try {
       sdk.console = new Proxy({}, { get: () => () => {} });
-      const container = frame.contentDocument.createElement("div");
-      container.id = "trimtime-captcha";
-      frame.contentDocument.body.style.margin = "0";
-      frame.contentDocument.body.append(container);
       await load(frame, source);
     } catch {
       frame.remove();

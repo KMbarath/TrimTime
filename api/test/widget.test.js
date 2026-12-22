@@ -34,3 +34,42 @@ test("Widget rejects incompatible code lengths and retry delays reported by the 
   assert.throws(() => validateWidgetSettings({ otpLength: 4 }), /unavailable/);
   assert.throws(() => validateWidgetSettings({ retryTime: 25 }), /unavailable/);
 });
+
+test("Widget waits for a real same-origin CAPTCHA document before loading the SDK", async t => {
+  const { openWidget } = await import("../../web/src/widget.js");
+  const { readFile } = await import("node:fs/promises");
+  const html = await readFile(new URL("../../web/public/captcha-frame.html", import.meta.url), "utf8");
+  const origin = "https://trimtime.pages.dev";
+  const previous = Object.getOwnPropertyDescriptors(globalThis);
+  t.after(() => {
+    for (const key of ["document", "location"]) {
+      if (previous[key]) Object.defineProperty(globalThis, key, previous[key]);
+      else delete globalThis[key];
+    }
+  });
+  globalThis.location = new URL(origin);
+  let loaded = false, scripts = 0, removed = 0;
+  globalThis.document = {
+    createElement: () => ({
+      remove() { removed++; },
+      contentWindow: { location: new URL("about:blank") },
+      contentDocument: {
+        getElementById: id => loaded && html.includes('id="' + id + '"'),
+        createElement: () => ({}),
+        head: { append(script) { scripts++; script.onerror(); } },
+      },
+    }),
+    body: { append(frame) {
+      assert.equal(frame.src, "/captcha-frame.html");
+      assert.equal(frame.hidden, true);
+      frame.contentWindow.location = new URL(frame.src, origin);
+      queueMicrotask(() => frame.onload());
+    } },
+  };
+  await assert.rejects(openWidget("fixture"), /unavailable/);
+  assert.equal(scripts, 0);
+  loaded = true;
+  await assert.rejects(openWidget("fixture"), /unavailable/);
+  assert.equal(scripts, 2);
+  assert.equal(removed, 3);
+});
