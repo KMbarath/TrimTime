@@ -148,3 +148,47 @@ test("browser SDK owns send and verification in one frame, with no automatic ret
     assert.equal(frame.isConnected, false);
   }
 });
+
+test("verification 401s log only fixed reasons and preserve the public error", async t => {
+  const log = t.mock.method(console, "warn", () => {});
+  const phone = "+916000000081", email = "private@example.invalid";
+  for (const [reason, body, identifier = phone] of [
+    ["invalid_token_format", undefined],
+    ["provider_rejected", { type: "error", message: "private", details: email }],
+    ["provider_already_verified", { type: "error", message: "Access Token Already Verified" }],
+    ["provider_rejected", { type: "error", message: "Token already verified: private" }],
+    ["unexpected_response_shape", null],
+    ["unexpected_response_shape", { type: "success", message: 916000000081 }],
+    ["unexpected_response_shape", { type: "private", message: phone }],
+    ["identifier_format_invalid", { type: "success", message: phone.slice(3) }],
+    ["identifier_format_invalid", { type: "success", message: phone }, email],
+    ["identifier_mismatch", { type: "success", message: "+916000000082" }],
+    ["identifier_mismatch", { type: "success", message: "other@example.invalid" }, email],
+  ]) {
+    const before = log.mock.callCount();
+    let calls = 0;
+    const token = body === undefined ? "private" : "private.payload.signature";
+    await assert.rejects(verifyWidgetIdentity(token, identifier, "private-key", async () => {
+      calls++;
+      return Response.json(body);
+    }), { status: 401, message: "Verification expired or invalid. Request a new code." });
+    assert.equal(calls, body === undefined ? 0 : 1);
+    assert.equal(log.mock.callCount(), before + 1);
+    assert.deepEqual(log.mock.calls[before].arguments, ["MSG91 widget", { action: "verifyAccessToken", reason }]);
+  }
+});
+
+test("verified contacts stay silent and service failures remain 503", async t => {
+  const log = t.mock.method(console, "warn", () => {});
+  const phone = "+916000000081", email = "private@example.invalid";
+  const verify = (id, transport) => verifyWidgetIdentity("private.payload.signature", id, "private-key", transport);
+  for (const [id, message] of [[phone, phone], [phone, phone.slice(1)], [email, " PRIVATE@example.invalid "]]) {
+    const body = { type: "success", message };
+    assert.deepEqual(await verify(id, async () => Response.json(body)), body);
+  }
+  for (const failure of [() => new Response("private", { status: 403 }),
+    () => new Response("private"), () => { throw new Error("private"); }]) {
+    await assert.rejects(verify(phone, failure), { status: 503 });
+  }
+  assert.equal(log.mock.callCount(), 0);
+});

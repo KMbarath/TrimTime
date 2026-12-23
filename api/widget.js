@@ -3,9 +3,13 @@ import { AuthError } from "./errors.js";
 export const WIDGET_ID = "366c7667786e363734323731";
 
 export async function verifyWidgetIdentity(token, identifier, authKey, transport = fetch) {
-  const invalid = () => new AuthError("Verification expired or invalid. Request a new code.", 401);
+  function invalid(reason) {
+    // Keep all provider values and identity data out of verification logs.
+    console.warn("MSG91 widget", { action: "verifyAccessToken", reason });
+    return new AuthError("Verification expired or invalid. Request a new code.", 401);
+  }
   if (typeof token !== "string" || token.length > 8192 ||
-      !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(token)) throw invalid();
+      !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(token)) throw invalid("invalid_token_format");
   let result;
   try {
     const response = await transport("https://api.msg91.com/api/v5/widget/verifyAccessToken", {
@@ -18,14 +22,22 @@ export async function verifyWidgetIdentity(token, identifier, authKey, transport
   } catch {
     throw new AuthError("Verification service unavailable. Please try again later.", 503);
   }
-  if (identifier.includes("@")) {
-    if (result?.type !== "success" || typeof result.message !== "string" ||
-        result.message.trim().toLowerCase() !== identifier) throw invalid();
-    return result;
+  if (result?.type === "error") {
+    const alreadyVerified = typeof result.message === "string" &&
+      /^(?:access )?token (?:is |has been )?already verified[.!]?$/i.test(result.message.trim());
+    throw invalid(alreadyVerified ? "provider_already_verified" : "provider_rejected");
   }
-  if (result?.type !== "success" || typeof result.message !== "string" ||
-      !/^\+?91[6-9]\d{9}$/.test(result.message) || result.message.replace(/^\+/, "") !== identifier.slice(1)) {
-    throw invalid();
+  if (result?.type !== "success" || typeof result.message !== "string") {
+    throw invalid("unexpected_response_shape");
+  }
+  if (identifier.includes("@")) {
+    const verified = result.message.trim().toLowerCase();
+    if (verified !== identifier) {
+      throw invalid(verified.includes("@") ? "identifier_mismatch" : "identifier_format_invalid");
+    }
+  } else {
+    if (!/^\+?91[6-9]\d{9}$/.test(result.message)) throw invalid("identifier_format_invalid");
+    if (result.message.replace(/^\+/, "") !== identifier.slice(1)) throw invalid("identifier_mismatch");
   }
   return result;
 }
