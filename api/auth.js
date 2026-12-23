@@ -1,5 +1,5 @@
 import { normalizeEmail, emailLogin, attachMobile } from "./email-login.js";
-import { checkWidgetClient, dispatchWidget, redeemWidget, verifyWidgetIdentity, WIDGET_ID } from "./widget.js";
+import { checkWidgetClient, dispatchWidget, redeemWidget, verifyWidgetIdentity, widgetProofDeadline, WIDGET_ID } from "./widget.js";
 import crypto from "node:crypto";
 import { AuthError } from "./errors.js";
 import { createOtpProvider } from "./otp-providers.js";
@@ -307,15 +307,10 @@ export function createAuthService({
         [challengeId, phone, "sdk:" + digest, OTP_ATTEMPT_LIMIT]);
       if (!attempt.rowCount) throw denied();
       await verifyWidgetIdentity(widgetToken, email || phone, authKey, fetchImplementation);
-      // A verified JWT must also carry a usable, unexpired standard expiration.
-      // Never derive the account, role or challenge from decoded claims.
-      try {
-        const claims = JSON.parse(Buffer.from(widgetToken.split(".")[1], "base64url").toString());
-        if (!Number.isSafeInteger(claims.exp) || claims.exp <= nowSeconds()) throw denied();
-        if (claims.iat !== undefined && (!Number.isSafeInteger(claims.iat) ||
-            claims.iat > nowSeconds() + 30 || claims.iat + OTP_SECONDS <= nowSeconds())) throw denied();
-        proofExpires = Math.min(claims.exp, (claims.iat ?? nowSeconds()) + OTP_SECONDS);
-      } catch { throw denied(); }
+      // The provider must have accepted the proof and matched the contact.
+      // Optional timing claims further restrict the exchange when present.
+      // The existing database reservation deadline is always enforced.
+      proofExpires = widgetProofDeadline(widgetToken, OTP_SECONDS, nowSeconds());
       proof = refreshHash(widgetToken);
     } else if (widget) {
       const { challengeId, tokenAuth } = registration;

@@ -467,7 +467,7 @@ test("Browser exchange requires verified identity, expiry and atomic proof redem
       await assert.rejects(reserve(), status(429));
       const now = Math.floor(Date.now()/1000);
       const token = claims => "test." + Buffer.from(JSON.stringify(claims)).toString("base64url") + "." + crypto.randomUUID();
-      const widgetToken = token({ exp: now + 300 });
+      const widgetToken = token({}); // actual MSG91 tokens can omit exp and iat
       const verify = extra => auth.verifyOtp(contact, null, { ...challenge,
         widgetToken, role: "owner", mode: "signin", ...extra });
       await assert.rejects(verify({ reqId: "supplied" }), status(401));
@@ -476,7 +476,7 @@ test("Browser exchange requires verified identity, expiry and atomic proof redem
       await assert.rejects(verify(), status(401));
       identity = contact.replace(/^\+/, "");
       await assert.rejects(verify({widgetToken: token({exp:now-1})}), status(401));
-      await assert.rejects(verify({widgetToken: token({})}), status(401));
+      await assert.rejects(verify({widgetToken: token({exp:null})}), status(401));
       const outcomes = await Promise.allSettled([verify(), verify()]);
       assert.equal(outcomes.filter(o => o.status === "fulfilled").length, 1);
       const session = outcomes.find(o => o.status === "fulfilled").value;

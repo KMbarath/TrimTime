@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { validateWidgetSettings } from "../../web/src/widget.js";
-import { dispatchWidget, verifyWidgetIdentity } from "../widget.js";
+import { dispatchWidget, verifyWidgetIdentity, widgetProofDeadline } from "../widget.js";
 
 test("Widget forwards canonical contacts and CAPTCHA on a single fixed transport", async () => {
   for (const identifier of ["+916000000081", "customer@example.invalid"]) {
@@ -224,4 +224,21 @@ test("verified contacts stay silent and service failures remain 503", async t =>
     await assert.rejects(verify(phone, failure), { status: 503 });
   }
   assert.equal(log.mock.callCount(), 0);
+});
+
+test("verified Widget tokens without timing claims use a bounded local deadline", () => {
+  const now = 1800000000, lifetime = 300;
+  const token = claims => "test." + Buffer.from(JSON.stringify(claims)).toString("base64url") + ".signature";
+  assert.equal(widgetProofDeadline(token({}), lifetime, now), now + lifetime);
+  assert.equal(widgetProofDeadline(token({ exp: now + 60 }), lifetime, now), now + 60);
+  assert.equal(widgetProofDeadline(token({ iat: now - 60 }), lifetime, now), now + 240);
+  assert.equal(widgetProofDeadline(token({ exp: now + 900, iat: now }), lifetime, now), now + lifetime);
+  for (const claims of [
+    { exp: now }, { exp: now - 1 }, { exp: null }, { exp: String(now + 60) },
+    { iat: now - 300 }, { iat: now + 31 }, { iat: null }, { iat: String(now) },
+    null, [], 1, "not an object",
+  ]) {
+    assert.throws(() => widgetProofDeadline(token(claims), lifetime, now), { status: 401 });
+  }
+  assert.throws(() => widgetProofDeadline("test.not-json.signature", lifetime, now), { status: 401 });
 });

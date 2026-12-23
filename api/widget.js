@@ -51,6 +51,30 @@ export async function verifyWidgetIdentity(token, identifier, authKey, transport
   return result;
 }
 
+// Call only after MSG91 has verified the token and matched the requested
+// identifier. Its documented response does not require exp/iat, and real
+// Widget tokens can omit both. The provider is the token-validity authority;
+// the local reservation expiry and atomic redemption still gate login.
+export function widgetProofDeadline(token, maxAgeSeconds, now = Math.floor(Date.now() / 1000)) {
+  const denied = () => new AuthError("Invalid or expired verification.", 401);
+  let claims;
+  try {
+    claims = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString());
+  } catch { throw denied(); }
+  if (!claims || typeof claims !== "object" || Array.isArray(claims)) throw denied();
+  let deadline = now + maxAgeSeconds;
+  if (Object.hasOwn(claims, "exp")) {
+    if (!Number.isSafeInteger(claims.exp) || claims.exp <= now) throw denied();
+    deadline = Math.min(deadline, claims.exp);
+  }
+  if (Object.hasOwn(claims, "iat")) {
+    if (!Number.isSafeInteger(claims.iat) || claims.iat > now + 30 ||
+        claims.iat + maxAgeSeconds <= now) throw denied();
+    deadline = Math.min(deadline, claims.iat + maxAgeSeconds);
+  }
+  return deadline;
+}
+
 // The provider may echo contact details and credentials even on errors.
 // Never emit raw values. Only exact, pre-approved symbolic codes may leave this module.
 const safeCodes = new Map([
