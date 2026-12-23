@@ -95,3 +95,56 @@ test("refresh preserves expired, forbidden, rotation and outage distinctions", a
     mock.mock.restore();
   }
 });
+
+test("proxy records only safe status, timing and generated trace metadata", async t => {
+  const logs = [];
+  t.mock.method(console, "log", (...args) => logs.push(args));
+  let respond, trace;
+  t.mock.method(globalThis, "fetch", async (_, { headers }) => {
+    trace = headers.get("x-trimtime-trace");
+    return respond();
+  });
+  for (const [reason, code, upstream, fn] of [
+    ["upstream_non_json", 503, 502, () => new Response("private", { status: 502 })],
+    ["upstream_redirect", 503, 302, () => new Response(null, { status: 302 })],
+    ["upstream_http", 503, 503, () => Response.json({ error: "private" }, { status: 503 })],
+    ["upstream_ok", 200, 200, () => Response.json({ token: "private" })],
+    ["fetch_type_error", 503, undefined, () => { throw new TypeError("private"); }],
+    ["fetch_timeout", 503, undefined, () => { throw new DOMException("private", "TimeoutError"); }],
+    ["fetch_aborted", 503, undefined, () => { throw new DOMException("private", "AbortError"); }],
+    ["fetch_exception", 503, undefined, () => { throw { name: "private" }; }],
+  ]) {
+    respond = fn;
+    const result = await proxy("request-otp", { "x-trimtime-trace": "private", cookie: "private" });
+    assert.equal(result.status, code);
+    assert.match(trace, /^[a-f0-9-]{36}$/);
+    assert.equal(result.headers.get("x-trimtime-trace"), trace);
+    const { durationMs } = logs.at(-1)[1];
+    assert.ok(Number.isFinite(durationMs) && durationMs >= 0);
+    assert.deepEqual(logs.at(-1), ["auth_proxy", { id: trace, action: "request-otp",
+      reason, status: code, upstreamStatus: upstream, durationMs }]);
+  }
+  assert.equal(new Set(logs.map(([, entry]) => entry.id)).size, 8);
+});
+
+test("proxy distinguishes missing settings and IP without logging input", async t => {
+  const logs = [];
+  t.mock.method(console, "log", (...args) => logs.push(args));
+  const mock = t.mock.method(globalThis, "fetch", () => assert.fail());
+  for (const [reason, config] of [
+    ["missing_web_origin", { AUTH_WEB_ORIGIN: "" }],
+    ["missing_proxy_secret", { AUTH_PROXY_SECRET: "" }],
+    ["missing_api_origin", { AUTH_API_ORIGIN: "" }],
+    ["invalid_api_origin", { AUTH_API_ORIGIN: "https://private.invalid/path" }],
+    ["missing_client_ip", {}],
+  ]) {
+    const request = new Request(env.AUTH_WEB_ORIGIN, { method: "POST", body: "private",
+      headers: { origin: env.AUTH_WEB_ORIGIN, "content-type": "application/json",
+        "cf-connecting-ip": reason === "missing_client_ip" ? "" : "192.0.2.3" } });
+    const result = await onRequest({ request, params: { action: "request-otp" }, env: { ...env, ...config } });
+    assert.equal(result.status, reason === "missing_web_origin" ? 403 : 503);
+    assert.equal(logs.at(-1)[1].reason, reason);
+  }
+  assert.equal(mock.mock.callCount(), 0);
+  assert.doesNotMatch(JSON.stringify(logs), /private|test-only|192\.0\.2\.3/);
+});

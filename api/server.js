@@ -373,6 +373,11 @@ app.use("/api/auth", (req, res, next) => {
       return res.status(403).json({ error: "Use the authorized sign-in endpoint." });
     }
     req.otpClientIp = ip;
+    // Only correlate requests authenticated by the Pages proxy.
+    const id = req.get("x-trimtime-trace");
+    if (/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id || "")) {
+      console.log("auth_proxy_received", { id });
+    }
   }
   next();
 });
