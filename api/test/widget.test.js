@@ -158,6 +158,10 @@ test("verification 401s log only fixed reasons and preserve the public error", a
     ["provider_token_invalid", { type: "error", message: "  invalid access token. " }],
     ["provider_token_missing", { type: "error", message: "Access Token Field is Required" }],
     ["provider_already_verified", { type: "error", message: "Token has been already verified!" }],
+    ["provider_auth_rejected", { type: "error", message: "AuthenticationFailure" }],
+    ["provider_auth_rejected", { type: "error", message: "Authentication Failure - Invalid Auth Value" }],
+    ["provider_auth_rejected", { type: "error", message: "Invalid authkey" }],
+    ["provider_rejected", { type: "error", message: "AuthenticationFailure: private" }],
     ["provider_rejected", { type: "error", message: "Invalid Access Token: private" }],
     ["provider_rejected", { type: "error", message: "private Access Token Field is Required" }],
     ["provider_rejected", { type: "error", message: ["Invalid Access Token"] }],
@@ -183,6 +187,27 @@ test("verification 401s log only fixed reasons and preserve the public error", a
     assert.equal(calls, body === undefined ? 0 : 1);
     assert.equal(log.mock.callCount(), before + 1);
     assert.deepEqual(log.mock.calls[before].arguments, ["MSG91 widget", { action: "verifyAccessToken", reason }]);
+  }
+});
+
+test("widget token exchange matches the dashboard server-side contract", async () => {
+  const token = "fixture.payload.signature";
+  const key = "fixture-private-key";
+  for (const [identifier, verified] of [["+916000000081", "916000000081"], ["customer@example.invalid", "customer@example.invalid"]]) {
+    let calls = 0;
+    const result = await verifyWidgetIdentity(token, identifier, " " + key + " ", async (url, options) => {
+      calls++;
+      assert.equal(url, "https://control.msg91.com/api/v5/widget/verifyAccessToken");
+      assert.equal(options.method, "POST");
+      assert.equal(options.redirect, "error");
+      assert.equal(options.headers["content-type"], "application/json");
+      assert.equal(options.headers.authkey, undefined);
+      assert.deepEqual(JSON.parse(options.body), { authkey: key, "access-token": token });
+      assert.ok(options.signal instanceof AbortSignal);
+      return Response.json({ type: "success", message: verified });
+    });
+    assert.equal(result.message, verified);
+    assert.equal(calls, 1);
   }
 });
 

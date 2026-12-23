@@ -12,10 +12,11 @@ export async function verifyWidgetIdentity(token, identifier, authKey, transport
       !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(token)) throw invalid("invalid_token_format");
   let result;
   try {
-    const response = await transport("https://api.msg91.com/api/v5/widget/verifyAccessToken", {
+    // Match the OTP Widget dashboard’s server-side integration contract.
+    const response = await transport("https://control.msg91.com/api/v5/widget/verifyAccessToken", {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(6000),
-      headers: { authkey: authKey, "content-type": "application/json" },
-      body: JSON.stringify({ "access-token": token }),
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ authkey: authKey.trim(), "access-token": token }),
     });
     if (!response.ok) throw new Error();
     result = await response.json();
@@ -25,6 +26,9 @@ export async function verifyWidgetIdentity(token, identifier, authKey, transport
   if (result?.type === "error") {
     // Match whole labels only. Unknown messages can contain private data.
     const message = typeof result.message === "string" ? result.message.trim() : "";
+    if (/^(?:authentication\s*failure(?:\s*-\s*(?:invalid auth value|authkey header missing))?|invalid authkey)[.!]?$/i.test(message)) {
+      throw invalid("provider_auth_rejected");
+    }
     if (/^invalid access token[.!]?$/i.test(message)) throw invalid("provider_token_invalid");
     if (/^access token field is required[.!]?$/i.test(message)) throw invalid("provider_token_missing");
     if (/^(?:access )?token (?:is |has been )?already verified[.!]?$/i.test(message)) {

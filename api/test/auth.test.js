@@ -226,8 +226,8 @@ test("Widget verifies identity server-side, consumes once and preserves accounts
     let calls = 0;
     const { auth } = widgetFixture(pool, async (endpoint, options) => {
       calls++;
-      assert.equal(endpoint, "https://api.msg91.com/api/v5/widget/verifyAccessToken");
-      assert.equal(options.headers.authkey, "fixture");
+      assert.equal(endpoint, "https://control.msg91.com/api/v5/widget/verifyAccessToken");
+      assert.equal(JSON.parse(options.body).authkey, "fixture");
       assert.equal(options.redirect, "error");
       assert.ok(JSON.parse(options.body)["access-token"]);
       if (!identity) throw new Error("private provider failure");
@@ -456,8 +456,8 @@ test("Browser exchange requires verified identity, expiry and atomic proof redem
       const { auth } = fixture({ pool, provider: "msg91-widget",
         fetchImplementation: async (endpoint, options) => {
           calls++;
-          assert.equal(endpoint, "https://api.msg91.com/api/v5/widget/verifyAccessToken");
-          assert.equal(options.headers.authkey, "fixture");
+          assert.equal(endpoint, "https://control.msg91.com/api/v5/widget/verifyAccessToken");
+          assert.equal(JSON.parse(options.body).authkey, "fixture");
           assert.ok(JSON.parse(options.body)["access-token"]);
           return Response.json({ type: "success", message: identity });
         } });
