@@ -23,9 +23,14 @@ export async function verifyWidgetIdentity(token, identifier, authKey, transport
     throw new AuthError("Verification service unavailable. Please try again later.", 503);
   }
   if (result?.type === "error") {
-    const alreadyVerified = typeof result.message === "string" &&
-      /^(?:access )?token (?:is |has been )?already verified[.!]?$/i.test(result.message.trim());
-    throw invalid(alreadyVerified ? "provider_already_verified" : "provider_rejected");
+    // Match whole labels only. Unknown messages can contain private data.
+    const message = typeof result.message === "string" ? result.message.trim() : "";
+    if (/^invalid access token[.!]?$/i.test(message)) throw invalid("provider_token_invalid");
+    if (/^access token field is required[.!]?$/i.test(message)) throw invalid("provider_token_missing");
+    if (/^(?:access )?token (?:is |has been )?already verified[.!]?$/i.test(message)) {
+      throw invalid("provider_already_verified");
+    }
+    throw invalid("provider_rejected");
   }
   if (result?.type !== "success" || typeof result.message !== "string") {
     throw invalid("unexpected_response_shape");

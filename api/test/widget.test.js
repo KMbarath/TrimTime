@@ -154,6 +154,14 @@ test("verification 401s log only fixed reasons and preserve the public error", a
   const phone = "+916000000081", email = "private@example.invalid";
   for (const [reason, body, identifier = phone] of [
     ["invalid_token_format", undefined],
+    ["provider_token_invalid", { type: "error", message: "Invalid Access Token" }],
+    ["provider_token_invalid", { type: "error", message: "  invalid access token. " }],
+    ["provider_token_missing", { type: "error", message: "Access Token Field is Required" }],
+    ["provider_already_verified", { type: "error", message: "Token has been already verified!" }],
+    ["provider_rejected", { type: "error", message: "Invalid Access Token: private" }],
+    ["provider_rejected", { type: "error", message: "private Access Token Field is Required" }],
+    ["provider_rejected", { type: "error", message: ["Invalid Access Token"] }],
+    ["provider_rejected", { type: "error" }],
     ["provider_rejected", { type: "error", message: "private", details: email }],
     ["provider_already_verified", { type: "error", message: "Access Token Already Verified" }],
     ["provider_rejected", { type: "error", message: "Token already verified: private" }],
