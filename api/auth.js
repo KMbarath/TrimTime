@@ -1,5 +1,5 @@
 import { normalizeEmail, emailLogin, attachMobile } from "./email-login.js";
-import { checkWidgetClient, dispatchWidget, redeemWidget, WIDGET_ID } from "./widget.js";
+import { checkWidgetClient, dispatchWidget, redeemWidget, verifyWidgetIdentity, WIDGET_ID } from "./widget.js";
 import crypto from "node:crypto";
 import { AuthError } from "./errors.js";
 import { createOtpProvider } from "./otp-providers.js";
@@ -93,7 +93,7 @@ function userView(user) {
 export function createAuthService({
   pool, readJson, mutateJson, writeJson, secret, devAuth, production,
   otpDeliveryUrl, otpDeliveryToken, environment, stagingTestPhone,
-  provider, authKey, templateId, fetchImplementation, dailyLimit = 500,
+  provider, authKey, templateId, fetchImplementation, dailyLimit = 500, browserWidget = true,
 }) {
   if (!secret) throw new Error("AUTH_TOKEN_SECRET is required");
 
@@ -175,7 +175,11 @@ export function createAuthService({
   }
 
   async function requestOtp(rawPhone, ip, requestId, actor, widgetClient) {
-    if (widget) checkWidgetClient(widgetClient);
+    const browser = widget && browserWidget;
+    if (widget && browser !== (widgetClient?.browserSdk === true)) {
+      throw new AuthError("Widget verification is unavailable.", 503);
+    }
+    if (widget && !browser) checkWidgetClient(widgetClient);
     const { phone, email } = challengeIdentity(rawPhone, actor);
     const code = widget ? null : String(crypto.randomInt(100000, 1000000));
     if (requestId != null && (typeof requestId !== "string" ||
@@ -243,6 +247,14 @@ export function createAuthService({
     let deliveryResult;
     try {
       if (widget) {
+        if (browser) {
+          const exchangeKey = crypto.randomBytes(32).toString("hex");
+          const saved = await pool.query(
+            "UPDATE otp_verifications SET otp_hash=$2 WHERE id=$1 AND consumed_at IS NULL AND expires_at>clock_timestamp()",
+            [otpId, "sdk:" + otpDigest(phone, JSON.stringify([actor?.id, actor?.sessionId, otpId, exchangeKey]))]);
+          if (!saved.rowCount) throw new AuthError("Request expired. Please try again.", 409);
+          return { widgetId: WIDGET_ID, challengeId: otpId, exchangeKey, resendAfterSeconds: RESEND_SECONDS };
+        }
         // A new reservation always means a new provider request. Never extend an
         // old reqId with retryOtp. Bind the response to this reservation only.
         const reqId = await dispatchWidget(email || phone, widgetClient, fetchImplementation);
@@ -278,8 +290,34 @@ export function createAuthService({
     const name = registration.mode === "signup" && typeof registration.displayName === "string" ? registration.displayName.trim() : null;
     if (registration.mode === "signup" && (!name || name.length > 80)) throw new AuthError("Enter your full name.", 400);
     const code = typeof rawCode === "string" || typeof rawCode === "number" ? String(rawCode) : "";
-    let proof;
-    if (widget) {
+    let proof, proofExpires;
+    if (widget && browserWidget) {
+      const { challengeId, widgetToken, exchangeKey } = registration;
+      const denied = () => new AuthError("Invalid or expired verification.", 401);
+      if (registration.reqId !== undefined || registration.code !== undefined ||
+          typeof exchangeKey !== "string" || !/^[a-f0-9]{64}$/.test(exchangeKey) ||
+          typeof challengeId !== "string" || !/^[a-f0-9-]{36}$/.test(challengeId)) throw denied();
+      // Bind the local exchange to this contact, caller and reservation.
+      // MSG91 attests the contact only. It does not sign this local key.
+      const digest = otpDigest(phone, JSON.stringify([actor?.id, actor?.sessionId, challengeId, exchangeKey]));
+      const attempt = await pool.query(
+        `UPDATE otp_verifications SET attempts=attempts+1
+         WHERE id::text=$1 AND phone=$2 AND consumed_at IS NULL AND otp_hash=$3
+           AND expires_at>clock_timestamp() AND attempts<$4 RETURNING id`,
+        [challengeId, phone, "sdk:" + digest, OTP_ATTEMPT_LIMIT]);
+      if (!attempt.rowCount) throw denied();
+      await verifyWidgetIdentity(widgetToken, email || phone, authKey, fetchImplementation);
+      // A verified JWT must also carry a usable, unexpired standard expiration.
+      // Never derive the account, role or challenge from decoded claims.
+      try {
+        const claims = JSON.parse(Buffer.from(widgetToken.split(".")[1], "base64url").toString());
+        if (!Number.isSafeInteger(claims.exp) || claims.exp <= nowSeconds()) throw denied();
+        if (claims.iat !== undefined && (!Number.isSafeInteger(claims.iat) ||
+            claims.iat > nowSeconds() + 30 || claims.iat + OTP_SECONDS <= nowSeconds())) throw denied();
+        proofExpires = Math.min(claims.exp, (claims.iat ?? nowSeconds()) + OTP_SECONDS);
+      } catch { throw denied(); }
+      proof = refreshHash(widgetToken);
+    } else if (widget) {
       const { challengeId, tokenAuth } = registration;
       if (registration.widgetToken !== undefined || registration.reqId !== undefined ||
           typeof tokenAuth !== "string" || !/^[!-~]{1,4096}$/.test(tokenAuth) || !/^\d{6}$/.test(code)) {
@@ -333,6 +371,7 @@ export function createAuthService({
             // Keep a one-way redemption receipt across challenges, sessions and API instances.
             await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [proof]);
             const used = await client.query("SELECT 1 FROM otp_verifications WHERE split_part(otp_hash, ':', 1)=$1 LIMIT 1", [proof]);
+            if (proofExpires && (proofExpires <= nowSeconds() || new Date(record.expires_at).getTime() <= Date.now())) throw new AuthError("Verification expired.", 401);
             if (used.rowCount) throw new AuthError("Verification already used.", 401);
             await client.query("UPDATE otp_verifications SET otp_hash=$2 || ':' || split_part(otp_hash, ':', 2) WHERE id=$1", [record.id, proof]);
           }

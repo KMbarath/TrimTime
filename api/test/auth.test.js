@@ -188,7 +188,7 @@ const widgetClient = { tokenAuth: "fixture", captcha: "fixture" };
 const testCode = "012345";
 function widgetFixture(pool, identityResponse) {
   const issued = new Map();
-  const { auth } = fixture({ pool, provider: "msg91-widget",
+  const { auth } = fixture({ pool, provider: "msg91-widget", browserWidget: false,
     fetchImplementation: async (url, options) => {
     const body = JSON.parse(options.body);
     if (url.endsWith("/sendOtp")) {
@@ -392,7 +392,7 @@ test("Widget rejects missing CAPTCHA, repeated provider IDs and repeated server-
     t.after(() => pool.end());
     const phone = number(97);
     let sends = 0;
-    const { auth } = fixture({ pool, provider: "msg91-widget", fetchImplementation: async endpoint => {
+    const { auth } = fixture({ pool, provider: "msg91-widget", browserWidget: false, fetchImplementation: async endpoint => {
       if (endpoint.endsWith("/sendOtp")) {
         sends++;
         return Response.json({ type: "success", message: sends === 3 ? "request-new" : "request-first" });
@@ -440,3 +440,53 @@ for (const channel of ["mobile", "email"]) {
       assert.equal((await pool.query("SELECT 1 FROM customer_profiles WHERE user_id=$1", [id])).rowCount, 1);
     });
 }
+
+test("Widget defaults to browser dispatch and refuses the old forwarded transport", async () => {
+  const { auth } = fixture({ provider: "msg91-widget", pool: {} });
+  await assert.rejects(auth.requestOtp(number(92), "sdk", undefined, undefined, widgetClient), status(503));
+});
+
+test("Browser exchange requires verified identity, expiry and atomic proof redemption",
+  { skip: !url && "Disposable database required" }, async t => {
+    assertDisposableTestDatabase(url);
+    const pool = new pg.Pool({ connectionString: url });
+    t.after(() => pool.end());
+    for (const contact of [number(92), "sdk@example.invalid"]) {
+      let calls = 0, identity = "wrong@example.invalid";
+      const { auth } = fixture({ pool, provider: "msg91-widget",
+        fetchImplementation: async (endpoint, options) => {
+          calls++;
+          assert.equal(endpoint, "https://api.msg91.com/api/v5/widget/verifyAccessToken");
+          assert.equal(options.headers.authkey, "fixture");
+          assert.ok(JSON.parse(options.body)["access-token"]);
+          return Response.json({ type: "success", message: identity });
+        } });
+      const reserve = () => auth.requestOtp(contact, "sdk", undefined, undefined, { browserSdk: true });
+      let challenge = await reserve();
+      assert.equal(calls, 0);
+      await assert.rejects(reserve(), status(429));
+      const now = Math.floor(Date.now()/1000);
+      const token = claims => "test." + Buffer.from(JSON.stringify(claims)).toString("base64url") + "." + crypto.randomUUID();
+      const widgetToken = token({ exp: now + 300 });
+      const verify = extra => auth.verifyOtp(contact, null, { ...challenge,
+        widgetToken, role: "owner", mode: "signin", ...extra });
+      await assert.rejects(verify({ reqId: "supplied" }), status(401));
+      await assert.rejects(verify({ exchangeKey: "0".repeat(64) }), status(401));
+      assert.equal(calls, 0);
+      await assert.rejects(verify(), status(401));
+      identity = contact.replace(/^\+/, "");
+      await assert.rejects(verify({widgetToken: token({exp:now-1})}), status(401));
+      await assert.rejects(verify({widgetToken: token({})}), status(401));
+      const outcomes = await Promise.allSettled([verify(), verify()]);
+      assert.equal(outcomes.filter(o => o.status === "fulfilled").length, 1);
+      const session = outcomes.find(o => o.status === "fulfilled").value;
+      assert.equal(session.user.role, "customer");
+      assert.equal((await auth.refresh(session.refreshToken)).user.id, session.user.id);
+      await pool.query("UPDATE otp_verifications SET created_at=now()-interval '1 minute' WHERE id=$1", [challenge.challengeId]);
+      challenge = await reserve();
+      await assert.rejects(verify(), status(401));
+      const again = await verify({ widgetToken: token({ exp: now+300, iat: now }) });
+      assert.equal(again.user.id, session.user.id);
+      assert.equal(again.created, false);
+    }
+  });

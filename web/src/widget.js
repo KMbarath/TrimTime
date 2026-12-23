@@ -23,7 +23,7 @@ export function validateWidgetSettings(settings) {
   }
 }
 
-export async function openWidget(tokenAuth) {
+export async function openWidget(tokenAuth, reservation) {
   const widgetId = "366c7667786e363734323731";
   if (!tokenAuth?.trim()) throw new Error(unavailable);
   for (const source of sources) {
@@ -59,7 +59,9 @@ export async function openWidget(tokenAuth) {
     try {
       let failed = false;
       // Supplying identifier here can auto-send. Only sendOtp receives the identifier.
-      sdk.initSendOTP({ widgetId, tokenAuth, exposeMethods: true, identifier: null, captchaRenderId: "trimtime-captcha",
+      if (reservation && reservation.widgetId !== widgetId) throw new Error();
+      sdk.initSendOTP({ widgetId, tokenAuth,
+        exposeMethods: true, identifier: null, captchaRenderId: "trimtime-captcha",
         success() {}, failure() { failed = true; } });
       for (let i = 0; i < 200 && !failed && !sdk.getWidgetData?.(); i++) {
         await new Promise(resolve => setTimeout(resolve, 50));
@@ -69,10 +71,7 @@ export async function openWidget(tokenAuth) {
       validateWidgetSettings(settings);
       if (!settings.captchaValidations || settings.widgetMeta?.captcha_type !== 1) throw new Error();
       await showCaptcha(frame, sdk, () => failed);
-      const captcha = sdk.hcaptcha?.getResponse?.();
-      if (!captcha) throw new Error();
-      frame.remove();
-      return { captcha, tokenAuth };
+      return browserSession(sdk, frame);
     } catch {
       frame.remove();
       throw new Error(unavailable);
@@ -105,4 +104,45 @@ async function showCaptcha(frame, sdk, failed) {
     frame.hidden = true;
     frame.className = "";
   }
+}
+
+// One SDK instance per reservation. A resend starts a fresh reservation and
+// CAPTCHA, never retryOtp on an older proof with a longer provider lifetime.
+export function browserSession(sdk, frame) {
+  let sent = false, busy = false;
+  const close = () => frame.remove();
+  async function invoke(method, value) {
+    if (busy || !frame.isConnected) throw new Error(unavailable);
+    busy = true;
+    try {
+      return await new Promise((resolve, reject) => {
+        const fail = () => reject(new Error(method === "verifyOtp"
+          ? "Verification failed. Check the code or request a new one." : unavailable));
+        const timer = setTimeout(() => { close(); fail(); }, 20000);
+        const done = callback => result => { clearTimeout(timer); callback(result); };
+        const failure = done(fail);
+        try {
+          Promise.resolve(sdk[method](value, done(resolve), failure)).catch(failure);
+        } catch { failure(); }
+      });
+    } finally { busy = false; }
+  }
+  return {
+    close,
+    async send(identifier) {
+      if (sent || !sdk.isCaptchaVerified?.()) throw new Error(unavailable);
+      sent = true;
+      const recipient = identifier.includes("@") ? identifier : identifier.replace(/^\+91/, "91");
+      const result = await invoke("sendOtp", recipient);
+      if (result?.type !== "success" || result.invisibleVerified) throw new Error(unavailable);
+    },
+    async verify(code) {
+      if (!sent || !/^\d{6}$/.test(code)) throw new Error(unavailable);
+      const result = await invoke("verifyOtp", code);
+      const token = result?.["access-token"] || result?.message;
+      if (result?.type !== "success" || typeof token !== "string") throw new Error(unavailable);
+      close();
+      return token;
+    }
+  };
 }

@@ -27,6 +27,8 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
   })();
   const submitting = useRef(false);
   const widget = useRef(null);
+  const sdkSession = useRef(null);
+  useEffect(() => () => sdkSession.current?.close(), []);
 
   const lastRequest = useRef(null);
   const identifier = byEmail ? loginEmail.trim().toLowerCase() : "+91" + phone;
@@ -61,6 +63,8 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
   }, []);
 
   function chooseMode(nextMode) {
+    sdkSession.current?.close();
+    sdkSession.current = null;
     widget.current = null;
     setMode(nextMode);
     setStage("details");
@@ -88,13 +92,26 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
     setDevelopmentCode("");
     try {
       const tokenAuth = import.meta.env.VITE_MSG91_WIDGET_TOKEN;
-      const security = tokenAuth ? await openWidget(tokenAuth) : {};
+      const browserSdk = Boolean(tokenAuth);
+      const security = browserSdk ? { browserSdk } : {};
       const result = await request(linking ? "/api/auth/request-mobile" : "/api/auth/request-otp", {
         method: "POST",
         body: JSON.stringify({ ...security, requestId: lastRequest.current.requestId,
           ...(byEmail ? { identifier } : { phone: number }) })
       });
-      widget.current = result.widgetId ? { challengeId: result.challengeId, tokenAuth } : null;
+      if (browserSdk) {
+        sdkSession.current?.close();
+        sdkSession.current = null;
+        widget.current = null;
+        lastRequest.current = null;
+        setResendSeconds(result.resendAfterSeconds || 30);
+        if (!result.exchangeKey || !result.challengeId) throw new Error("Verification unavailable.");
+        const session = await openWidget(tokenAuth, result);
+        try { await session.send(number); }
+        catch (error) { session.close(); throw error; }
+        sdkSession.current = session;
+        widget.current = { challengeId: result.challengeId, exchangeKey: result.exchangeKey };
+      } else widget.current = null;
       if (import.meta.env.DEV && result.developmentCode) setDevelopmentCode(result.developmentCode);
       setStage("verify");
       setCode("");
@@ -120,7 +137,9 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
     setError("");
     setMessage("");
     try {
-      const proof = { ...widget.current, code: code.trim() };
+      const proof = sdkSession.current
+        ? { ...widget.current, widgetToken: await sdkSession.current.verify(code.trim()) }
+        : { ...widget.current, code: code.trim() };
       const result = await request(linking ? "/api/auth/verify-mobile" : "/api/auth/verify-otp", {
         method: "POST",
         body: JSON.stringify({ ...(byEmail ? { identifier } : { phone: identifier }), ...proof, mode, displayName: name.trim() })

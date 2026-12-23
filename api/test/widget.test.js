@@ -129,3 +129,22 @@ test("Widget rejects conflicting top-level and nested request IDs", async t => {
     Response.json({ type: "success", requestId: "request-first", data: { reqId: "request-second" } })),
   { status: 503 });
 });
+
+test("browser SDK owns send and verification in one frame, with no automatic retries", async () => {
+  const { browserSession } = await import("../../web/src/widget.js");
+  for (const contact of ["+916000000081", "test@example.invalid"]) {
+    const frame = { isConnected: true, remove() { this.isConnected = false; } };
+    const calls = [];
+    const session = browserSession({
+      isCaptchaVerified: () => true,
+      sendOtp(value, ok) { calls.push(value); ok({ type: "success", message: "fixture-id" }); },
+      verifyOtp(code, ok) { calls.push("verify"); ok({ type: "success", message: "test.payload.signature" }); },
+    }, frame);
+    await session.send(contact);
+    assert.equal(frame.isConnected, true);
+    await assert.rejects(session.send(contact));
+    assert.equal(await session.verify("012345"), "test.payload.signature");
+    assert.deepEqual(calls, [contact.replace(/^\+/, ""), "verify"]);
+    assert.equal(frame.isConnected, false);
+  }
+});

@@ -21,12 +21,13 @@ export async function verifyWidgetIdentity(token, identifier, authKey, transport
   if (identifier.includes("@")) {
     if (result?.type !== "success" || typeof result.message !== "string" ||
         result.message.trim().toLowerCase() !== identifier) throw invalid();
-    return;
+    return result;
   }
   if (result?.type !== "success" || typeof result.message !== "string" ||
       !/^\+?91[6-9]\d{9}$/.test(result.message) || result.message.replace(/^\+/, "") !== identifier.slice(1)) {
     throw invalid();
   }
+  return result;
 }
 
 // The provider may echo contact details and credentials even on errors.
