@@ -3000,3 +3000,27 @@ button.profile-setting-row:active { transform: scale(.99); }
 .widget-captcha, .widget-cancel { position: fixed; z-index: 2147483646; left: 0; width: 100%; border: 0; background: white; }
 .widget-captcha { top: 0; height: 100%; padding: env(safe-area-inset-top,0px) 0 calc(56px + env(safe-area-inset-bottom,0px)); box-sizing: border-box; }
 .widget-cancel { bottom: env(safe-area-inset-bottom,0px); min-height: 56px; color: #6735d3; font-weight: 600; z-index: 2147483647; }
+
+.salon-wizard {width:100%;max-width:680px;margin-inline:auto;padding-bottom:calc(1rem + env(safe-area-inset-bottom));}
+.salon-wizard nav {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;padding:6px;border-radius:21px;background:#f2effb;}
+.salon-wizard nav button {border:0;border-radius:16px;min-height:44px;color:#266647;background:white;font:inherit;font-size:clamp(.77rem,3vw,1rem);font-weight:650;}
+.salon-wizard nav :disabled {opacity:1;color:#645e74;background:transparent;}
+.salon-wizard nav [aria-current] {color:white;background:#6639de;}
+.salon-wizard :is(h2,p,small,h3),.photo-manager {overflow-wrap:anywhere;}
+.salon-wizard h2 {scroll-margin-top:6rem;}
+.salon-wizard :is(input,select),.photo-manager select {min-height:46px;min-width:0;max-width:100%;font-size:16px;scroll-margin-block:6rem;}
+.salon-wizard .button {white-space:normal;min-height:46px;}
+.salon-wizard :is(.card,.field,nav,.owner-onboarding-map) {min-width:0;}
+.salon-wizard .owner-onboarding-map {height:260px;isolation:isolate;}
+.photo-manager fieldset {min-width:0;border:1px solid #e6e2f7;border-radius:20px;}
+.photo-manager img {width:100%;max-height:240px;object-fit:cover;border-radius:15px;}
+.photo-manager div {display:flex;flex-wrap:wrap;gap:8px;}
+.photo-manager label.button,.photo-manager button {position:relative;min-height:44px;height:auto;padding:10px 14px;border:0;border-radius:14px;color:#5631ac;background:#f3efff;font:inherit;cursor:pointer;}
+.photo-manager input[type=file] {position:absolute;inset:0;opacity:0;width:100%;cursor:pointer;}
+.photo-manager label:focus-within {outline:2px solid #6639de;}
+.photo-strip {display:flex;overflow-x:auto;scroll-snap-type:x mandatory;}
+.photo-strip>button {position:relative;flex:0 0 100%;scroll-snap-align:start;border:0;background:none;padding:0;}
+.photo-strip img {width:100%;height:100%;object-fit:cover;}
+.photo-strip small {position:absolute;right:16px;bottom:18px;color:white;background:#19162ccc;border-radius:15px;padding:6px 10px;}
+.photo-preview {background:#121225;width:100vw;height:100dvh;max-width:100vw;max-height:100dvh;padding:calc(12px + env(safe-area-inset-top)) 12px;border:none;}
+.photo-preview img {object-fit:contain;height:85%;}

@@ -67,6 +67,24 @@ export function validateRuntimeConfig(env = process.env) {
       throw new Error("AUTH_PROXY_SECRET must be an independent random base64url secret");
     }
   }
+  const flag = env.TRIMTIME_REAL_OTP ?? "true";
+  if (!["true", "false"].includes(flag)) throw new Error("Invalid TRIMTIME_REAL_OTP");
+  const isolated = flag === "false";
+  if (isolated) {
+    const url = new URL(env.DATABASE_URL);
+    const databaseName = url.pathname.split("/").filter(Boolean).at(-1) || "";
+    if (!developmentEnvironment || !postgresMode || devAuth || env.RENDER || env.RENDER_SERVICE_ID ||
+        env.MSG91_AUTH_KEY || env.OTP_PROVIDER || env.AUTH_PROXY_SECRET || env.AUTH_TOKEN_SECRET ||
+        url.hostname !== "127.0.0.1" || !/(?:^|[_-])test(?:$|[_-])/i.test(databaseName) || url.search || url.hash ||
+        !["postgres:", "postgresql:"].includes(url.protocol) ||
+        !allowedOrigins.length || allowedOrigins.some(origin => !/^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin)) ||
+        !/^\d{6}$/.test(env.TRIMTIME_TEST_OTP || "") || !env.TRIMTIME_TEST_SECRET || env.TRIMTIME_TEST_SECRET.length < 32) {
+      throw new Error("Test OTP requires isolated loopback PostgreSQL, local origins and dedicated test credentials");
+    }
+  } else if (env.TRIMTIME_TEST_OTP || env.TRIMTIME_TEST_SECRET || env.OTP_PROVIDER === "isolated-test" ||
+      (env.TRIMTIME_REAL_OTP === "true" && devAuth)) {
+    throw new Error("Conflicting OTP settings");
+  }
   const dailyLimit = Number(env.OTP_DAILY_LIMIT ?? 500);
   if (!Number.isSafeInteger(dailyLimit) || dailyLimit < 1) throw new Error("OTP_DAILY_LIMIT must be a positive integer");
 
@@ -74,7 +92,8 @@ export function validateRuntimeConfig(env = process.env) {
     developmentEnvironment,
     postgresMode,
     devAuth,
-    authSecret,
+    isolated,
+    authSecret: isolated ? crypto.createHmac("sha256", env.TRIMTIME_TEST_SECRET).update("trimtime-test-only").digest("hex") : authSecret,
     allowedOrigins,
     dailyLimit,
     databaseUrl: env.DATABASE_URL,

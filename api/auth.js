@@ -93,15 +93,24 @@ function userView(user) {
 export function createAuthService({
   pool, readJson, mutateJson, writeJson, secret, devAuth, production,
   otpDeliveryUrl, otpDeliveryToken, environment, stagingTestPhone,
-  provider, authKey, templateId, fetchImplementation, dailyLimit = 500, browserWidget = true,
+  provider, authKey, templateId, fetchImplementation, dailyLimit = 500, browserWidget = true, testCode,
 }) {
   if (!secret) throw new Error("AUTH_TOKEN_SECRET is required");
 
+  const isolated = provider === "isolated-test";
+  if (isolated && (production || !pool || devAuth || !/^\d{6}$/.test(testCode || ""))) throw new Error("Invalid isolated OTP configuration");
   const widget = provider === "msg91-widget";
   if (widget && (!pool || !authKey?.trim() || devAuth)) {
     throw new Error("Widget requires PostgreSQL, MSG91_AUTH_KEY and disabled development auth");
   }
-  const otpProvider = widget ? null : createOtpProvider({
+  const strict = (widget && browserWidget) || isolated;
+  function purpose(mode, actor) {
+    if (!strict) return "";
+    if (actor) return "link";
+    if (!["signin", "signup"].includes(mode)) throw new AuthError("Choose Sign In or Create Account.", 400);
+    return mode;
+  }
+  const otpProvider = widget || isolated ? null : createOtpProvider({
     developmentEnvironment: !production,
     devAuth,
     url: otpDeliveryUrl,
@@ -118,10 +127,10 @@ export function createAuthService({
   }
 
   function challengeIdentity(raw, actor) {
-    if (actor && (!widget || actor.role !== "customer" || actor.phone || !actor.sessionId)) {
+    if (actor && ((!widget && !isolated) || actor.role !== "customer" || actor.phone || !actor.sessionId)) {
       throw new AuthError("Mobile verification is unavailable for this account.", 403);
     }
-    if (widget && !actor && typeof raw === "string" && raw.includes("@")) {
+    if ((widget || isolated) && !actor && typeof raw === "string" && raw.includes("@")) {
       const email = normalizeEmail(raw);
       // The existing 32-character challenge key holds no clear-text email.
       return { email, phone: "e:" + hmac(secret, email).toString("base64url").slice(0, 30) };
@@ -180,8 +189,9 @@ export function createAuthService({
       throw new AuthError("Widget verification is unavailable.", 503);
     }
     if (widget && !browser) checkWidgetClient(widgetClient);
+    const intent = purpose(widgetClient?.mode, actor);
     const { phone, email } = challengeIdentity(rawPhone, actor);
-    const code = widget ? null : String(crypto.randomInt(100000, 1000000));
+    const code = widget ? null : isolated ? testCode : String(crypto.randomInt(100000, 1000000));
     if (requestId != null && (typeof requestId !== "string" ||
         !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(requestId))) {
       throw new AuthError("Invalid request ID", 400);
@@ -210,7 +220,7 @@ export function createAuthService({
         await client.query("UPDATE otp_verifications SET consumed_at=now() WHERE phone=$1 AND consumed_at IS NULL", [phone]);
         const inserted = await client.query(
           "INSERT INTO otp_verifications(id,phone,otp_hash,expires_at,ip_hash,created_at) VALUES($1,$2,$3,$4,$5,clock_timestamp()) ON CONFLICT(id) DO NOTHING",
-          [otpId, phone, otpDigest(phone, widget ? (actor ? actor.id + ":" + otpId : otpId) : code), new Date(Date.now() + OTP_SECONDS * 1000), ipHash],
+          [otpId, phone, otpDigest(phone, widget ? (actor ? actor.id + ":" + otpId : otpId) : isolated ? JSON.stringify([intent, actor?.id, actor?.sessionId, otpId, code]) : code), new Date(Date.now() + OTP_SECONDS * 1000), ipHash],
         );
         if (!inserted.rowCount) throw cooldown();
         await client.query("COMMIT");
@@ -244,6 +254,7 @@ export function createAuthService({
       });
     }
 
+    if (isolated) return { challengeId: otpId, resendAfterSeconds: RESEND_SECONDS };
     let deliveryResult;
     try {
       if (widget) {
@@ -251,7 +262,7 @@ export function createAuthService({
           const exchangeKey = crypto.randomBytes(32).toString("hex");
           const saved = await pool.query(
             "UPDATE otp_verifications SET otp_hash=$2 WHERE id=$1 AND consumed_at IS NULL AND expires_at>clock_timestamp()",
-            [otpId, "sdk:" + otpDigest(phone, JSON.stringify([actor?.id, actor?.sessionId, otpId, exchangeKey]))]);
+            [otpId, "sdk:" + otpDigest(phone, JSON.stringify([intent, actor?.id, actor?.sessionId, otpId, exchangeKey]))]);
           if (!saved.rowCount) throw new AuthError("Request expired. Please try again.", 409);
           return { widgetId: WIDGET_ID, challengeId: otpId, exchangeKey, resendAfterSeconds: RESEND_SECONDS };
         }
@@ -290,6 +301,7 @@ export function createAuthService({
     const name = registration.mode === "signup" && typeof registration.displayName === "string" ? registration.displayName.trim() : null;
     if (registration.mode === "signup" && (!name || name.length > 80)) throw new AuthError("Enter your full name.", 400);
     const code = typeof rawCode === "string" || typeof rawCode === "number" ? String(rawCode) : "";
+    const intent = purpose(registration.mode, actor);
     let proof, proofExpires;
     if (widget && browserWidget) {
       const { challengeId, widgetToken, exchangeKey } = registration;
@@ -299,7 +311,7 @@ export function createAuthService({
           typeof challengeId !== "string" || !/^[a-f0-9-]{36}$/.test(challengeId)) throw denied();
       // Bind the local exchange to this contact, caller and reservation.
       // MSG91 attests the contact only. It does not sign this local key.
-      const digest = otpDigest(phone, JSON.stringify([actor?.id, actor?.sessionId, challengeId, exchangeKey]));
+      const digest = otpDigest(phone, JSON.stringify([intent, actor?.id, actor?.sessionId, challengeId, exchangeKey]));
       const attempt = await pool.query(
         `UPDATE otp_verifications SET attempts=attempts+1
          WHERE id::text=$1 AND phone=$2 AND consumed_at IS NULL AND otp_hash=$3
@@ -344,7 +356,7 @@ export function createAuthService({
           [phone],
         );
         const record = otp.rows[0];
-        if (widget && (!record || record.id !== registration.challengeId)) {
+        if ((widget || isolated) && (!record || record.id !== registration.challengeId)) {
           throw new AuthError("Verification expired. Request a new code.", 401);
         }
         if (!record || new Date(record.expires_at).getTime() <= Date.now()) {
@@ -353,7 +365,7 @@ export function createAuthService({
         } else if (!widget && record.attempts >= OTP_ATTEMPT_LIMIT) {
           await client.query("UPDATE otp_verifications SET consumed_at=now() WHERE id=$1", [record.id]);
           outcome = { error: new AuthError("OTP attempt limit reached", 429) };
-        } else if (!widget && !safeEqual(otpDigest(phone, code), record.otp_hash)) {
+        } else if (!widget && !safeEqual(otpDigest(phone, isolated ? JSON.stringify([intent, actor?.id, actor?.sessionId, registration.challengeId, code]) : code), record.otp_hash)) {
           const attempts = record.attempts + 1;
           await client.query(
             "UPDATE otp_verifications SET attempts=$2::integer,consumed_at=CASE WHEN $2::integer >= 5 THEN now() ELSE consumed_at END WHERE id=$1",
@@ -375,7 +387,7 @@ export function createAuthService({
             ? [phone, phone.slice(1), phone.slice(3), "0" + phone.slice(3), "00" + phone.slice(1)]
             : [phone];
           if (email) {
-            outcome = await emailLogin(client, email, name, createPgSession);
+            outcome = await emailLogin(client, email, name, createPgSession, intent);
           } else if (actor) {
             outcome = await attachMobile(client, actor, phone, aliases);
           } else {
@@ -391,7 +403,8 @@ export function createAuthService({
               if (ambiguous.rowCount) outcome = { error: new AuthError("Please contact support to verify your account.", 409) };
             }
             let created = false;
-            if (!outcome && !result.rowCount && (widget || registration.mode !== "signin")) {
+            if (intent === "signin" && !result.rowCount) outcome ||= { error: new AuthError("No account found. Please create an account to continue.", 409) };
+            if (!outcome && !result.rowCount && (intent === "signup" || (!strict && (widget || registration.mode !== "signin")))) {
               result = await client.query(
                 "INSERT INTO users(id,phone,role,status) VALUES($1,$2,'customer','active') ON CONFLICT(phone) DO NOTHING RETURNING *",
                 [uuid(), phone],
@@ -405,6 +418,7 @@ export function createAuthService({
             }
             const user = result.rows[0];
             if (!user) outcome ||= { error: new AuthError("Number verified. Please sign up first.", 409) };
+            else if (intent === "signup" && !created) outcome = { error: new AuthError("An account already exists. Please sign in to continue.", 409) };
             else if (result.rowCount > 1) outcome = { error: new AuthError("Please contact support to verify your account.", 409) };
             else if (user.status !== "active") outcome = { error: new AuthError("Account is disabled", 403) };
             else outcome = { result: { ...await createPgSession(client, user), created } };

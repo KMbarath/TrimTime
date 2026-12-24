@@ -461,7 +461,8 @@ test("Browser exchange requires verified identity, expiry and atomic proof redem
           assert.ok(JSON.parse(options.body)["access-token"]);
           return Response.json({ type: "success", message: identity });
         } });
-      const reserve = () => auth.requestOtp(contact, "sdk", undefined, undefined, { browserSdk: true });
+      let mode = "signup";
+      const reserve = () => auth.requestOtp(contact, "sdk", undefined, undefined, { browserSdk: true, mode });
       let challenge = await reserve();
       assert.equal(calls, 0);
       await assert.rejects(reserve(), status(429));
@@ -469,7 +470,7 @@ test("Browser exchange requires verified identity, expiry and atomic proof redem
       const token = claims => "test." + Buffer.from(JSON.stringify(claims)).toString("base64url") + "." + crypto.randomUUID();
       const widgetToken = token({}); // actual MSG91 tokens can omit exp and iat
       const verify = extra => auth.verifyOtp(contact, null, { ...challenge,
-        widgetToken, role: "owner", mode: "signin", ...extra });
+        widgetToken, role: "owner", mode, displayName: "Test", ...extra });
       await assert.rejects(verify({ reqId: "supplied" }), status(401));
       await assert.rejects(verify({ exchangeKey: "0".repeat(64) }), status(401));
       assert.equal(calls, 0);
@@ -483,6 +484,7 @@ test("Browser exchange requires verified identity, expiry and atomic proof redem
       assert.equal(session.user.role, "customer");
       assert.equal((await auth.refresh(session.refreshToken)).user.id, session.user.id);
       await pool.query("UPDATE otp_verifications SET created_at=now()-interval '1 minute' WHERE id=$1", [challenge.challengeId]);
+      mode = "signin";
       challenge = await reserve();
       await assert.rejects(verify(), status(401));
       const again = await verify({ widgetToken: token({ exp: now+300, iat: now }) });
@@ -490,3 +492,59 @@ test("Browser exchange requires verified identity, expiry and atomic proof redem
       assert.equal(again.created, false);
     }
   });
+
+test("isolated OTP mode fails closed for unsafe configuration", async () => {
+  const { validateRuntimeConfig } = await import("../config.js");
+  const env = { NODE_ENV:"development", TRIMTIME_STORAGE:"postgres", TRIMTIME_REAL_OTP:"false",
+    DATABASE_URL:"postgres://127.0.0.1/trimtime_auth_photo_test", TRIMTIME_TEST_SECRET:crypto.randomUUID(), TRIMTIME_TEST_OTP:"123456" };
+  assert.equal(validateRuntimeConfig(env).isolated,true);
+  assert.equal(validateRuntimeConfig({NODE_ENV:"test"}).isolated,false);
+  for(const bad of [{NODE_ENV:"staging"},{RENDER:"true"},{TRIMTIME_DEV_AUTH:"true"},
+    {DATABASE_URL:"postgres://example.invalid/trimtime_auth_photo_test"},{DATABASE_URL:"postgres://127.0.0.1/live"},
+    {DATABASE_URL:"postgres://127.0.0.1/contest"},
+    {DATABASE_URL:env.DATABASE_URL+"?host=example.invalid"},{CORS_ORIGINS:"https://example.invalid"},
+    {TRIMTIME_TEST_OTP:"abc"},{TRIMTIME_REAL_OTP:"other"},{TRIMTIME_REAL_OTP:"true"}]){
+    assert.throws(()=>validateRuntimeConfig({...env,...bad}));
+  }
+});
+
+test("isolated OTP enforces account intent and requires fresh challenges", {skip:!url}, async t=>{
+  assertDisposableTestDatabase(url);
+  const pool=new pg.Pool({connectionString:url});
+  const contacts=[number(crypto.randomInt(100000000,1000000000)),`isolated-${crypto.randomUUID()}@example.invalid`];
+  const challengeIds=new Set();
+  t.after(async()=>{
+    for(const contact of contacts){
+      await pool.query(contact.includes("@")
+        ?"DELETE FROM users WHERE email=$1"
+        :"DELETE FROM users WHERE phone=$1",[contact]);
+    }
+    await pool.query("DELETE FROM otp_verifications WHERE id=ANY($1::uuid[])",[[...challengeIds]]);
+    await pool.end();
+  });
+  const {auth}=fixture({pool,production:false,provider:"isolated-test",testCode:"123456",fetchImplementation:()=>assert.fail()});
+  for(const contact of contacts){
+    let challenge;
+    async function start(mode){
+      if(challenge) await pool.query("UPDATE otp_verifications SET created_at=now()-interval '1 hour' WHERE id=$1",[challenge.challengeId]);
+      challenge=await auth.requestOtp(contact,"local",undefined,undefined,{mode});
+      challengeIds.add(challenge.challengeId);
+    }
+    const finish=(mode,code="123456")=>auth.verifyOtp(contact,code,{...challenge,displayName:"Fixture",mode,role:"super_admin"});
+    await start("signin");
+    await assert.rejects(finish("signup"),status(401));
+    await assert.rejects(finish("signin"),status(409));
+    await start("signup");
+    await assert.rejects(finish("signup","000000"),status(401));
+    const session=await finish("signup");
+    assert.equal(session.user.role,"customer");
+    await assert.rejects(finish("signup"),status(401));
+    await start("signup");
+    await assert.rejects(finish("signup"),status(409));
+    await start("signin");
+    assert.equal((await finish("signin")).user.id,session.user.id);
+    await start("signin");
+    await pool.query("UPDATE otp_verifications SET expires_at=now() WHERE id=$1",[challenge.challengeId]);
+    await assert.rejects(finish("signin"));
+  }
+});

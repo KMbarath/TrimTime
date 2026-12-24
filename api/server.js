@@ -32,6 +32,7 @@ import {
   audit,
 } from "./scheduling.js";
 
+import { cleanup, privateBucket, photoRoutes } from "./photos.js";
 const app = express();
 app.use(express.json({ limit: "1mb" }));
 
@@ -227,13 +228,17 @@ function normalizeOwnerApplication(input) {
   const businessPhone = String(input.businessPhone || "").trim();
   const businessEmail = String(input.businessEmail || "").trim();
   const contactName = String(input.contactName || "").trim();
-  assert(salonName.length >= 2 && category && address && city,
-    "Salon name, category, address and city are required", 400);
-  assert(!businessPhone || /^\+?[1-9]\d{7,14}$/.test(businessPhone),
+  assert(salonName.length >= 2 && salonName.length <= 120
+      && ["Unisex salon", "Men's salon", "Women's salon", "Barber shop"].includes(category)
+      && contactName.length >= 1 && contactName.length <= 80
+      && address.length >= 1 && address.length <= 500
+      && city.length >= 1 && city.length <= 120,
+    "Salon name, category, contact name, address and city are required", 400);
+  assert(/^\+?[1-9]\d{7,14}$/.test(businessPhone),
     "Business phone is invalid", 400);
-  assert(!businessEmail || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(businessEmail),
+  assert(!businessEmail || (businessEmail.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(businessEmail)),
     "Business email is invalid", 400);
-  assert(!pinCode || /^\d{6}$/.test(pinCode), "PIN code must contain six digits", 400);
+  assert(/^\d{6}$/.test(pinCode), "PIN code must contain six digits", 400);
   const coordinates = validateCoordinates(input.latitude, input.longitude);
   assert(coordinates, "A valid map location is required", 400);
   const photoUrls = Array.isArray(input.photoUrls) ? input.photoUrls : [];
@@ -333,7 +338,8 @@ const authService = createAuthService({
   devAuth,
   production: !developmentEnvironment,
   environment: process.env.NODE_ENV,
-  provider: process.env.OTP_PROVIDER,
+  provider: runtimeConfig.isolated ? "isolated-test" : process.env.OTP_PROVIDER,
+  testCode: runtimeConfig.isolated ? process.env.TRIMTIME_TEST_OTP : undefined,
   dailyLimit: runtimeConfig.dailyLimit,
   ...(smsEnabled && {
     authKey: process.env.MSG91_AUTH_KEY,
@@ -384,6 +390,7 @@ app.use("/api/auth", (req, res, next) => {
 
 function isPublicRequest(req) {
   const routePath = req.originalUrl.split("?")[0];
+  if (req.method === "GET" && /^\/api\/photos\/[a-f0-9-]{36}$/i.test(routePath)) return true;
   if (req.method === "GET" && routePath === "/api/health") return true;
   if (req.method === "GET" && routePath === "/api/discovery") return true;
   if (req.method === "GET" && routePath === "/api/availability") return true;
@@ -396,6 +403,10 @@ function isPublicRequest(req) {
 }
 
 app.use("/api", async (req, res, next) => {
+  if (runtimeConfig.isolated && (!["localhost", "127.0.0.1"].includes(req.hostname) ||
+      req.headers["x-forwarded-for"] || (req.method !== "GET" && !allowedOrigins.includes(req.get("origin"))))) {
+    return res.sendStatus(403);
+  }
   if (isPublicRequest(req)) return next();
   const authorization = req.get("authorization") || "";
   const match = /^Bearer ([A-Za-z0-9._~-]+)$/.exec(authorization);
@@ -409,6 +420,16 @@ app.use("/api", async (req, res, next) => {
     return res.status(status).json({ error: status >= 500 ? "Internal server error" : error.message });
   }
 });
+
+if (postgresMode) {
+  const store = runtimeConfig.isolated ? null : privateBucket(process.env);
+  photoRoutes(app, pgRepositories.pool, get, store, process.env);
+  if (store) {
+    const sweep = () => cleanup(pgRepositories.pool,store).catch(() => console.warn("Photo cleanup pending"));
+    setInterval(sweep, 300000).unref();
+    sweep();
+  }
+}
 
 function refreshCookie(value, expiresAt) {
   const maxAge = Math.max(0, Math.floor((expiresAt.getTime() - Date.now()) / 1000));
@@ -426,7 +447,7 @@ function requestRefreshToken(req) {
   return cookie?.slice("trimtime_refresh=".length);
 }
 
-app.get("/api/health", (_req, res) => res.json({ status: "ok", storage: postgresMode ? "postgres" : "json" }));
+app.get("/api/health", (_req, res) => res.json({ ...(runtimeConfig.isolated && { testOtp: true }), status: "ok", storage: postgresMode ? "postgres" : "json" }));
 app.get("/api/service-categories", get(async (_req, res) => {
   if (postgresMode) {
     return res.json(apiRows((await pgRepositories.pool.query("SELECT * FROM service_categories ORDER BY name")).rows));
@@ -738,7 +759,7 @@ app.patch("/api/me/profile", get(async (req, res) => {
     const email = req.body.email?.trim().toLowerCase() || null;
     assert(!email || (email.length <= 320 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)),
       "email must be a valid email address", 400);
-    if (postgresMode && process.env.OTP_PROVIDER === "msg91-widget") {
+    if (postgresMode && (runtimeConfig.isolated || process.env.OTP_PROVIDER === "msg91-widget")) {
       const identity = await pgRepositories.pool.query(
         "SELECT user_id,email FROM verified_email_logins WHERE user_id=$1 OR email=$2", [req.auth.id, email]);
       assert(identity.rows.every(row => row.user_id === req.auth.id && row.email === email),
@@ -2914,5 +2935,5 @@ export { app };
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const port = process.env.PORT || 3001;
-  app.listen(port, () => console.log(`TrimTime API listening on ${port}`));
+  app.listen(port, runtimeConfig.isolated ? "127.0.0.1" : undefined, () => console.log(`TrimTime API listening on ${port}`));
 }

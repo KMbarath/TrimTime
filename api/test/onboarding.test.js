@@ -67,6 +67,15 @@ test("owner application is customer-submitted and only super-admin approval crea
     longitude: 77.59,
     photoUrls: ["https://example.test/salon.jpg"],
   };
+  const missingBusinessPhone = await api("POST", "/api/onboarding/applications",
+    { ...application, businessPhone: "" }, customer.body.token);
+  assert.equal(missingBusinessPhone.status, 400);
+  const missingContact = await api("POST", "/api/onboarding/applications",
+    { ...application, contactName: "" }, customer.body.token);
+  assert.equal(missingContact.status, 400);
+  const invalidCoordinates = await api("POST", "/api/onboarding/applications",
+    { ...application, latitude: 91 }, customer.body.token);
+  assert.equal(invalidCoordinates.status, 400);
   const submitted = await api("POST", "/api/onboarding/applications", application, customer.body.token);
   assert.equal(submitted.status, 201);
   assert.equal(submitted.body.status, "pending");

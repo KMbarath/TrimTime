@@ -1,3 +1,5 @@
+import { PhotoManager, photoUrl, Cover } from "./Photos.jsx";
+import SalonWizard from "./SalonWizard.jsx";
 import SignIn from "./SignIn.jsx";
 import React, { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { API_BASE_URL, request } from "../api.js";
@@ -960,7 +962,7 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
     const selectedLocationLabel = locationQuery.trim()
       || (origin ? "Current location" : "Choose location");
     const safeImageUrl = (location) => {
-      return safeImageSource(location.imageUrl || location.coverImageUrl || location.photoUrl);
+      return photoUrl(location.photoIds?.[0]) || safeImageSource(location.imageUrl || location.coverImageUrl || location.photoUrl);
     };
 
     return (
@@ -1176,7 +1178,7 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
                     <Card className={`salon-card discovery-card ${selectedLocationId === key ? "selected-location" : ""}`} key={key} id={`location-${key}`}>
                       <div className={`customer-salon-image ${imageUrl ? "" : "without-photo"}`}>
                         {imageUrl
-                          ? <img src={imageUrl} alt="" loading="lazy" />
+                          ? <Cover src={imageUrl} />
                           : <span aria-hidden="true">{(location.name || "T").trim().slice(0, 1).toUpperCase()}</span>}
                         <button type="button" className={`customer-save-button ${isSaved ? "saved" : ""}`} aria-label={isSaved ? `Remove ${location.name} from Saved` : `Save ${location.name}`} aria-pressed={isSaved} disabled={busy} onClick={() => toggleSavedSalon(location.salonId)}>
                           <svg aria-hidden="true" viewBox="0 0 24 24" fill={isSaved ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M20.8 8.6c0 5.3-9.8 11-9.8 11S1.2 13.9 1.2 8.6A4.6 4.6 0 0 1 10 6.4a4.6 4.6 0 0 1 10.8 2.2Z" /></svg>
@@ -1331,7 +1333,7 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
           : savedCards.length ? (
             <div className="saved-salon-list">
               {savedCards.map(({ salon, location }) => {
-                const imageUrl = safeImageSource(location?.imageUrl || salon.imageUrl || salon.coverImageUrl);
+                const imageUrl = photoUrl(location?.photoIds?.[0]) || safeImageSource(location?.imageUrl || salon.imageUrl || salon.coverImageUrl);
                 const address = [location?.locality, location?.city, location?.pinCode].filter(Boolean).join(" · ")
                   || location?.address || salon.address || "Location details unavailable";
                 const prices = (location?.services || data.services.filter((service) =>
@@ -1348,7 +1350,7 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
                 return (
                   <Card className="saved-salon-card" key={salon.id}>
                     <div className={`saved-salon-photo${imageUrl ? "" : " without-photo"}`}>
-                      {imageUrl ? <img src={imageUrl} alt="" loading="lazy" />
+                      {imageUrl ? <Cover src={imageUrl} />
                         : <span aria-hidden="true">{(salon.name || "T").trim().slice(0, 1).toUpperCase()}</span>}
                     </div>
                     <div className="saved-salon-details">
@@ -1847,19 +1849,19 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
   }
 
   if (page === "onboarding") {
-    return <OwnerOnboardingScreen setPage={setPage} refresh={refresh} />;
+    return <OwnerOnboardingScreen user={user} setPage={setPage} refresh={refresh} />;
   }
 
   return <AccountWorkspace user={user} data={data} refresh={refresh} setPage={setPage} onSignOut={signOut} />;
 }
 
-function OwnerOnboardingScreen({ setPage, refresh }) {
+function OwnerOnboardingScreen({ user, setPage, refresh }) {
   const [application, setApplication] = useState(null);
   const [applicationLoading, setApplicationLoading] = useState(true);
   const [applicationError, setApplicationError] = useState("");
   const [applicationBusy, setApplicationBusy] = useState(false);
   const [applicationFeedback, setApplicationFeedback] = useState("");
-  const [pin, setPin] = useState(null);
+  const submitting = useRef(false);
   const [showForm, setShowForm] = useState(false);
 
   useEffect(() => {
@@ -1869,9 +1871,6 @@ function OwnerOnboardingScreen({ setPage, refresh }) {
         if (!active) return;
         setApplication(result);
         setShowForm(!result || result.status === "correction_requested");
-        if (result?.latitude !== undefined && result?.longitude !== undefined) {
-          setPin({ latitude: Number(result.latitude), longitude: Number(result.longitude) });
-        }
       })
       .catch((requestError) => {
         if (active) setApplicationError(requestError.message);
@@ -1882,34 +1881,16 @@ function OwnerOnboardingScreen({ setPage, refresh }) {
     return () => { active = false; };
   }, []);
 
-  async function submitApplication(event) {
-    event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    if (!pin) {
-      setApplicationError("Select the salon location on the map.");
-      return;
-    }
+  async function submitApplication(details) {
+    if (submitting.current) return;
+    submitting.current = true;
     setApplicationBusy(true);
     setApplicationError("");
     setApplicationFeedback("");
     try {
       const result = await request("/api/onboarding/applications", {
         method: "POST",
-        body: JSON.stringify({
-          salonName: form.get("salonName"),
-          category: form.get("category"),
-          address: form.get("address"),
-          locality: form.get("locality"),
-          city: form.get("city"),
-          pinCode: form.get("pinCode"),
-          businessPhone: form.get("businessPhone"),
-          businessEmail: form.get("businessEmail"),
-          contactName: form.get("contactName"),
-          latitude: pin.latitude,
-          longitude: pin.longitude,
-          photoUrls: String(form.get("photoUrls") || "")
-            .split(",").map((value) => value.trim()).filter(Boolean),
-        }),
+        body: JSON.stringify(details)
       });
       setApplication(result);
       setShowForm(false);
@@ -1918,6 +1899,7 @@ function OwnerOnboardingScreen({ setPage, refresh }) {
     } catch (requestError) {
       setApplicationError(requestError.message);
     } finally {
+      submitting.current = false;
       setApplicationBusy(false);
     }
   }
@@ -1951,60 +1933,7 @@ function OwnerOnboardingScreen({ setPage, refresh }) {
             {status === "approved" && <p className="privacy-note">Approval created the salon and owner membership. Sign out and sign in again to refresh your owner role.</p>}
             {status === "pending" && <p className="privacy-note">Operations unlock only after authorized approval.</p>}
           </Card>
-          : <form className="owner-onboarding-form" onSubmit={submitApplication}>
-            {application?.reviewNotes && <Card className="owner-onboarding-review">
-              <h2>{statusLabel}</h2><p>{application.reviewNotes}</p>
-            </Card>}
-            <div className="owner-onboarding-tabs" aria-label="Application sections">
-              <span className="selected">Business</span><span>Location</span><span>Review</span>
-            </div>
-            <Card>
-              <div className="section-kicker">Business information</div>
-              <h2>Salon details</h2>
-              <Field label="Salon name" name="salonName" defaultValue={application?.salonName || ""} required />
-              <SelectField label="Business category" name="category" defaultValue={application?.category || ""} required>
-                <option value="">Choose category</option>
-                <option value="Unisex salon">Unisex salon</option>
-                <option value="Men's salon">Men's salon</option>
-                <option value="Women's salon">Women's salon</option>
-                <option value="Barber shop">Barber shop</option>
-              </SelectField>
-              <Field label="Contact name" name="contactName" defaultValue={application?.contactName || ""} required />
-              <Field label="Business phone" name="businessPhone" type="tel" defaultValue={application?.businessPhone || ""} />
-              <Field label="Business email" name="businessEmail" type="email" defaultValue={application?.businessEmail || ""} />
-            </Card>
-            <Card>
-              <div className="section-kicker">Branch location</div>
-              <h2>Address & map</h2>
-              <Field label="Street address" name="address" defaultValue={application?.address || ""} required />
-              <div className="field-grid">
-                <Field label="Locality" name="locality" defaultValue={application?.locality || ""} />
-                <Field label="City" name="city" defaultValue={application?.city || ""} required />
-                <Field label="PIN code" name="pinCode" inputMode="numeric" defaultValue={application?.pinCode || ""} />
-              </div>
-              <Suspense fallback={<MapViewFallback />}>
-                <MapView
-                  locations={[]}
-                  center={pin}
-                  userLocation={pin}
-                  selectable
-                  onPick={setPin}
-                  className="owner-onboarding-map"
-                />
-              </Suspense>
-              <p className="map-coordinate-readout">{pin ? `${pin.latitude.toFixed(6)}, ${pin.longitude.toFixed(6)}` : "Tap the map to select the exact branch location."}</p>
-              <Field label="Salon photograph URLs (comma-separated)" name="photoUrls" defaultValue={(application?.photoUrls || []).join(", ")} hint="Use HTTPS image URLs. A maximum of six photographs is supported." />
-            </Card>
-            <Card className="owner-onboarding-review-card">
-              <div className="section-kicker">Review</div>
-              <h2>Verification status</h2>
-              <p>Application status: <strong>{status === "correction_requested" ? statusLabel : "Draft"}</strong>. Operations unlock only after authorized approval.</p>
-              <p className="privacy-note">Your customer account cannot grant itself owner access. A Super Admin must approve this application before owner membership is created.</p>
-            </Card>
-            <button type="submit" className="button owner-onboarding-submit" disabled={applicationBusy || !pin}>
-              {applicationBusy ? "Submitting…" : application?.status === "correction_requested" ? "Resubmit corrections" : "Submit for verification"} <span aria-hidden="true">→</span>
-            </button>
-          </form>}
+          : <SalonWizard application={application} user={user} submit={submitApplication} busy={applicationBusy}/>}
     </section>
   );
 }
@@ -3297,6 +3226,7 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
         <div className="page-intro compact-intro"><div><p className="eyebrow">Locations</p><h1>Your salons</h1><p>Only salons where your account has server-verified membership are shown.</p></div></div>
         <Feedback error={error} success={success} />
         {salons.length > 0 && <div className="owner-location-selector"><SalonSelect salons={salons} value={salonId} onChange={(event) => setSalonId(event.target.value)} /></div>}
+        {canManageBranches && <PhotoManager key={salonId} salonId={salonId}/> }
         {salon && <Card className="branch-management-card">
           <div className="section-kicker">Branch management</div>
           <h2>Locations & opening hours</h2>

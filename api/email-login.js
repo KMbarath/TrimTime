@@ -14,12 +14,14 @@ export function normalizeEmail(value) {
 
 const conflict = () => ({ error: new AuthError("This contact is already in use. Sign in with your original method.", 409) });
 
-export async function emailLogin(client, email, name, createSession) {
+export async function emailLogin(client, email, name, createSession, intent) {
   // Only a verified mapping can authenticate an account, never an editable profile.
   await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [email]);
   const found = await client.query(
     "SELECT u.* FROM verified_email_logins v JOIN users u ON v.user_id=u.id WHERE v.email=$1 FOR UPDATE OF u", [email]);
   let user = found.rows[0];
+  if (!user && intent === "signin") return { error: new AuthError("No account found. Please create an account to continue.", 409) };
+  if (user && intent === "signup") return { error: new AuthError("An account already exists. Please sign in to continue.", 409) };
   const created = !user;
   if (!user) {
     if ((await client.query("SELECT 1 FROM users WHERE lower(btrim(email))=$1 LIMIT 1", [email])).rowCount) return conflict();

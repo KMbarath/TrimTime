@@ -84,6 +84,26 @@ test("Widget verification needs a private key but no Flow template or email cred
   assert.throws(() => validateRuntimeConfig({ ...widget, MSG91_AUTH_KEY: "" }), /MSG91_AUTH_KEY/);
 });
 
+test("real OTP mode preserves the configured MSG91 and restricted staging providers", () => {
+  assert.doesNotThrow(() => validateRuntimeConfig({ ...productionEnv, TRIMTIME_REAL_OTP: "true" }));
+  assert.doesNotThrow(() => validateRuntimeConfig({
+    ...productionEnv, OTP_PROVIDER: "msg91-widget", TRIMTIME_REAL_OTP: "true",
+  }));
+  const staging = {
+    ...productionEnv,
+    NODE_ENV: "staging",
+    OTP_PROVIDER: "staging-email",
+    OTP_DELIVERY_URL: "https://trimtime-otp-relay.uzhavan-udhavi.workers.dev/",
+    OTP_DELIVERY_TOKEN: "fixture",
+    STAGING_OTP_TEST_PHONE: "+916000000001",
+    TRIMTIME_REAL_OTP: "true",
+  };
+  assert.doesNotThrow(() => validateRuntimeConfig(staging));
+  assert.throws(() => validateRuntimeConfig({
+    ...staging, OTP_PROVIDER: "isolated-test",
+  }));
+});
+
 test("Require upgrades to verify-full on direct and pooled Neon URLs and rejects conflicting settings", async () => {
   const { default: pg } = await import("pg");
   for (const suffix of ["", "-pooler"]) {

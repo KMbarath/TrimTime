@@ -279,6 +279,7 @@ export function createRepositories(databaseUrl, options = {}) {
                 COALESCE(b.latitude,s.latitude) AS latitude,
                 COALESCE(b.longitude,s.longitude) AS longitude,
                 COALESCE(b.image_url,s.image_url) AS "imageUrl",
+                ARRAY(SELECT p.id FROM salon_photos p WHERE p.salon_id=s.id ORDER BY p.position,p.id) AS "photoIds",
                 COALESCE((
                   SELECT jsonb_agg(jsonb_build_object(
                     'id',service.id::text,

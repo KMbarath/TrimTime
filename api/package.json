@@ -10,9 +10,11 @@
     "db:import": "node import-json.js"
   },
   "dependencies": {
+    "aws4fetch": "^1.0.20",
     "cors": "^2.8.5",
     "express": "^5.1.0",
-    "pg": "^8.23.1"
+    "pg": "^8.23.1",
+    "sharp": "^0.34.5"
   },
   "devDependencies": {
     "cross-env": "^10.1.0"

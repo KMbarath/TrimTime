@@ -6,6 +6,12 @@ import { Feedback } from "./ui.jsx";
 export default function SignIn({ onSignedIn, onMobileVerified }) {
   const [mode, setMode] = useState("signin");
   const [stage, setStage] = useState("details");
+  const [testOtp, setTestOtp] = useState(false);
+  useEffect(() => {
+    if (import.meta.env.DEV && ["localhost", "127.0.0.1"].includes(location.hostname)) {
+      request("/api/health").then(data => setTestOtp(data.testOtp === true)).catch(() => {});
+    }
+  }, []);
   const linking = Boolean(onMobileVerified);
   const [byEmail, setByEmail] = useState(false);
   const [loginEmail, setLoginEmail] = useState("");
@@ -92,11 +98,11 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
     setDevelopmentCode("");
     try {
       const tokenAuth = import.meta.env.VITE_MSG91_WIDGET_TOKEN;
-      const browserSdk = Boolean(tokenAuth);
+      const browserSdk = !testOtp && Boolean(tokenAuth);
       const security = browserSdk ? { browserSdk } : {};
       const result = await request(linking ? "/api/auth/request-mobile" : "/api/auth/request-otp", {
         method: "POST",
-        body: JSON.stringify({ ...security, requestId: lastRequest.current.requestId,
+        body: JSON.stringify({ ...security, mode, requestId: lastRequest.current.requestId,
           ...(byEmail ? { identifier } : { phone: number }) })
       });
       if (browserSdk) {
@@ -111,7 +117,10 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
         catch (error) { session.close(); throw error; }
         sdkSession.current = session;
         widget.current = { challengeId: result.challengeId, exchangeKey: result.exchangeKey };
-      } else widget.current = null;
+      } else {
+        widget.current = result.challengeId ? { challengeId: result.challengeId } : null;
+        lastRequest.current = null;
+      }
       if (import.meta.env.DEV && result.developmentCode) setDevelopmentCode(result.developmentCode);
       setStage("verify");
       setCode("");
@@ -195,6 +204,7 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
 
       <section className="auth-sheet" aria-labelledby="auth-title">
         <div className="auth-sheet-grabber" aria-hidden="true"><span /></div>
+        {testOtp && <strong role="status">TEST MODE — No real OTP will be sent.</strong>}
         <h2 id="auth-title">{stage === "verify" ? (byEmail ? "Verify your email" : "Verify your number") : linking ? "Verify your mobile" : title}</h2>
         <p className="auth-sheet-subtitle">
           {stage === "verify"
@@ -223,7 +233,7 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
               </label>
             )}
             <div className="auth-contact">
-              {!linking && import.meta.env.VITE_MSG91_WIDGET_TOKEN && (
+              {!linking && (testOtp || import.meta.env.VITE_MSG91_WIDGET_TOKEN) && (
                 <button type="button" className="auth-change-number contact-switch" disabled={busy}
                   onClick={() => { chooseMode(mode); setByEmail(!byEmail); }}>
                   {byEmail ? "Use mobile" : "Use email"}
@@ -352,7 +362,7 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
 
         <Feedback error={error} success={message} />
         {import.meta.env.DEV && developmentCode && <p className="dev-code">Development code: <strong>{developmentCode}</strong></p>}
-        {!linking && stage === "details" && (
+        {!linking && (stage === "details" || error) && (
           <p className="auth-mode-switch">
             {mode === "signup" ? "Already registered?" : locale === "ta" ? "TrimTime-க்கு புதியவரா?" : "New to TrimTime?"}{" "}
             <button type="button" disabled={busy} onClick={() => chooseMode(mode === "signup" ? "signin" : "signup")}>

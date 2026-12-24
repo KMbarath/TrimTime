@@ -1,3 +1,4 @@
+import { PhotoStrip } from "./Photos.jsx";
 import React, { useState } from "react";
 import BottomSheet from "./BottomSheet.jsx";
 import { formatCurrency, triggerHaptic } from "./ui.jsx";
@@ -52,11 +53,7 @@ export default function SalonDetailsSheet({
         </button>
       }
     >
-      <div className="salon-detail-hero">
-        {imageUrl
-          ? <img src={imageUrl} alt="" />
-          : <div className="salon-detail-hero-fallback" aria-hidden="true">TrimTime</div>}
-      </div>
+      <PhotoStrip location={location} imageUrl={imageUrl}/>
       <div className="salon-detail-content">
         <div className="salon-detail-summary">
           <h2>{location.name}</h2>

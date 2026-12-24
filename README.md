@@ -31,6 +31,37 @@ Protected API routes require a server-issued bearer access token. The frontend o
 
 For local development, set `TRIMTIME_DEV_AUTH=true` to enable the development-only role login. It is unavailable outside `NODE_ENV=development` or `test`; do not enable it in a deployed environment. JSON persistence is also development/test-only.
 
+### Isolated local OTP testing
+
+The normal `.env.example` setup uses the existing development-auth flow. It does not enable the isolated fixed-code OTP mode. To use that mode, create a **separate local PostgreSQL database** whose name includes `test`, and start a fresh API process with:
+
+```sh
+export NODE_ENV=development
+export TRIMTIME_STORAGE=postgres
+export DATABASE_URL=postgresql://LOCAL_USER@127.0.0.1:5432/trimtime_test
+export TRIMTIME_REAL_OTP=false
+export TRIMTIME_TEST_OTP=123456
+export TRIMTIME_TEST_SECRET="$(openssl rand -hex 32)"
+export CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
+unset TRIMTIME_DEV_AUTH OTP_PROVIDER MSG91_AUTH_KEY AUTH_PROXY_SECRET AUTH_TOKEN_SECRET
+npm run db:migrate -w api
+npm run start -w api
+```
+
+Replace `LOCAL_USER` with a local PostgreSQL role that can access this test database. Run the Vite frontend separately against this API. The API binds only to loopback in this mode and rejects forwarded requests; test challenges and sessions use the isolated database and a dedicated derived signing key. The local sign-in screen displays **“TEST MODE — No real OTP will be sent.”** Use synthetic identities only. Do not copy production data into this database or reuse its credentials/secrets in any deployed environment.
+
+To return to real provider delivery, stop the test API and start a separate process against the intended non-test database with `TRIMTIME_REAL_OTP=true`, the existing configured real provider, and its normal credentials. Remove `TRIMTIME_TEST_OTP` and `TRIMTIME_TEST_SECRET`; never switch a test database into customer service or a customer database into test mode. If `TRIMTIME_REAL_OTP` is absent, isolated fixed-code mode is not selected. Provider failure does not fall back to the test code.
+
+### Salon photos and onboarding geocoding
+
+Salon photo uploads require persistent Cloudflare R2 configuration on the API only: `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, and `R2_SECRET_ACCESS_KEY`. None is currently configured here, so upload/list operations stay unavailable until an authorized owner configures storage. No bucket or paid service has been provisioned. The implementation uses private server-side object access and public API reads only for photos belonging to active salons. Upload defaults are 10 photos per salon and 5 MiB per file; images are re-encoded to WebP and metadata is not retained.
+
+Cloudflare's published R2 pricing currently lists a 10 GB-month Standard free tier, 1 million Class A and 10 million Class B operations per month, and no egress charge. The published Standard rate is $0.015/GB-month before the announced January 1, 2027 rate change to $0.0185/GB-month for new subscriptions. Request costs, image traffic through the API host, retention, access control, and account limits still need an owner-approved deployment review. See [R2 pricing](https://developers.cloudflare.com/r2/pricing/). Do not provision storage without explicit approval.
+
+Onboarding address search/reverse geocoding uses Geoapify only when `VITE_GEOAPIFY_KEY` is configured; without it, manual address entry and map selection remain available. Geoapify currently publishes a free tier of 3,000 credits/day and up to 5 requests/second; geocoding requests generally use one credit. Configure a domain-restricted key, monitor quotas, and keep the required Geoapify/data attribution visible. See [Geoapify pricing](https://www.geoapify.com/pricing/). No key is configured in this repository.
+
+Migration 015 adds photo metadata and a pending-object-cleanup table. Do not roll it back while the application is serving photos. Before a rollback, preserve the photo metadata and inventory/delete or retain the R2 objects deliberately; the SQL down migration removes references and does not delete remote objects. Apply migrations only to an authorized isolated database during testing; hosted Neon is not changed by this work.
+
 The server requires an explicit `NODE_ENV`. The development script sets it locally; deployments must set `NODE_ENV=production`. Outside development and tests, configure:
 
 - `TRIMTIME_STORAGE=postgres` and `DATABASE_URL`
@@ -47,6 +78,6 @@ See [PRODUCTION_DEPLOYMENT.md](./PRODUCTION_DEPLOYMENT.md) for controlled migrat
 
 The web app provides responsive, role-aware customer, owner, staff, barber, and Super Admin workspaces connected to the existing OTP/session and unified scheduling APIs. Customer navigation has five primary tabs (Explore, Bookings, Saved, History, Profile); owner navigation has Dashboard, Queue, Bookings, and More. Saved salons persist per authenticated customer. The customer discovery map and list use published branch coordinates and the public discovery API; owners can manage authorized branch details and weekly opening hours and select/save branch map pins. Branch opening hours constrain discovery and server-calculated appointment slots. Appointment dates expose multi-service selection and transactional booking/rescheduling. Owners can record one cash or directly confirmed UPI payment against a completed visit; this does not initiate, verify, or reconcile a payment-provider transaction. PostgreSQL and JSON development modes remain separate.
 
-Maps use Leaflet and OpenStreetMap tiles by default, with visible attribution. Configure `VITE_MAP_TILE_URL` and `VITE_MAP_ATTRIBUTION` when selecting a different provider. The default tile service is subject to OpenStreetMap's usage policy and is not an unlimited production tile or geocoding service. Directions link to Google Maps; no address geocoder is configured. Current-location access depends on browser permission and HTTPS in deployed environments.
+Maps use Leaflet and OpenStreetMap tiles by default, with visible attribution. Configure `VITE_MAP_TILE_URL` and `VITE_MAP_ATTRIBUTION` when selecting a different provider. The default tile service is subject to OpenStreetMap's usage policy and is not an unlimited production tile or geocoding service. Directions link to Google Maps. Onboarding geocoding is optional and requires the Geoapify configuration above. Current-location access depends on browser permission and HTTPS in deployed environments.
 
 Several requested screens remain unavailable because their APIs are missing or incomplete; the UI labels these gaps rather than fabricating data or behavior. The approved 35-screen UI reference is [TrimTime_Refined_UI_and_Copilot_Prompts.docx](./web/docs/TrimTime_Refined_UI_and_Copilot_Prompts.docx). See [UI_SCREEN_INVENTORY.md](./UI_SCREEN_INVENTORY.md), [API_INTEGRATION_MATRIX.md](./API_INTEGRATION_MATRIX.md), and [UI_TEST_REPORT.md](./UI_TEST_REPORT.md). This is an integrated runnable foundation, not a production deployment of the complete master specification. Browser verification of customer review submission and branch editing, owner schedule workflows, payment-provider processing, turn alerts, and real-time push remain incomplete. Production infrastructure, imported data, backups, and recovery are not verified; consult the migration and security reports before any production use.
