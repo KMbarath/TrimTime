@@ -9,7 +9,7 @@ function boundedValue(value, fallback, maximum) {
 
 export default function PriceRangeSlider({ value, maximum, onChange }) {
   const upperBound = Math.max(1, maximum);
-  const step = Math.max(1, Math.ceil(upperBound / 100));
+  const step = 1;
   const minimum = boundedValue(value.minPrice, 0, upperBound);
   const maximumSelected = Math.max(minimum, boundedValue(value.maxPrice, upperBound, upperBound));
   const lowPercent = (minimum / upperBound) * 100;

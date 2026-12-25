@@ -50,8 +50,24 @@ test("discovery filters combine text, service, price, rating, availability and v
   assert.equal(result.items[0].distanceKm < 2, true);
   assert.equal(result.hasMore, false);
   assert.deepEqual(result.facets.services, [
-    { name: "Haircut", categoryName: "Hair" }
+    { name: "Haircut", categoryName: "Hair", maximumPrice: 450 }
   ]);
+});
+
+test("discovery query matches salon name, locality, city, PIN code and service", () => {
+  const locations = [{
+    id: "anna-nagar",
+    name: "Studio 18",
+    locality: "Anna Nagar",
+    city: "Chennai",
+    pinCode: "600040",
+    services: [{ name: "Beard trim", categoryName: "Beard" }]
+  }];
+
+  for (const q of ["Studio 18", "Anna Nagar", "Chennai", "600040", "Beard trim"]) {
+    assert.equal(pageDiscoveryLocations(locations, normalizeDiscoveryFilters({ q })).items[0]?.id,
+      "anna-nagar", `expected query "${q}" to match`);
+  }
 });
 
 test("appointment-availability filter includes only locations with a real same-day slot", () => {
@@ -117,9 +133,31 @@ test("JSON discovery uses branch coordinates, published hours and live barber sc
   assert.equal(location.isOpen, false);
   assert.equal(location.availableBarberCount, 1);
   assert.equal(location.waitMinutes, 30);
+  assert.equal(location.waitEstimateUpdatedAt, null);
   assert.equal(location.services[0].categoryName, "Hair");
   assert.equal(location.imageUrl, "https://images.pexels.com/salon.jpg");
   assert.ok(distanceInKilometers({ latitude: 0, longitude: 0 }, { latitude: 0, longitude: 1 }) > 100);
   data.salonWorkingHours = [data.salonWorkingHours[0]];
   assert.equal(buildJsonDiscoveryLocations(data, at)[0].isOpen, true);
+});
+
+test("JSON discovery returns the latest queue update time for each branch", () => {
+  const data = {
+    salons: [{ id: "salon", name: "TrimTime", status: "active" }],
+    branches: [
+      { id: "branch-one", salonId: "salon" },
+      { id: "branch-two", salonId: "salon" }
+    ],
+    visits: [
+      { salonId: "salon", branchId: "branch-one", status: "waiting", updatedAt: "2026-12-24T10:00:00.000Z" },
+      { salonId: "salon", branchId: "branch-one", status: "completed", updatedAt: "2026-12-24T10:05:00.000Z" },
+      { salonId: "salon", branchId: "branch-two", status: "waiting", updatedAt: "2026-12-24T10:10:00.000Z" }
+    ]
+  };
+  const locations = buildJsonDiscoveryLocations(data);
+
+  assert.equal(locations.find((location) => location.branchId === "branch-one").waitEstimateUpdatedAt,
+    "2026-12-24T10:05:00.000Z");
+  assert.equal(locations.find((location) => location.branchId === "branch-two").waitEstimateUpdatedAt,
+    "2026-12-24T10:10:00.000Z");
 });

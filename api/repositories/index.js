@@ -391,7 +391,12 @@ export function createRepositories(databaseUrl, options = {}) {
                   ) service_time ON true
                   WHERE visit.salon_id=s.id AND (b.id IS NULL OR visit.branch_id=b.id)
                     AND visit.status IN ('checked_in','waiting','assigned','serving','paused')
-                ) AS "waitMinutes"
+                ) AS "waitMinutes",
+                (
+                  SELECT MAX(visit.updated_at)
+                  FROM visits visit
+                  WHERE visit.salon_id=s.id AND (b.id IS NULL OR visit.branch_id=b.id)
+                ) AS "waitEstimateUpdatedAt"
          FROM salons s
          LEFT JOIN salon_branches b ON b.salon_id=s.id
          WHERE s.status='active'

@@ -132,8 +132,13 @@ function roleLabel(role) {
 }
 
 function routePageFromHash() {
-  const match = String(window.location.hash || "").match(/^#\/([^/?]+)$/);
+  const match = String(window.location.hash || "").match(/^#\/([^/?]+)(?:\?[^#]*)?$/);
   return match ? decodeURIComponent(match[1]) : null;
+}
+
+function qrCodeFromHash() {
+  const query = String(window.location.hash || "").split("?")[1] || "";
+  return new URLSearchParams(query).get("code") || "";
 }
 
 function App() {
@@ -143,12 +148,14 @@ function App() {
   const [dataLoaded, setDataLoaded] = useState(false);
   const [overview, setOverview] = useState(null);
   const [page, setPage] = useState("discover");
+  const [qrLaunchCode, setQrLaunchCode] = useState("");
   const restoreScroll = useRef(0);
   useLayoutEffect(() => {
     window.scrollTo(0, restoreScroll.current);
     restoreScroll.current = 0;
   }, [page]);
   const [error, setError] = useState("");
+  const [lastRefreshAt, setLastRefreshAt] = useState(null);
   const [customerLocale, setCustomerLocale] = useState(() => {
     try { return localStorage.getItem("trimtime.locale") === "ta" ? "ta" : "en"; }
     catch { return "en"; }
@@ -211,6 +218,7 @@ function App() {
             setOverview(admin.overview);
             setData({ ...emptyData, admin });
           }
+          setLastRefreshAt(Date.now());
           setError("");
         } catch (requestError) {
           setError(requestError.message);
@@ -277,6 +285,18 @@ function App() {
   }, [restoreError]);
 
   useEffect(() => {
+    if (!user) return undefined;
+    const syncQrRoute = () => {
+      if (user.role === "customer" && routePageFromHash() === "qr") {
+        setPage("qr");
+        setQrLaunchCode(qrCodeFromHash());
+      }
+    };
+    window.addEventListener("hashchange", syncQrRoute);
+    return () => window.removeEventListener("hashchange", syncQrRoute);
+  }, [user]);
+
+  useEffect(() => {
     const previous = window.history.scrollRestoration;
     window.history.scrollRestoration = "manual";
     const handlePopState = (event) => {
@@ -300,6 +320,12 @@ function App() {
     }
     const navigation = navigationFor(user.role);
     const routePage = routePageFromHash();
+    if (user.role === "customer" && routePage === "qr") {
+      const code = qrCodeFromHash();
+      if (code) setQrLaunchCode(code);
+    } else {
+      setQrLaunchCode("");
+    }
     const nextPage = routePage || navigation[0]?.id || "account";
     setPage(nextPage);
     window.history.replaceState({ ...window.history.state, trimtimePage: nextPage }, "", `#/${encodeURIComponent(nextPage)}`);
@@ -341,7 +367,10 @@ function App() {
   function signedIn(nextUser, signInError = "") {
     setError(signInError);
     const navigation = navigationFor(nextUser.role);
-    const nextPage = navigation[0]?.id || "account";
+    const qrLaunchRequested = nextUser.role === "customer" && routePageFromHash() === "qr";
+    const qrCode = qrLaunchRequested ? qrCodeFromHash() : "";
+    setQrLaunchCode(qrCode);
+    const nextPage = qrLaunchRequested ? "qr" : navigation[0]?.id || "account";
     window.history.replaceState({ trimtimePage: nextPage }, "", `#/${encodeURIComponent(nextPage)}`);
     setPage(nextPage);
     setUser(nextUser);
@@ -400,7 +429,7 @@ function App() {
   let workspace;
 
   if (user.role === "customer") {
-    workspace = <CustomerWorkspace onMobileVerified={phone => setUser(current => current?.id === user.id ? { ...current, phone } : current)} page={currentPage} data={data} user={user} refresh={refresh} setPage={navigatePage} signOut={signOut} dataLoading={!dataLoaded} />;
+    workspace = <CustomerWorkspace onMobileVerified={phone => setUser(current => current?.id === user.id ? { ...current, phone } : current)} page={currentPage} data={data} user={user} refresh={refresh} setPage={navigatePage} signOut={signOut} dataLoading={!dataLoaded} syncError={error} lastRefreshAt={lastRefreshAt} qrLaunchCode={qrLaunchCode} setQrLaunchCode={setQrLaunchCode} />;
   } else if (user.role === "owner" || user.role === "staff") {
     workspace = <OwnerWorkspace page={currentPage} data={data} user={user} refresh={refresh} setPage={navigatePage} signOut={signOut} dataLoading={!dataLoaded} />;
   } else if (user.role === "barber") {
@@ -413,7 +442,7 @@ function App() {
 
   return (
     <CustomerLanguage.Provider value={customerLocale}>
-    <div className={`app-shell${user.role === "customer" && ["explore", "book", "qr"].includes(currentPage) ? " customer-explore-shell" : ""}${user.role === "customer" && currentPage === "book" ? " customer-booking-shell" : ""}${user.role === "customer" && currentPage === "bookings" ? " customer-bookings-shell" : ""}`}>
+    <div className={`app-shell${user.role === "customer" && ["explore", "book", "qr"].includes(currentPage) ? " customer-explore-shell" : ""}${user.role === "customer" && currentPage === "book" ? " customer-booking-shell" : ""}${user.role === "customer" && currentPage === "bookings" ? " customer-bookings-shell" : ""}${user.role === "customer" && currentPage === "saved" ? " customer-saved-shell" : ""}${user.role === "customer" && currentPage === "history" ? " customer-history-shell" : ""}${user.role === "customer" && currentPage === "profile" ? " customer-profile-shell" : ""}${user.role === "customer" && currentPage === "onboarding" ? " customer-onboarding-shell" : ""}${["owner","staff"].includes(user.role) ? " owner-shell" : ""}`}>
       <aside className="sidebar">
         <button className="brand-lockup brand-button" onClick={() => navigatePage(navigation[0]?.id || "profile")} aria-label="TrimTime home">
           <span className="brand-mark">T</span><span>TrimTime</span>

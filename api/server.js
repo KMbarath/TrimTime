@@ -68,6 +68,43 @@ function verifyPublicQueueToken(token) {
   }
   return decoded;
 }
+
+function createPublicBranchCode(salonId, branchId = null) {
+  const identifier = branchId || salonId;
+  const suffix = crypto.createHmac("sha256", authSecret)
+    .update(`trimtime-public-branch:${identifier}`)
+    .digest("hex")
+    .slice(0, 8)
+    .toUpperCase();
+  return `TT-${suffix}`;
+}
+
+function publicBranchLocation(location) {
+  return {
+    salonId: location.salonId,
+    branchId: location.branchId || null,
+    branchCode: createPublicBranchCode(location.salonId, location.branchId || null),
+    name: location.name,
+    branchName: location.branchName || location.name,
+    address: location.address || "",
+    locality: location.locality || "",
+    city: location.city || "",
+    services: (location.services || []).map((service) => ({
+      id: service.id,
+      name: service.name,
+      price: service.price,
+      duration: service.duration,
+    })),
+  };
+}
+
+async function publicDiscoveryLocations() {
+  if (postgresMode) {
+    return apiRows((await pgRepositories.discovery.list()).rows);
+  }
+  return buildJsonDiscoveryLocations(await readData());
+}
+
 const pgRepositories = postgresMode ? createRepositories(databaseUrl) : null;
 const pgScheduling = postgresMode ? createPgScheduling(databaseUrl) : null;
 
@@ -76,7 +113,7 @@ const dataFile = path.join(dataDir, "trimtime.json");
 const id = () => crypto.randomUUID();
 const now = () => new Date().toISOString();
 const collections = ["users", "salons", "services", "barbers", "visits", "appointments", "notifications", "payments", "subscriptions", "reviews", "complaints", "auditLogs", "salonPolicies", "ownerApplications"];
-const dataCollections = [...collections, "salonMembers", "authSessions", "otpVerifications", "branches", "serviceCategories", "userProfiles", "savedSalons", "salonWorkingHours", "platformSettings"];
+const dataCollections = [...collections, "salonMembers", "authSessions", "otpVerifications", "branches", "serviceCategories", "userProfiles", "savedSalons", "salonWorkingHours", "platformSettings", "supportCaseEvents"];
 const camelKey = (key) => key.replace(/_([a-z])/g, (_match, letter) => letter.toUpperCase());
 function apiRow(row) {
   if (!row || typeof row !== "object" || Array.isArray(row)) return row;
@@ -397,6 +434,7 @@ function isPublicRequest(req) {
   if (req.method === "GET" && routePath === "/api/service-categories") return true;
   if (req.method === "GET" && routePath.startsWith("/api/public/queue/")) return true;
   if (req.method === "GET" && ["/api/salons", "/api/services", "/api/barbers"].includes(routePath)) return true;
+  if (req.method === "POST" && routePath === "/api/public/branch-preview") return true;
   return req.method === "POST" && [
     "/api/auth/request-otp", "/api/auth/verify-otp", "/api/auth/refresh", "/api/auth/dev-login",
   ].includes(routePath);
@@ -606,6 +644,56 @@ app.get("/api/public/queue/:token", get(async (req, res) => {
     generatedAt: new Date().toISOString(),
   });
 }));
+app.post("/api/public/branch-preview", get(async (req, res) => {
+  const rawCode = String(req.body?.code || "").trim();
+  assert(rawCode.length > 0 && rawCode.length <= 2048, "Branch code or QR is required", 400);
+
+  let submittedValue = rawCode;
+  if (/^https?:\/\//i.test(rawCode)) {
+    let parsed;
+    try {
+      parsed = new URL(rawCode);
+    } catch {
+      return res.status(400).json({ error: "Invalid branch code or QR." });
+    }
+    const queueToken = parsed.pathname.match(/\/api\/public\/queue\/([^/]+)\/?$/)?.[1];
+    if (queueToken) {
+      submittedValue = queueToken;
+    } else {
+      const appRoute = parsed.hash.match(/^#\/qr\?(.+)$/)?.[1];
+      const appCode = appRoute ? new URLSearchParams(appRoute).get("code") : null;
+      if (!appCode) return res.status(400).json({ error: "Invalid branch code or QR." });
+      submittedValue = appCode;
+    }
+  }
+
+  const isSignedToken = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(submittedValue);
+  const branchCode = submittedValue.toUpperCase();
+  if (!isSignedToken) {
+    assert(/^TT-[A-F0-9]{8}$/.test(branchCode), "Enter a valid branch code or signed QR.", 400);
+  }
+  const locations = await publicDiscoveryLocations();
+  let matches;
+  if (isSignedToken) {
+    let token;
+    try {
+      token = verifyPublicQueueToken(submittedValue);
+    } catch {
+      return res.status(400).json({ error: "This QR is invalid or expired. Ask the salon for a new code." });
+    }
+    matches = locations.filter((location) =>
+      location.salonId === token.salonId
+      && (!token.branchId || location.branchId === token.branchId));
+  } else {
+    matches = locations.filter((location) =>
+      createPublicBranchCode(location.salonId, location.branchId || null) === branchCode);
+  }
+
+  if (!matches.length) {
+    return res.status(404).json({ error: "No active published branch matches this code. Ask staff for help." });
+  }
+  res.json({ locations: matches.map(publicBranchLocation) });
+}));
 app.get("/api/discovery", get(async (req, res) => {
   const filters = normalizeDiscoveryFilters(req.query);
   let data;
@@ -708,6 +796,40 @@ app.post("/api/auth/logout", get(async (req, res) => {
 app.get("/api/auth/me", get(async (req, res) => res.json({
   id: req.auth.id, phone: req.auth.phone, email: req.auth.email, role: req.auth.role,
 })));
+app.get("/api/me/sessions", get(async (req, res) => {
+  if (postgresMode) {
+    const sessions = await pgRepositories.pool.query(
+      `SELECT id,created_at,expires_at,revoked_at,CASE WHEN id=$2 THEN true ELSE false END AS current
+       FROM auth_sessions WHERE user_id=$1 ORDER BY created_at DESC`,
+      [req.auth.id, req.auth.sessionId],
+    );
+    return res.json(apiRows(sessions.rows));
+  }
+  const data = await readData();
+  return res.json((data.authSessions || []).filter((session) => session.userId === req.auth.id).map((session) => ({
+    id: session.id, createdAt: session.createdAt, expiresAt: session.expiresAt, revokedAt: session.revokedAt || null,
+    current: session.id === req.auth.sessionId,
+  })));
+}));
+app.delete("/api/me/sessions/:id", get(async (req, res) => {
+  if (postgresMode) {
+    const result = await pgRepositories.pool.query(
+      `UPDATE auth_sessions SET revoked_at=COALESCE(revoked_at,now())
+       WHERE family_id=(SELECT family_id FROM auth_sessions WHERE id=$1 AND user_id=$2) AND revoked_at IS NULL`,
+      [req.params.id, req.auth.id],
+    );
+    if (!result.rowCount) return res.status(404).json({ error: "Session not found" });
+    return res.sendStatus(204);
+  }
+  await mutate(async () => {
+    const data = await readData();
+    const session = (data.authSessions || []).find((item) => item.id === req.params.id && item.userId === req.auth.id);
+    assert(session, "Session not found", 404);
+    for (const item of data.authSessions) if (item.familyId === session.familyId) item.revokedAt ||= now();
+    await writeData(data);
+  });
+  res.sendStatus(204);
+}));
 app.get("/api/me/profile", get(async (req, res) => {
   assert(req.auth.role === "customer", "Forbidden", 403);
   if (postgresMode) {
@@ -1081,6 +1203,7 @@ app.post("/api/me/salons/:salonId/public-token", get(async (req, res) => {
   await authorizeSalon(req, req.params.salonId, ["owner", "staff"], branchId);
   res.json({
     token: createPublicQueueToken(req.params.salonId, branchId),
+    branchCode: createPublicBranchCode(req.params.salonId, branchId),
     expiresInSeconds: 24 * 60 * 60,
   });
 }));
@@ -2516,9 +2639,16 @@ app.post("/api/engine/barbers/:barberId/unavailability", get(async (req, res) =>
 }));
 
 app.get("/api/engine/salons/:salonId/queue", get(async (req, res) => {
-  const membership = await authorizeSalon(req, req.params.salonId, ["owner", "staff", "barber"]);
+  const membership = await authorizeSalon(
+    req,
+    req.params.salonId,
+    ["owner", "staff", "barber"],
+    req.query.branchId || null,
+  );
   const data = await readData();
   let visits = sortedQueue(data, req.params.salonId);
+  const branchId = membership.branch_id || req.query.branchId || null;
+  if (branchId) visits = visits.filter((visit) => (visit.branchId || null) === branchId);
   if (membership.role === "barber") {
     const barberId = data.barbers.find((item) => item.userId === req.auth.id && item.salonId === req.params.salonId)?.id;
     visits = visits.filter((visit) => visit.assignedBarberId === barberId);
@@ -2575,6 +2705,98 @@ app.get("/api/admin/overview", get(async (_req, res) => {
   }
   const data = await readData();
   res.json(Object.fromEntries(collections.map((collection) => [collection, data[collection].length])));
+}));
+
+const communicationAudiences = new Map([
+  ["admin", ["super_admin"]], ["owners", ["owner"]], ["barbers", ["barber"]], ["customers", ["customer"]],
+]);
+function normalizeCommunicationDraft(input) {
+  assert(input && typeof input === "object" && !Array.isArray(input), "Draft details are required", 400);
+  const title = String(input.title || "").trim();
+  const details = String(input.details || "").trim();
+  const audience = String(input.audience || "");
+  const kind = input.kind === "alert" ? "alert" : "announcement";
+  assert(title.length >= 3 && title.length <= 160, "Title must be 3 to 160 characters", 400);
+  assert(details.length >= 3 && details.length <= 4000, "Message must be 3 to 4000 characters", 400);
+  assert(communicationAudiences.has(audience), "Audience is not supported", 400);
+  return { title, details, audience, kind, status: "draft" };
+}
+async function communicationAudienceCount(executor, audience) {
+  const roles = communicationAudiences.get(audience);
+  const result = await executor.query("SELECT count(*) FROM users WHERE role=ANY($1::text[]) AND status='active'", [roles]);
+  return Number(result.rows[0].count);
+}
+
+app.post("/api/admin/communications/drafts", get(async (req, res) => {
+  assert(req.auth.role === "super_admin", "Forbidden", 403);
+  const draft = normalizeCommunicationDraft(req.body);
+  if (postgresMode) {
+    const audienceCount = await communicationAudienceCount(pgRepositories.pool, draft.audience);
+    const created = await pgRepositories.pool.query(
+      "INSERT INTO notifications(id,type,payload) VALUES(gen_random_uuid(),$1,$2) RETURNING *",
+      ["platform_communication", draft],
+    );
+    await pgRepositories.pool.query(
+      "INSERT INTO audit_logs(id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,'communication_draft_created','notification',$2,$3)",
+      [req.auth.id, created.rows[0].id, { audience: draft.audience, kind: draft.kind }],
+    );
+    return res.status(201).json({ notification: apiRow(created.rows[0]), audienceCount, deliveryConfigured: false });
+  }
+  const result = await mutate(async () => {
+    const data = await readData();
+    const audienceCount = (data.users || []).filter((user) => communicationAudiences.get(draft.audience).includes(user.role) && user.status !== "suspended").length;
+    const notification = { id: id(), type: "platform_communication", payload: draft, createdAt: now() };
+    data.notifications.push(notification);
+    audit(data, req.auth.id, "communication_draft_created", "notification", notification.id, { audience: draft.audience, kind: draft.kind });
+    await writeData(data);
+    return { notification, audienceCount, deliveryConfigured: false };
+  });
+  res.status(201).json(result);
+}));
+
+app.patch("/api/admin/communications/drafts/:id", get(async (req, res) => {
+  assert(req.auth.role === "super_admin", "Forbidden", 403);
+  const draft = normalizeCommunicationDraft(req.body);
+  if (postgresMode) {
+    const audienceCount = await communicationAudienceCount(pgRepositories.pool, draft.audience);
+    const updated = await pgRepositories.pool.query(
+      "UPDATE notifications SET payload=$2,updated_at=now() WHERE id=$1 AND type='platform_communication' RETURNING *",
+      [req.params.id, draft],
+    );
+    if (!updated.rowCount) return res.status(404).json({ error: "Draft not found" });
+    await pgRepositories.pool.query("INSERT INTO audit_logs(id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,'communication_draft_updated','notification',$2,$3)",
+      [req.auth.id, req.params.id, { audience: draft.audience, kind: draft.kind }]);
+    return res.json({ notification: apiRow(updated.rows[0]), audienceCount, deliveryConfigured: false });
+  }
+  const result = await mutate(async () => {
+    const data = await readData();
+    const notification = data.notifications.find((item) => item.id === req.params.id && item.type === "platform_communication");
+    assert(notification, "Draft not found", 404);
+    notification.payload = draft;
+    notification.updatedAt = now();
+    audit(data, req.auth.id, "communication_draft_updated", "notification", notification.id, { audience: draft.audience, kind: draft.kind });
+    await writeData(data);
+    return { notification, audienceCount: (data.users || []).filter((user) => communicationAudiences.get(draft.audience).includes(user.role) && user.status !== "suspended").length, deliveryConfigured: false };
+  });
+  res.json(result);
+}));
+
+app.post("/api/admin/communications/:id/read", get(async (req, res) => {
+  assert(req.auth.role === "super_admin", "Forbidden", 403);
+  if (postgresMode) {
+    const updated = await pgRepositories.pool.query("UPDATE notifications SET read_at=COALESCE(read_at,now()),updated_at=now() WHERE id=$1 RETURNING *", [req.params.id]);
+    if (!updated.rowCount) return res.status(404).json({ error: "Alert not found" });
+    return res.json(apiRow(updated.rows[0]));
+  }
+  const result = await mutate(async () => {
+    const data = await readData();
+    const notification = data.notifications.find((item) => item.id === req.params.id);
+    assert(notification, "Alert not found", 404);
+    notification.readAt ||= now();
+    await writeData(data);
+    return notification;
+  });
+  res.json(result);
 }));
 
 app.get("/api/admin/workspace", get(async (req, res) => {
@@ -2638,6 +2860,7 @@ app.get("/api/admin/workspace", get(async (req, res) => {
         storage: "postgres",
         developmentAuth: devAuth,
         otpDeliveryConfigured: smsEnabled || stagingEmailEnabled,
+        notificationDeliveryConfigured: false,
       },
     });
   }
@@ -2661,6 +2884,7 @@ app.get("/api/admin/workspace", get(async (req, res) => {
       storage: "json",
       developmentAuth: devAuth,
       otpDeliveryConfigured: smsEnabled || stagingEmailEnabled,
+      notificationDeliveryConfigured: false,
       platformSettings: data.platformSettings || [],
     },
   });
@@ -2888,6 +3112,145 @@ app.patch("/api/admin/complaints/:id/status", get(async (req, res) => {
     audit(data, req.auth.id, "admin_complaint_status_changed", "complaint", complaint.id, { status: complaint.status });
     await writeData(data);
     return complaint;
+  });
+  res.json(result);
+}));
+
+app.get("/api/admin/complaints/:id/case", get(async (req, res) => {
+  assert(req.auth.role === "super_admin", "Forbidden", 403);
+  if (postgresMode) {
+    const complaint = await pgRepositories.pool.query("SELECT * FROM complaints WHERE id=$1", [req.params.id]);
+    if (!complaint.rowCount) return res.status(404).json({ error: "Complaint not found" });
+    const events = await pgRepositories.pool.query(
+      `SELECT event.*, profile.display_name AS actor_name
+       FROM support_case_events event
+       LEFT JOIN user_profiles profile ON profile.user_id=event.actor_id
+       WHERE event.complaint_id=$1 ORDER BY event.created_at ASC`,
+      [req.params.id],
+    );
+    return res.json({ complaint: apiRow(complaint.rows[0]), events: apiRows(events.rows) });
+  }
+  const data = await readData();
+  const complaint = data.complaints.find((item) => item.id === req.params.id);
+  assert(complaint, "Complaint not found", 404);
+  return res.json({
+    complaint,
+    events: (data.supportCaseEvents || []).filter((event) => event.complaintId === complaint.id)
+      .sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt)),
+  });
+}));
+
+app.post("/api/admin/complaints/:id/actions", get(async (req, res) => {
+  assert(req.auth.role === "super_admin", "Forbidden", 403);
+  const action = req.body?.action;
+  assert(["assign", "reply", "resolve", "reopen"].includes(action), "Invalid case action", 400);
+  const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
+  assert(reason.length >= 3 && reason.length <= 2000, "A reason of 3 to 2000 characters is required", 400);
+  const notify = req.body?.notify !== false;
+  if (postgresMode) {
+    const client = await pgRepositories.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const found = await client.query("SELECT * FROM complaints WHERE id=$1 FOR UPDATE", [req.params.id]);
+      if (!found.rowCount) { const error = new Error("Complaint not found"); error.status = 404; throw error; }
+      const complaint = found.rows[0];
+      const status = action === "resolve" ? "resolved" : action === "reopen" ? "open" : complaint.status;
+      const assignedAdminId = action === "assign" ? req.auth.id : complaint.assigned_admin_id;
+      await client.query(
+        `UPDATE complaints SET status=$2, assigned_admin_id=$3,
+          resolution_reason=CASE WHEN $4 THEN $5 ELSE resolution_reason END,
+          resolved_at=CASE WHEN $4 THEN now() WHEN $6 THEN NULL ELSE resolved_at END, updated_at=now()
+         WHERE id=$1`,
+        [complaint.id, status, assignedAdminId, action === "resolve", reason, action === "reopen"],
+      );
+      const eventType = action === "assign" ? "assigned" : action === "reply" ? "reply" : "status_changed";
+      await client.query(
+        "INSERT INTO support_case_events(complaint_id,actor_id,event_type,body) VALUES($1,$2,$3,$4)",
+        [complaint.id, req.auth.id, eventType, reason],
+      );
+      if (notify && complaint.customer_id) await client.query(
+        "INSERT INTO notifications(id,user_id,salon_id,type,payload) VALUES(gen_random_uuid(),$1,$2,$3,$4)",
+        [complaint.customer_id, complaint.salon_id, "support_case_update", { complaintId: complaint.id, action, message: reason }],
+      );
+      await client.query(
+        "INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,$3,'complaint',$4,$5)",
+        [complaint.salon_id, req.auth.id, `admin_complaint_${action}`, complaint.id, { reason, notify }],
+      );
+      const updated = await client.query("SELECT * FROM complaints WHERE id=$1", [complaint.id]);
+      const events = await client.query("SELECT * FROM support_case_events WHERE complaint_id=$1 ORDER BY created_at", [complaint.id]);
+      await client.query("COMMIT");
+      return res.json({ complaint: apiRow(updated.rows[0]), events: apiRows(events.rows) });
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally { client.release(); }
+  }
+  const result = await mutate(async () => {
+    const data = await readData();
+    const complaint = data.complaints.find((item) => item.id === req.params.id);
+    assert(complaint, "Complaint not found", 404);
+    data.supportCaseEvents ||= [];
+    if (action === "assign") complaint.assignedAdminId = req.auth.id;
+    if (action === "resolve") { complaint.status = "resolved"; complaint.resolutionReason = reason; complaint.resolvedAt = now(); }
+    if (action === "reopen") { complaint.status = "open"; complaint.resolvedAt = null; }
+    complaint.updatedAt = now();
+    data.supportCaseEvents.push({ id: id(), complaintId: complaint.id, actorId: req.auth.id,
+      eventType: action === "assign" ? "assigned" : action === "reply" ? "reply" : "status_changed", body: reason, createdAt: now() });
+    if (notify && complaint.customerId) data.notifications.push({ id: id(), userId: complaint.customerId,
+      salonId: complaint.salonId || null, type: "support_case_update", payload: { complaintId: complaint.id, action, message: reason }, createdAt: now() });
+    audit(data, req.auth.id, `admin_complaint_${action}`, "complaint", complaint.id, { reason, notify });
+    await writeData(data);
+    return { complaint, events: data.supportCaseEvents.filter((event) => event.complaintId === complaint.id) };
+  });
+  res.json(result);
+}));
+
+app.post("/api/admin/reviews/:id/moderation", get(async (req, res) => {
+  assert(req.auth.role === "super_admin", "Forbidden", 403);
+  assert(typeof req.body?.verified === "boolean", "verified must be a boolean", 400);
+  const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
+  assert(reason.length >= 3 && reason.length <= 2000, "A moderation reason of 3 to 2000 characters is required", 400);
+  const notify = req.body?.notify !== false;
+  if (postgresMode) {
+    const client = await pgRepositories.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const found = await client.query("SELECT * FROM reviews WHERE id=$1 FOR UPDATE", [req.params.id]);
+      if (!found.rowCount) { const error = new Error("Review not found"); error.status = 404; throw error; }
+      const review = found.rows[0];
+      const updated = await client.query(
+        "UPDATE reviews SET verified=$2,moderation_reason=$3,moderated_at=now(),moderated_by_user_id=$4,updated_at=now() WHERE id=$1 RETURNING *",
+        [review.id, req.body.verified, reason, req.auth.id],
+      );
+      if (notify && review.customer_id) await client.query(
+        "INSERT INTO notifications(id,user_id,salon_id,type,payload) VALUES(gen_random_uuid(),$1,$2,$3,$4)",
+        [review.customer_id, review.salon_id, "review_moderation", { reviewId: review.id, verified: req.body.verified, reason }],
+      );
+      await client.query(
+        "INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'admin_review_moderated','review',$3,$4)",
+        [review.salon_id, req.auth.id, review.id, { verified: req.body.verified, reason, notify }],
+      );
+      await client.query("COMMIT");
+      return res.json(apiRow(updated.rows[0]));
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally { client.release(); }
+  }
+  const result = await mutate(async () => {
+    const data = await readData();
+    const review = data.reviews.find((item) => item.id === req.params.id);
+    assert(review, "Review not found", 404);
+    review.verified = req.body.verified;
+    review.moderationReason = reason;
+    review.moderatedAt = now();
+    review.moderatedByUserId = req.auth.id;
+    review.updatedAt = now();
+    if (notify && review.customerId) data.notifications.push({ id: id(), userId: review.customerId,
+      salonId: review.salonId || null, type: "review_moderation", payload: { reviewId: review.id, verified: review.verified, reason }, createdAt: now() });
+    audit(data, req.auth.id, "admin_review_moderated", "review", review.id, { verified: review.verified, reason, notify });
+    await writeData(data);
+    return review;
   });
   res.json(result);
 }));

@@ -1,7 +1,7 @@
 import { PhotoManager, photoUrl, Cover } from "./Photos.jsx";
 import SalonWizard from "./SalonWizard.jsx";
 import SignIn from "./SignIn.jsx";
-import React, { lazy, Suspense, useEffect, useRef, useState } from "react";
+import React, { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { API_BASE_URL, request } from "../api.js";
 import { QRCodeSVG } from "qrcode.react";
 import {
@@ -24,6 +24,7 @@ const MapView = lazy(() => import("./MapView.jsx"));
 const MapViewFallback = () => <div className="map-view map-view-loading" role="status">Loading interactive map…</div>;
 
 const activeVisitStatuses = new Set(["requested", "on_the_way", "checked_in", "waiting", "assigned", "serving", "paused"]);
+const staleWaitEstimateAfterMs = 15 * 60 * 1000;
 
 function salonIsBookable(salon) {
   return !salon.status || salon.status === "active";
@@ -71,6 +72,17 @@ function dateOffset(date, offset) {
   return `${value.getUTCFullYear()}-${String(value.getUTCMonth() + 1).padStart(2, "0")}-${String(value.getUTCDate()).padStart(2, "0")}`;
 }
 
+function formatAppointmentSummary(value, timeZone = "Asia/Kolkata") {
+  if (!value) return "Date unavailable";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "Date unavailable";
+  const dateLabel = dateAtTimezone(timeZone, date) === dateAtTimezone(timeZone)
+    ? "Today"
+    : new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", timeZone }).format(date);
+  const timeLabel = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit", timeZone }).format(date);
+  return `${dateLabel} · ${timeLabel}`;
+}
+
 function discoveryPath({ query, location, filters, sort, origin, bounds, offset = 0 }) {
   const params = new URLSearchParams();
   if (query.trim()) params.set("q", query.trim());
@@ -108,68 +120,109 @@ function safeImageSource(source) {
   }
 }
 
-function branchCodeCandidates(value) {
-  const raw = value.trim();
-  if (!raw) return [];
-  const candidates = new Set([raw]);
-  try {
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object") {
-      for (const key of ["branchId", "branch_id", "salonId", "salon_id"]) {
-        if (typeof parsed[key] === "string" && parsed[key].trim()) candidates.add(parsed[key].trim());
-      }
-    }
-  } catch {
-    // QR contents are commonly a URL or plain branch identifier.
-  }
-  try {
-    const parsed = new URL(raw, window.location.origin);
-    for (const key of ["branchId", "branch_id", "salonId", "salon_id"]) {
-      const value = parsed.searchParams.get(key);
-      if (value) candidates.add(value);
-    }
-    const pathId = parsed.pathname.split("/").filter(Boolean).at(-1);
-    if (pathId) candidates.add(decodeURIComponent(pathId));
-  } catch {
-    // Keep the raw value as a candidate for non-URL branch codes.
-  }
-  return [...candidates];
+function safeImageUrl(location) {
+  return photoUrl(location?.photoIds?.[0])
+    || safeImageSource(location?.imageUrl || location?.coverImageUrl || location?.photoUrl);
 }
 
-function CustomerVisitTracker({ visit, salon, services, onClose, onTheWay, onCheckIn, onCancel, busy }) {
+function CustomerVisitTracker({
+  visit, salon, barbers, services, payment, reviewed, reviewVisitId, reviewRating, reviewComment,
+  setReviewRating, setReviewComment, onSubmitReview, onCancelReview, onStartReview,
+  onClose, onTheWay, onCheckIn, onCancel, onReschedule, onScanQr, onViewHistory,
+  busy, error, syncError, lastRefreshAt
+}) {
   const dialogRef = useRef(null);
+  const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
+  const [now, setNow] = useState(Date.now());
+  const [isOnline, setIsOnline] = useState(() => typeof navigator === "undefined" || navigator.onLine);
   useEffect(() => {
     const dialog = dialogRef.current;
     dialog.showModal();
     return () => dialog.close();
   }, []);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 10000);
+    const updateOnline = () => setIsOnline(typeof navigator === "undefined" || navigator.onLine);
+    window.addEventListener("online", updateOnline);
+    window.addEventListener("offline", updateOnline);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("online", updateOnline);
+      window.removeEventListener("offline", updateOnline);
+    };
+  }, []);
 
   const imageUrl = safeImageSource(salon?.imageUrl || salon?.coverImageUrl || salon?.photoUrl);
-  const address = [salon?.address, salon?.locality, salon?.city].filter(Boolean).join(" · ");
+  const address = [salon?.locality, salon?.city].filter(Boolean).join(", ") || salon?.address;
+  const timeZone = salon?.timezone || "Asia/Kolkata";
   const status = visit.status;
   const isComplete = status === "completed";
+  const isNoShow = status === "no_show";
+  const isCancelled = status === "cancelled";
+  const isTerminal = isComplete || isNoShow || isCancelled;
   const isOnTheWay = ["on_the_way", "checked_in", "waiting", "assigned", "serving", "paused", "completed"].includes(status);
   const isArrived = Boolean(visit.physicalCheckedIn);
   const serviceStarted = ["serving", "paused", "completed"].includes(status);
   const estimatedTurn = visit.estimatedTurnAt || visit.estimatedStartAt;
-  const hasWaitEstimate = visit.estimatedWaitMinutes !== undefined && visit.estimatedWaitMinutes !== null;
-  const hasPosition = visit.position !== undefined && visit.position !== null;
+  const waitMinutes = Number(visit.estimatedWaitMinutes);
+  const hasWaitEstimate = visit.estimatedWaitMinutes !== undefined
+    && visit.estimatedWaitMinutes !== null && visit.estimatedWaitMinutes !== ""
+    && Number.isFinite(waitMinutes) && waitMinutes >= 0;
+  const queuePosition = Number(visit.position);
+  const hasPosition = visit.position !== undefined && visit.position !== null
+    && Number.isFinite(queuePosition) && queuePosition > 0;
+  const assignedBarberId = readField(visit, "assignedBarberId", "assigned_barber_id", "barberId", "barber_id");
+  const assignedBarber = barbers.find((barber) => barber.id === assignedBarberId);
+  const lastRefreshMs = lastRefreshAt == null ? NaN : Number(lastRefreshAt);
+  const refreshAge = Number.isFinite(lastRefreshMs) ? Math.max(0, now - lastRefreshMs) : NaN;
+  const refreshAgeLabel = !Number.isFinite(refreshAge)
+    ? "not available"
+    : refreshAge < 60000 ? "just now" : `${Math.floor(refreshAge / 60000)} min ago`;
+  const offline = !isOnline || Boolean(syncError);
+  const stale = !Number.isFinite(refreshAge) || refreshAge > 45000;
+  const freshnessMessage = offline
+    ? `Connection issue. Showing the last server update from ${refreshAgeLabel}.`
+    : stale
+      ? `Queue data may be stale. Last server update: ${refreshAgeLabel}.`
+      : `Updated ${refreshAgeLabel} · Refreshes automatically every 15 seconds.`;
+  const onTheWayAt = readField(visit, "onTheWayAt", "on_the_way_at")
+    || (status === "on_the_way" ? visit.updatedAt : null);
+  const calledAt = readField(visit, "calledAt", "called_at")
+    || (status === "assigned" ? visit.updatedAt : null);
+  const completedAt = readField(visit, "completedAt", "completed_at")
+    || (isComplete ? visit.updatedAt : null);
+  const arrivalLabels = {
+    early: "Arrival recorded as early by the salon.",
+    on_time: "Arrival recorded as on time by the salon.",
+    late_grace: "Arrival recorded within the salon's grace window.",
+    late: "Arrival recorded as late by the salon."
+  };
+  const arrivalClassification = readField(visit, "arrivalClassification", "arrival_classification");
+  const timeLabel = (value) => {
+    if (!value || Number.isNaN(new Date(value).getTime())) return "Unavailable";
+    return new Intl.DateTimeFormat("en-US", { timeZone, hour: "numeric", minute: "2-digit" }).format(new Date(value));
+  };
   const steps = [
-    { title: "Queue joined", detail: visit.createdAt ? formatDate(visit.createdAt) : "Visit recorded", complete: true, current: status === "requested" },
-    { title: "On the way", detail: isOnTheWay ? "The salon has been notified" : "Head to the salon when ready", complete: isOnTheWay, current: status === "on_the_way" },
-    { title: "Arrived at salon", detail: isArrived ? "Physical arrival confirmed" : "Check in at the front desk", complete: isArrived, current: isArrived && !serviceStarted },
-    { title: "Service starts", detail: serviceStarted ? "Your service is in progress" : "Your service will begin when the barber is ready", complete: serviceStarted, current: serviceStarted && !isComplete },
-    ...(isComplete ? [{ title: "Visit complete", detail: "Thanks for visiting", complete: true, current: false }] : [])
+    { title: "Queue joined", detail: visit.createdAt ? formatDate(visit.createdAt, { timeZone }) : "Time unavailable", complete: true, current: ["requested", "waiting"].includes(status) },
+    { title: "On the way", detail: onTheWayAt ? formatDate(onTheWayAt, { timeZone }) : isOnTheWay ? "The salon has been notified" : "Head to the salon when ready", complete: isOnTheWay, current: status === "on_the_way" },
+    { title: "Arrived at salon", detail: isArrived ? (visit.checkedInAt ? formatDate(visit.checkedInAt, { timeZone }) : "Arrival confirmed by the server") : "Check in at the front desk", complete: isArrived, current: isArrived && !serviceStarted },
+    { title: "Barber called", detail: calledAt ? formatDate(calledAt, { timeZone }) : assignedBarber ? "Your barber is assigned" : "Waiting for a barber assignment", complete: ["assigned", "serving", "paused", "completed"].includes(status), current: status === "assigned" },
+    { title: "In service", detail: serviceStarted ? "Service status is confirmed by the salon" : "Service begins when the salon updates your visit", complete: serviceStarted, current: ["serving", "paused"].includes(status) },
+    { title: "Completed", detail: completedAt ? formatDate(completedAt, { timeZone }) : "Waiting for salon confirmation", complete: isComplete, current: isComplete }
   ];
 
   return (
     <dialog ref={dialogRef} className="customer-tracker-overlay" aria-label="Live visit tracker"
       onCancel={(event) => { event.preventDefault(); onClose(); }}>
       <header className="customer-tracker-header">
+        <button type="button" className="tracker-close" onClick={onClose} aria-label="Back to bookings">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M19 12H5m7 7-7-7 7-7" /></svg>
+        </button>
         <div className="tracker-brand"><span aria-hidden="true">✂</span> TrimTime</div>
-        <div className="tracker-live"><span /> Live</div>
-        <button type="button" className="tracker-close" onClick={onClose} aria-label="Close live visit tracker">Done</button>
-        <h1>Live queue</h1>
+        <span aria-hidden="true" />
+        <h1>{isComplete ? "Visit complete" : isNoShow ? "No-show" : isCancelled ? "Visit cancelled" : "Live queue"}
+          {!isTerminal && <span className={`tracker-live${offline ? " offline" : ""}`}><i />{offline ? "Offline" : "Live"}</span>}
+        </h1>
       </header>
       <main className="customer-tracker-content">
         <section className="tracker-salon-card">
@@ -177,16 +230,23 @@ function CustomerVisitTracker({ visit, salon, services, onClose, onTheWay, onChe
           <div className="tracker-salon-name"><h2>{salon?.name || "Salon visit"}</h2><p>{address || "Location details unavailable"}</p></div>
           {visit.tokenNumber && <div className="tracker-token"><span>Token</span><strong>{visit.tokenNumber}</strong></div>}
         </section>
-        <section className="tracker-wait-card" aria-label="Queue wait estimate">
-          <span>{hasWaitEstimate ? "Estimated wait" : "Wait estimate"}</span>
-          <strong>{hasWaitEstimate ? `${visit.estimatedWaitMinutes} min` : "Unavailable"}</strong>
-          <small>{hasPosition ? `Queue position ${visit.position}` : "Position not provided"}</small>
+        <section className="tracker-wait-card" aria-label="Server-provided queue wait estimate">
+          <div className="tracker-wait-ring">
+            <svg aria-hidden="true" viewBox="0 0 180 180"><circle cx="90" cy="90" r="77" /></svg>
+            <div><span>Estimated wait</span><strong>{hasWaitEstimate ? `${waitMinutes} min` : "Unavailable"}</strong></div>
+          </div>
+          <p>Server estimate · not a guaranteed start time</p>
         </section>
         <section className="tracker-queue-facts">
-          <article><span aria-hidden="true">♧</span><strong>{hasPosition ? visit.position : "—"}</strong><small>{hasPosition ? "Queue position" : "Position unavailable"}</small></article>
-          <article><span aria-hidden="true">◷</span><strong>{estimatedTurn ? formatDate(estimatedTurn) : "—"}</strong><small>{estimatedTurn ? "Estimated turn" : "Turn time unavailable"}</small></article>
+          <article><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><circle cx="9" cy="8" r="3" /><path d="M3.5 19v-1.2a5.5 5.5 0 0 1 11 0V19M16 5.5a3 3 0 0 1 0 5.8M18 14a4 4 0 0 1 2.5 3.8V19" /></svg><strong>{hasPosition ? queuePosition === 1 ? "Next" : `${queuePosition - 1}` : "—"}</strong><small>{hasPosition ? queuePosition === 1 ? "Next up" : "Ahead of you" : "Position unavailable"}</small></article>
+          <article><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="3.5" y="5" width="17" height="16" rx="3" /><path d="M7.5 3v4M16.5 3v4M3.5 10h17" /></svg><strong>{estimatedTurn ? timeLabel(estimatedTurn) : "—"}</strong><small>{estimatedTurn ? "Estimated turn" : "Turn time unavailable"}</small></article>
         </section>
+        <p className="tracker-barber"><span>Barber</span><strong>{assignedBarber?.name || "Not assigned yet"}</strong></p>
         <p className="tracker-service"><span>YOUR SERVICE</span><strong><ServiceName serviceIds={visit.serviceIds} serviceId={visit.serviceId} services={services} /></strong></p>
+        <p className={`tracker-freshness${offline || stale ? " stale" : ""}`} role="status" aria-live="polite">{freshnessMessage}</p>
+        {arrivalClassification && <p className="tracker-arrival-result">{arrivalLabels[arrivalClassification] || `Arrival recorded: ${arrivalClassification.replaceAll("_", " ")}.`}</p>}
+        {isNoShow && <p className="tracker-terminal-note">The salon recorded this visit as a no-show. Any follow-up or rebooking must be confirmed by the salon.</p>}
+        {isCancelled && <p className="tracker-terminal-note">This visit was cancelled by the server.</p>}
         <ol className="tracker-timeline" aria-label="Visit progress">
           {steps.map((step) => (
             <li className={`${step.complete ? "complete" : ""}${step.current ? " current" : ""}`} key={step.title}>
@@ -195,46 +255,104 @@ function CustomerVisitTracker({ visit, salon, services, onClose, onTheWay, onChe
             </li>
           ))}
         </ol>
-        {!visit.physicalCheckedIn && <p className="tracker-arrival-note">On the way is not check-in. Confirm arrival only when you're physically at the salon.</p>}
+        {!isArrived && !isTerminal && <p className="tracker-arrival-note">On the way is not check-in. Confirm arrival only when you're physically at the salon.</p>}
+        {isComplete && (
+          <section className="tracker-completion-card" aria-labelledby="tracker-completion-heading">
+            <h2 id="tracker-completion-heading">Visit receipt</h2>
+            {payment
+              ? <div className="tracker-receipt">
+                  <strong>{formatCurrency(payment.amount ?? payment.amountInr ?? payment.amount_inr)}</strong>
+                  <span>Paid at salon · {(payment.method || payment.paymentMethod || "payment").toUpperCase()}</span>
+                  <small>{payment.createdAt ? `Recorded ${formatDate(payment.createdAt, { timeZone })}` : "Payment recorded by the salon"}</small>
+                  {payment.id && <small>Reference {payment.id}</small>}
+                </div>
+              : <p>No paid receipt has been recorded by the salon yet.</p>}
+            {reviewed
+              ? <p className="tracker-review-done">Review submitted for this visit.</p>
+              : reviewVisitId === visit.id
+                ? <form className="tracker-review-form" onSubmit={onSubmitReview}>
+                    <SelectField label="Rating" value={reviewRating} onChange={(event) => setReviewRating(event.target.value)} required>
+                      {[5, 4, 3, 2, 1].map((rating) => <option value={rating} key={rating}>{rating} / 5</option>)}
+                    </SelectField>
+                    <Field label="Comment (optional)">
+                      <textarea value={reviewComment} maxLength={2000} onChange={(event) => setReviewComment(event.target.value)} rows={3} />
+                    </Field>
+                    <div className="button-row">
+                      <button className="button button-primary" disabled={busy} type="submit">{busy ? "Submitting…" : "Submit review"}</button>
+                      <button className="button button-secondary" disabled={busy} type="button" onClick={onCancelReview}>Cancel</button>
+                    </div>
+                  </form>
+                : <button type="button" className="button button-secondary tracker-review-action" onClick={onStartReview}>Leave a review</button>}
+          </section>
+        )}
       </main>
       <footer className="customer-tracker-actions">
-        {status === "requested" && <button type="button" className="button button-primary" disabled={busy} onClick={onTheWay}>I'm on my way</button>}
-        {!visit.physicalCheckedIn && ["on_the_way", "requested"].includes(status) && <button type="button" className="button button-secondary" disabled={busy} onClick={onCheckIn}>I've arrived</button>}
-        {!isComplete && <button type="button" className="tracker-cancel" disabled={busy} onClick={onCancel}>Cancel visit</button>}
+        {error && <Feedback error={error} />}
+        {status === "requested" && <button type="button" className="button button-primary" disabled={busy} onClick={onTheWay}>I'm on my way <span aria-hidden="true">→</span></button>}
+        {!isArrived && !isTerminal && <button type="button" className="button button-secondary" disabled={busy} onClick={onCheckIn}>I've arrived</button>}
+        {!isArrived && !isTerminal && <button type="button" className="button button-secondary" disabled={busy} onClick={onScanQr}>Scan salon QR</button>}
+        {onReschedule && !isTerminal && <button type="button" className="button button-secondary" disabled={busy} onClick={onReschedule}>Reschedule appointment</button>}
+        {isComplete && <button type="button" className="button button-primary" onClick={onViewHistory}>View history and receipts</button>}
+        {(isNoShow || isCancelled) && <button type="button" className="button button-secondary" onClick={onViewHistory}>View visit history</button>}
+        {!isTerminal && !cancelConfirmOpen && <button type="button" className="tracker-cancel" disabled={busy} onClick={() => setCancelConfirmOpen(true)}>Cancel visit</button>}
+        {!isTerminal && cancelConfirmOpen && (
+          <div className="tracker-cancel-confirm" role="group" aria-label="Confirm visit cancellation">
+            <p>The salon's cancellation policy will be checked by the server. Your visit stays unchanged if cancellation is not allowed.</p>
+            <button type="button" className="button button-primary" disabled={busy} onClick={onCancel}>{busy ? "Cancelling…" : "Confirm cancellation"}</button>
+            <button type="button" className="tracker-cancel" disabled={busy} onClick={() => setCancelConfirmOpen(false)}>Keep visit</button>
+          </div>
+        )}
       </footer>
     </dialog>
   );
 }
 
-function QrWalkInScreen({ customerName, visits, appointments, refresh, setPage }) {
-  const [visitName, setVisitName] = useState(customerName);
-  const [locations, setLocations] = useState([]);
-  const [locationsLoading, setLocationsLoading] = useState(true);
-  const [locationsError, setLocationsError] = useState("");
-  const [branchCode, setBranchCode] = useState("");
+function QrWalkInScreen({
+  visits, appointments, setPage, initialCode, onCodeConsumed, onStartVisit, onOpenTracker
+}) {
+  const [branchCode, setBranchCode] = useState(initialCode || "");
   const [matches, setMatches] = useState([]);
   const [selectedLocation, setSelectedLocation] = useState(null);
-  const [selectedServiceIds, setSelectedServiceIds] = useState([]);
   const [cameraOpen, setCameraOpen] = useState(false);
   const [cameraError, setCameraError] = useState("");
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [verifying, setVerifying] = useState(false);
   const videoRef = useRef(null);
+  const verifyLock = useRef(false);
+  const processedInitialCode = useRef("");
+
+  async function verifyBranchValue(value) {
+    const code = String(value || "").trim();
+    if (!code || verifyLock.current) return;
+    verifyLock.current = true;
+    setVerifying(true);
+    setError("");
+    setSelectedLocation(null);
+    setMatches([]);
+    try {
+      const result = await request("/api/public/branch-preview", {
+        method: "POST",
+        body: JSON.stringify({ code }),
+      });
+      const locations = result.locations || [];
+      if (locations.length === 1) setSelectedLocation(locations[0]);
+      else if (locations.length > 1) setMatches(locations);
+      else setError("No active branch matches this code. Ask staff for help.");
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      verifyLock.current = false;
+      setVerifying(false);
+    }
+  }
 
   useEffect(() => {
-    let active = true;
-    request("/api/discovery?limit=100")
-      .then((result) => {
-        if (active) setLocations(result.items || []);
-      })
-      .catch((requestError) => {
-        if (active) setLocationsError(requestError.message);
-      })
-      .finally(() => {
-        if (active) setLocationsLoading(false);
-      });
-    return () => { active = false; };
-  }, []);
+    if (!initialCode || processedInitialCode.current === initialCode) return;
+    processedInitialCode.current = initialCode;
+    setBranchCode(initialCode);
+    void verifyBranchValue(initialCode);
+    onCodeConsumed();
+  }, [initialCode]);
 
   useEffect(() => {
     if (!cameraOpen) return undefined;
@@ -243,7 +361,7 @@ function QrWalkInScreen({ customerName, visits, appointments, refresh, setPage }
     let scanTimer;
     const startCamera = async () => {
       if (!("BarcodeDetector" in window) || !navigator.mediaDevices?.getUserMedia) {
-        setCameraError("Camera QR scanning isn't supported here. Enter the branch code below instead.");
+        setCameraError("Camera scanning is unavailable. Enter the branch code or ask staff for help.");
         setCameraOpen(false);
         return;
       }
@@ -265,8 +383,10 @@ function QrWalkInScreen({ customerName, visits, appointments, refresh, setPage }
           try {
             const results = await detector.detect(videoRef.current);
             if (results[0]?.rawValue) {
-              setBranchCode(results[0].rawValue);
+              const scannedCode = results[0].rawValue;
+              setBranchCode(scannedCode);
               setCameraOpen(false);
+              void verifyBranchValue(scannedCode);
               return;
             }
             scanTimer = window.setTimeout(scan, 250);
@@ -279,8 +399,8 @@ function QrWalkInScreen({ customerName, visits, appointments, refresh, setPage }
       } catch (cameraRequestError) {
         const denied = cameraRequestError.name === "NotAllowedError" || cameraRequestError.name === "SecurityError";
         setCameraError(denied
-          ? "Camera permission is unavailable. Enter the branch code manually."
-          : "Couldn't start the camera. Enter the branch code manually.");
+          ? "Camera permission is unavailable. Enter the branch code or ask staff for help."
+          : "Couldn't start the camera. Enter the branch code or ask staff for help.");
         setCameraOpen(false);
       }
     };
@@ -293,7 +413,9 @@ function QrWalkInScreen({ customerName, visits, appointments, refresh, setPage }
     };
   }, [cameraOpen]);
 
-  const canScan = "BarcodeDetector" in window && Boolean(navigator.mediaDevices?.getUserMedia);
+  const canScan = typeof window !== "undefined"
+    && "BarcodeDetector" in window
+    && Boolean(navigator.mediaDevices?.getUserMedia);
   const matchingVisits = selectedLocation ? visits.filter((visit) =>
     visit.salonId === selectedLocation.salonId
     && (visit.branchId || null) === (selectedLocation.branchId || null)
@@ -301,160 +423,84 @@ function QrWalkInScreen({ customerName, visits, appointments, refresh, setPage }
     && ["requested", "on_the_way"].includes(visit.status)
     && !visit.physicalCheckedIn) : [];
 
-  async function verifyBranch(event) {
+  function verifyBranch(event) {
     event.preventDefault();
-    setError("");
-    setSelectedLocation(null);
-    setSelectedServiceIds([]);
-    const candidates = branchCodeCandidates(branchCode);
-    let found = locations.filter((location) =>
-      candidates.some((candidate) =>
-        [location.branchId, location.salonId, location.id].some((id) => id && String(id).toLowerCase() === candidate.toLowerCase())));
-    let publicTokenError = "";
-    if (!found.length) {
-      for (const candidate of candidates) {
-        try {
-          const publicQueue = await request(`/api/public/queue/${encodeURIComponent(candidate)}`);
-          found = locations.filter((location) =>
-            location.salonId === publicQueue.salonId
-            && (!publicQueue.branchId || location.branchId === publicQueue.branchId));
-          if (found.length) break;
-        } catch (requestError) {
-          publicTokenError = requestError.message;
-        }
-      }
-    }
-    if (!found.length) {
-      setMatches([]);
-      setError(publicTokenError || "No active branch matches this QR or code. Check it with the salon and try again.");
-      return;
-    }
-    if (found.length === 1) {
-      setSelectedLocation(found[0]);
-      return;
-    }
-    setMatches(found);
+    void verifyBranchValue(branchCode);
   }
 
-  async function checkInAppointment(visit) {
-    setBusy(true);
-    setError("");
-    try {
-      await request(`/api/engine/visits/${visit.id}/check-in`, { method: "POST" });
-      await refresh();
-      setPage("bookings");
-    } catch (requestError) {
-      setError(requestError.message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function joinQueue() {
-    if (!selectedLocation || !visitName.trim() || !selectedServiceIds.length) return;
-    setBusy(true);
-    setError("");
-    try {
-      await request("/api/engine/visits", {
-        method: "POST",
-        body: JSON.stringify({
-          customer: visitName.trim(),
-          salonId: selectedLocation.salonId,
-          branchId: selectedLocation.branchId || null,
-          serviceId: selectedServiceIds[0],
-          serviceIds: selectedServiceIds,
-          channel: "qr"
-        })
-      });
-      await refresh();
-      setPage("bookings");
-    } catch (requestError) {
-      setError(requestError.message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  const toggleService = (serviceId) => {
-    setSelectedServiceIds((current) => current.includes(serviceId)
-      ? current.filter((id) => id !== serviceId)
-      : [...current, serviceId]);
-  };
-  const selectLocation = (location) => {
+  function selectLocation(location) {
     setSelectedLocation(location);
     setMatches([]);
-    setSelectedServiceIds([]);
     setError("");
-  };
+  }
 
   return (
     <section className="workspace customer-qr-page">
       <header className="customer-qr-heading">
+        <button type="button" className="qr-back-button" aria-label="Back to Explore" onClick={() => setPage("explore")}>
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M19 12H5m7 7-7-7 7-7" /></svg>
+        </button>
         <div><h1>Scan salon QR</h1><p>Walk-in or appointment check-in</p></div>
       </header>
       <div className={`qr-camera-frame${cameraOpen ? " scanning" : ""}`}>
-        {cameraOpen ? <video ref={videoRef} autoPlay playsInline aria-label="Camera QR scanner" /> : <div className="qr-camera-placeholder"><span aria-hidden="true">⌗</span><strong>Align QR in frame</strong><small>Scan a published TrimTime branch QR</small></div>}
+        {cameraOpen
+          ? <video ref={videoRef} autoPlay playsInline aria-label="Camera QR scanner" />
+          : <button type="button" className="qr-camera-placeholder" disabled={!canScan || verifying} onClick={() => { setCameraError(""); setCameraOpen(true); }}>
+              <strong>Align QR in frame</strong>
+              {canScan && <small>Tap to open camera</small>}
+            </button>}
         <i className="qr-corner top-left" /><i className="qr-corner top-right" /><i className="qr-corner bottom-left" /><i className="qr-corner bottom-right" />
       </div>
-      <div className="qr-camera-actions">
-        <button type="button" className="button button-secondary" disabled={!canScan || cameraOpen} onClick={() => { setCameraError(""); setCameraOpen(true); }}>
-          {cameraOpen ? "Scanning…" : canScan ? "Open camera" : "Camera unavailable"}
-        </button>
-        {cameraOpen && <button type="button" className="button button-quiet" onClick={() => setCameraOpen(false)}>Stop camera</button>}
-      </div>
+      {!canScan && <p className="qr-camera-fallback" role="status">Camera unavailable. Enter the branch code or ask staff for help.</p>}
+      {cameraOpen && <div className="qr-camera-actions">
+        <button type="button" className="button button-secondary" onClick={() => setCameraOpen(false)}>Stop camera</button>
+      </div>}
       {cameraError && <p className="qr-message" role="status">{cameraError}</p>}
-      <form className="qr-code-form" onSubmit={verifyBranch}>
+      <form id="qr-branch-form" className="qr-code-form" onSubmit={verifyBranch}>
         <label htmlFor="qr-branch-code">Or enter branch code</label>
-        <input id="qr-branch-code" autoComplete="off" value={branchCode} onChange={(event) => setBranchCode(event.target.value)} placeholder="Paste branch code or QR text" />
-        <p>After verification, confirm the salon and choose a service or check in to an existing appointment.</p>
-        <button type="submit" className="button qr-verify-button" disabled={locationsLoading || !branchCode.trim()}>
-          {locationsLoading ? "Loading published branches…" : "Verify branch code"} <span aria-hidden="true">→</span>
-        </button>
+        <input id="qr-branch-code" autoComplete="off" autoCapitalize="characters" value={branchCode} onChange={(event) => {
+          setBranchCode(event.target.value);
+          setSelectedLocation(null);
+          setMatches([]);
+          setError("");
+        }} placeholder="e.g. TT-ABC12345" />
+        <p>After scan, confirm the salon and choose join queue or check in.</p>
+        {error && <Feedback error={error} />}
       </form>
-      {locationsError && <Feedback error={locationsError} />}
-      {error && <Feedback error={error} />}
+      {verifying && <p className="loading-inline qr-verifying" role="status">Verifying branch…</p>}
       {matches.length > 1 && <section className="qr-branch-options" aria-label="Choose branch">
         <h2>Select your branch</h2>
-        {matches.map((location) => <button type="button" key={location.branchId || location.id} onClick={() => selectLocation(location)}>
+        {matches.map((location) => <button type="button" key={location.branchId || location.salonId} onClick={() => selectLocation(location)}>
           <strong>{location.branchName || location.name}</strong><span>{[location.locality, location.city].filter(Boolean).join(" · ") || location.address}</span>
         </button>)}
       </section>}
       {selectedLocation && <section className="qr-confirmation">
         <div className="qr-branch-card">
           <span className="qr-branch-mark" aria-hidden="true">✓</span>
-          <div><p>Verified branch</p><h2>{selectedLocation.branchName || selectedLocation.name}</h2><span>{[selectedLocation.address, selectedLocation.locality, selectedLocation.city].filter(Boolean).join(" · ") || "Address not published"}</span></div>
+          <div><p>Verified branch · {selectedLocation.branchCode}</p><h2>{selectedLocation.branchName || selectedLocation.name}</h2><span>{[selectedLocation.address, selectedLocation.locality, selectedLocation.city].filter(Boolean).join(" · ") || "Address not published"}</span></div>
         </div>
-        {!visitName.trim() && <label className="qr-customer-name" htmlFor="qr-customer-name">
-          Your name
-          <input id="qr-customer-name" autoComplete="name" value={visitName} onChange={(event) => setVisitName(event.target.value)} />
-        </label>}
         {matchingVisits.length > 0 && <div className="qr-appointment-checkins">
           <h3>Your appointment at this branch</h3>
           {matchingVisits.map((visit) => {
             const appointment = appointments.find((item) => item.id === visit.appointmentId);
             return <div key={visit.id}>
               <span>{formatDate(appointment?.startAt || appointment?.startsAt || visit.appointmentAt)}</span>
-              <button type="button" className="button button-secondary" disabled={busy} onClick={() => checkInAppointment(visit)}>Check in</button>
+              <button type="button" className="button button-secondary" onClick={() => onOpenTracker(visit.id)}>Open check-in</button>
             </div>;
           })}
         </div>}
-        <div className="qr-service-list">
-          <h3>Choose services to join the queue</h3>
-          {!selectedLocation.services?.length ? <EmptyState title="No services published">Ask the salon to publish active services before joining the queue.</EmptyState> :
-            selectedLocation.services.map((service) => {
-              const checked = selectedServiceIds.includes(service.id);
-              return <button type="button" className={`qr-service-option${checked ? " selected" : ""}`} aria-pressed={checked} key={service.id} onClick={() => toggleService(service.id)}>
-                <span className="qr-service-check">{checked ? "✓" : ""}</span><strong>{service.name}</strong><span>{formatCurrency(service.price)}</span>
-                <small>{service.duration} min</small>
-              </button>;
-            })}
-        </div>
-        <button type="button" className="button qr-join-button" disabled={busy || !selectedServiceIds.length || !visitName.trim()} onClick={joinQueue}>
-          {busy ? "Joining the live queue…" : "Join queue"} <span aria-hidden="true">→</span>
-        </button>
-        <p className="qr-queue-note">Queue position and waiting time will be shown only when confirmed by the salon's scheduling service.</p>
+        <p className="qr-queue-note">Joining a walk-in opens the visit composer. Your queue visit is created only after you confirm there.</p>
       </section>}
-      {locationsLoading && <div className="loading-inline" role="status">Loading published salon branches…</div>}
+      <button
+        type={selectedLocation ? "button" : "submit"}
+        form={selectedLocation ? undefined : "qr-branch-form"}
+        className="button qr-verify-button"
+        disabled={verifying || (!selectedLocation && !branchCode.trim())}
+        onClick={selectedLocation ? () => onStartVisit(selectedLocation) : undefined}
+      >
+        {verifying ? "Verifying…" : selectedLocation ? "Continue to visit composer" : "Verify branch code"}
+        <span aria-hidden="true">→</span>
+      </button>
     </section>
   );
 }
@@ -468,7 +514,10 @@ function SalonSelect({ salons, value, onChange, required = true }) {
   );
 }
 
-function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPage, signOut, dataLoading }) {
+function CustomerWorkspace({
+  onMobileVerified, page, data, user, refresh, setPage, signOut, dataLoading, syncError, lastRefreshAt,
+  qrLaunchCode, setQrLaunchCode
+}) {
   const salons = data.salons.filter(salonIsBookable);
   const [query, setQuery] = useState("");
   const [locationQuery, setLocationQuery] = useState("");
@@ -480,19 +529,24 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
   const [savedFilters, setSavedFilters] = useState(emptyDiscoveryFilters);
   const [savedDraftFilters, setSavedDraftFilters] = useState(emptyDiscoveryFilters);
   const [savedSort, setSavedSort] = useState("name");
+  const [removedSavedSalon, setRemovedSavedSalon] = useState(null);
   const [discovery, setDiscovery] = useState([]);
   const [discoveryServices, setDiscoveryServices] = useState([]);
   const [discoveryLoading, setDiscoveryLoading] = useState(false);
   const [discoveryError, setDiscoveryError] = useState("");
   const [discoveryHasMore, setDiscoveryHasMore] = useState(false);
   const [discoveryOffset, setDiscoveryOffset] = useState(0);
+  const [freshnessClock, setFreshnessClock] = useState(() => Date.now());
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
   const [locationPickerOpen, setLocationPickerOpen] = useState(false);
   const [filters, setFilters] = useState(emptyDiscoveryFilters);
   const [draftFilters, setDraftFilters] = useState(emptyDiscoveryFilters);
   const [sort, setSort] = useState("name");
   const [viewMode, setViewMode] = useState("list");
+  const previousViewMode = useRef(viewMode);
+  const listScrollPosition = useRef(0);
   const [mapBounds, setMapBounds] = useState(null);
+  const [mapViewport, setMapViewport] = useState(null);
   const [searchedBounds, setSearchedBounds] = useState(null);
   const {
     origin, selectingOrigin, promptOpen, highlight, guidance, announcement,
@@ -512,15 +566,19 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
   const [availabilitySlots, setAvailabilitySlots] = useState([]);
   const [availabilityLoading, setAvailabilityLoading] = useState(false);
   const [availabilityError, setAvailabilityError] = useState("");
+  const [availabilityRefreshToken, setAvailabilityRefreshToken] = useState(0);
   const [showAllSlots, setShowAllSlots] = useState(false);
   const [servicePickerOpen, setServicePickerOpen] = useState(false);
   const [reschedulingAppointmentId, setReschedulingAppointmentId] = useState("");
   const [mode, setMode] = useState("appointment");
+  const [bookingChannel, setBookingChannel] = useState("walk_in");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [reviewVisitId, setReviewVisitId] = useState("");
   const [trackedVisitId, setTrackedVisitId] = useState(() => window.history.state?.trackedVisitId || "");
+  const [appointmentDetailsId, setAppointmentDetailsId] = useState("");
+  const [appointmentCancelConfirmOpen, setAppointmentCancelConfirmOpen] = useState(false);
   useEffect(() => {
     const restoreTracker = (event) => setTrackedVisitId(event.state?.trackedVisitId || "");
     window.addEventListener("popstate", restoreTracker);
@@ -535,10 +593,17 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
   const [reviewComment, setReviewComment] = useState("");
   const [bookingView, setBookingView] = useState("active");
   const [historyFilter, setHistoryFilter] = useState("completed");
+  const [historyStartDate, setHistoryStartDate] = useState("");
+  const [historyEndDate, setHistoryEndDate] = useState("");
+  const [historyDetailId, setHistoryDetailId] = useState("");
   const savedSalons = data.savedSalons || [];
   const savedSalonIds = new Set(savedSalons.map((salon) => salon.id));
   const reviewedVisitIds = new Set(data.reviews.map((review) => review.visitId || review.visit_id).filter(Boolean));
   const selectedSalon = salons.find((salon) => salon.id === salonId);
+  const selectedBranch = (data.branches || []).find((branch) =>
+    branch.id === (branchId || selectedSalon?.branchId));
+  const selectedSalonLocation = selectedBranch?.locality || selectedBranch?.city
+    || selectedSalon?.locality || selectedSalon?.address;
   useEffect(() => {
     if (page !== "book") setSuccess("");
   }, [page]);
@@ -581,6 +646,12 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
       window.clearTimeout(timer);
     };
   }, [page, query, locationQuery, filtersKey, sort, originKey, boundsKey]);
+
+  useEffect(() => {
+    if (page !== "explore") return undefined;
+    const timer = window.setInterval(() => setFreshnessClock(Date.now()), 60000);
+    return () => window.clearInterval(timer);
+  }, [page]);
 
   useEffect(() => {
     if (page !== "saved") return undefined;
@@ -652,13 +723,29 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
       })
       .finally(() => { if (active) setAvailabilityLoading(false); });
     return () => { active = false; };
-  }, [page, mode, salonId, branchId, selectedServiceKey, availabilityDate, barberId]);
+  }, [page, mode, salonId, branchId, selectedServiceKey, availabilityDate, barberId, availabilityRefreshToken]);
 
   const selectedLocation = discovery.find((item) =>
     (item.branchId || item.salonId || item.id) === selectedLocationId) || null;
   const mapCenter = origin || selectedLocation
     || discovery.find((item) => item.latitude !== null && item.latitude !== undefined
       && item.longitude !== null && item.longitude !== undefined) || null;
+  const mapAreaLabel = locationQuery.trim() || (origin
+    ? "Selected location"
+    : [selectedLocation?.locality, selectedLocation?.city].filter(Boolean).join(", ") || "Choose a location");
+  const selectedLocationImage = selectedLocation ? safeImageUrl(selectedLocation) : null;
+
+  useLayoutEffect(() => {
+    if (previousViewMode.current === "map" && viewMode === "list") {
+      window.scrollTo(0, listScrollPosition.current);
+    }
+    previousViewMode.current = viewMode;
+  }, [viewMode]);
+
+  function changeDiscoveryView(nextMode) {
+    if (viewMode === "list" && nextMode === "map") listScrollPosition.current = window.scrollY;
+    setViewMode(nextMode);
+  }
 
   function chooseSalon(id, selectedBranchId = null, serviceIds = [], preferredBarberId = "") {
     setDetailLocationId(null);
@@ -671,6 +758,7 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
     setShowAllSlots(false);
     setServicePickerOpen(false);
     setReschedulingAppointmentId("");
+    setBookingChannel("walk_in");
     const salon = salons.find((item) => item.id === id);
     setAvailabilityDate(dateAtTimezone(salon?.timezone || "Asia/Kolkata"));
     setPage("book");
@@ -681,10 +769,17 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
     setError("");
     setSuccess("");
     try {
+      const isSaved = savedSalonIds.has(salonId);
       await request(`/api/me/saved-salons/${encodeURIComponent(salonId)}`, {
-        method: savedSalonIds.has(salonId) ? "DELETE" : "PUT"
+        method: isSaved ? "DELETE" : "PUT"
       });
-      setSuccess(savedSalonIds.has(salonId) ? "Salon removed from Saved." : "Salon added to Saved.");
+      if (isSaved) {
+        const removed = data.savedSalons.find((salon) => salon.id === salonId);
+        setRemovedSavedSalon(removed ? { ...removed } : null);
+      } else {
+        setRemovedSavedSalon(null);
+      }
+      setSuccess(isSaved ? "Salon removed from Saved." : "Salon added to Saved.");
       await refresh();
     } catch (requestError) {
       setError(requestError.message);
@@ -728,6 +823,7 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
     setSelectedServiceIds(serviceIds);
     setBarberId("");
     setMode("appointment");
+    setBookingChannel("walk_in");
     setStartAt("");
     setShowAllSlots(false);
     setServicePickerOpen(false);
@@ -810,6 +906,7 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
     setError("");
     setSuccess("");
     try {
+      let createdVisit = null;
       if (mode === "appointment") {
         await request(reschedulingAppointmentId
           ? `/api/appointments/${reschedulingAppointmentId}/reschedule`
@@ -826,11 +923,11 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
           })
         });
         setSuccess(reschedulingAppointmentId
-          ? "Appointment rescheduled. The server confirmed the selected barber and time."
-          : "Appointment request sent. The server confirmed the selected barber and time.");
+          ? "Appointment rescheduled. The server confirmed the new time."
+          : "Appointment request sent. The server confirmed your appointment.");
         setReschedulingAppointmentId("");
       } else {
-        await request("/api/engine/visits", {
+        createdVisit = await request("/api/engine/visits", {
           method: "POST",
           body: JSON.stringify({
             customer: customerName.trim(),
@@ -839,14 +936,23 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
             serviceId,
             serviceIds: selectedServiceIds,
             preferredBarberId: barberId || null,
-            channel: "walk_in"
+            channel: bookingChannel
           })
         });
         setSuccess("You're in the queue. Your visit status will update here.");
       }
       await refresh();
       setStartAt("");
+      if (bookingChannel === "qr" && createdVisit?.id) {
+        setPage("bookings");
+        openTracker(createdVisit.id);
+      }
     } catch (requestError) {
+      if (requestError.status === 409 && mode === "appointment") {
+        setStartAt("");
+        setAvailabilitySlots([]);
+        setAvailabilityRefreshToken((token) => token + 1);
+      }
       setError(requestError.message);
     } finally {
       setBusy(false);
@@ -862,6 +968,8 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
         method: "PATCH",
         body: JSON.stringify({ status: "cancelled" })
       });
+      setTrackedVisitId("");
+      window.history.back();
       setSuccess("Visit cancelled.");
       await refresh();
     } catch (requestError) {
@@ -880,6 +988,9 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
         method: "PATCH",
         body: JSON.stringify({ status: "cancelled" })
       });
+      setAppointmentDetailsId("");
+      setAppointmentCancelConfirmOpen(false);
+      if (window.history.state?.trimtimeSheet) window.history.back();
       setSuccess("Appointment cancelled.");
       await refresh();
     } catch (requestError) {
@@ -951,6 +1062,11 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
       if (Number(location.minimumPrice) === Number(location.maximumPrice)) return formatCurrency(location.minimumPrice);
       return `${formatCurrency(location.minimumPrice)} – ${formatCurrency(location.maximumPrice)}`;
     };
+    const hasStaleWaitEstimate = (location) => {
+      if (location.waitMinutes == null || Number(location.waitMinutes) <= 0) return false;
+      const lastUpdate = Date.parse(location.waitEstimateUpdatedAt || "");
+      return !Number.isFinite(lastUpdate) || freshnessClock - lastUpdate > staleWaitEstimateAfterMs;
+    };
     const locationKey = (location) => location.branchId || location.salonId || location.id;
     const detailLocation = discovery.find((location) =>
       locationKey(location) === detailLocationId) || null;
@@ -961,10 +1077,6 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
       : [];
     const selectedLocationLabel = locationQuery.trim()
       || (origin ? "Current location" : "Choose location");
-    const safeImageUrl = (location) => {
-      return photoUrl(location.photoIds?.[0]) || safeImageSource(location.imageUrl || location.coverImageUrl || location.photoUrl);
-    };
-
     return (
       <section className={`workspace customer-explore${viewMode === "map" ? " is-map-view" : ""}`}>
         <header className="customer-explore-header">
@@ -975,30 +1087,50 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
             </svg>
             <span>TrimTime</span>
           </button>
-          <button type="button" className="customer-location-button" onClick={() => { stopLocationRequest(); setLocationPickerOpen(true); }} aria-label={`Choose search location. Current: ${selectedLocationLabel}`}>
-            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z" /><circle cx="12" cy="10" r="2.5" />
-            </svg>
-            <span>{selectedLocationLabel}</span>
-            <svg className="customer-location-chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m7 10 5 5 5-5" /></svg>
-          </button>
+          {viewMode !== "map" && (
+            <button type="button" className="customer-location-button" onClick={() => { stopLocationRequest(); setLocationPickerOpen(true); }} aria-label={`Choose search location. Current: ${selectedLocationLabel}`}>
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z" /><circle cx="12" cy="10" r="2.5" />
+              </svg>
+              <span>{selectedLocationLabel}</span>
+              <svg className="customer-location-chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m7 10 5 5 5-5" /></svg>
+            </button>
+          )}
           <div className="customer-explore-quick-actions">
             <button type="button" aria-label="Notifications" onClick={() => setPage("notifications")}>
               <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4" /><path d="M20 3v4M18 5h4" /></svg>
+            </button>
+            <button type="button" aria-label="Scan salon QR" onClick={() => setPage("qr")}>
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h-3zM20 14v2M17 20h4M20 18v3" /></svg>
             </button>
             <button type="button" className="customer-profile-shortcut" aria-label="Profile" onClick={() => setPage("profile")}>
               {(user.displayName || user.name || "T").trim().slice(0, 1).toUpperCase() || "T"}
             </button>
           </div>
         </header>
-        <div className="customer-explore-intro">
-          <div className="customer-premium-pill">
-            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-              <path d="m3 8 4 3 5-7 5 7 4-3-2 12H5L3 8Z" /><path d="M5 16h14" />
-            </svg>
-            <span>Premium</span>
-          </div>
-          <h1>Your next cut, sorted.</h1>
+        <div className={`customer-explore-intro${viewMode === "map" ? " map-mode-intro" : ""}`}>
+          {viewMode === "map" ? (
+            <>
+              <h1>Explore map</h1>
+              <button type="button" className="customer-map-area-picker" aria-label={`Choose search location. Current: ${mapAreaLabel}`} onClick={() => { stopLocationRequest(); setLocationPickerOpen(true); }}>
+                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z" /><circle cx="12" cy="10" r="2.5" /></svg>
+                <span>{mapAreaLabel}</span>
+                {selectedLocation?.isOpen === true && <span className="open">Open</span>}
+                {selectedLocation?.isOpen === false && <span className="closed">Closed</span>}
+                <svg className="customer-map-area-chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m7 10 5 5 5-5" /></svg>
+              </button>
+            </>
+          ) : (
+            <>
+              <div className="customer-premium-pill">
+                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="m3 8 4 3 5-7 5 7 4-3-2 12H5L3 8Z" /><path d="M5 16h14" />
+                </svg>
+                <span>Premium</span>
+              </div>
+              <h1>Your next cut, sorted.</h1>
+            </>
+          )}
         </div>
         <div className="customer-discovery-search">
           <label className="customer-search-field">
@@ -1006,7 +1138,7 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
             <input
               type="search"
               aria-label="Search salons, services, locality, city or PIN code"
-              placeholder="Salon, service or PIN code"
+              placeholder="Salon, service, area or 6-digit PIN"
               value={query}
               onChange={(event) => setQuery(event.target.value)}
             />
@@ -1014,6 +1146,16 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
           <button type="button" className="customer-filter-button" aria-label="Open search filters" onClick={() => { setDraftFilters(filters); setFilterSheetOpen(true); }}>
             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M4 6h16M4 12h16M4 18h16" /><circle cx="9" cy="6" r="2" fill="currentColor" /><circle cx="15" cy="12" r="2" fill="currentColor" /><circle cx="10" cy="18" r="2" fill="currentColor" /></svg>
           </button>
+          {viewMode === "map" && (
+            <div className="customer-map-mode-switch" role="group" aria-label="Map or list view">
+              <button type="button" aria-label="Map view" aria-pressed="true" onClick={() => changeDiscoveryView("map")}>
+                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3V6Z" /><path d="M9 3v15M15 6v15" /></svg>
+              </button>
+              <button type="button" aria-label="List view" aria-pressed="false" onClick={() => changeDiscoveryView("list")}>
+                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M9 6h12M9 12h12M9 18h12" /><circle cx="4" cy="6" r="1" /><circle cx="4" cy="12" r="1" /><circle cx="4" cy="18" r="1" /></svg>
+              </button>
+            </div>
+          )}
         </div>
         <div className="customer-service-chips" aria-label="Filter by service category">
             <button type="button" className={!filters.category && !filters.service ? "active" : ""} aria-pressed={!filters.category && !filters.service} onClick={() => {
@@ -1050,15 +1192,17 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
         <Feedback error={error || discoveryError} success={success} />
         <span className="sr-only" role="status">{announcement}</span>
         {guidance && <p className="map-location-guidance" role="status">{guidance}</p>}
-        <div className="customer-results-heading">
-          <h2>{viewMode === "map" ? "Explore map" : origin ? "Near you" : locationQuery.trim() ? `Salons in ${locationQuery.trim()}` : "Explore salons"}</h2>
-          <div className="customer-results-actions">
-            <button type="button" className="customer-map-toggle" aria-pressed={viewMode === "map"} onClick={() => setViewMode((current) => current === "map" ? "list" : "map")}>
-              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z" /><circle cx="12" cy="10" r="2.5" /></svg>
-              {viewMode === "map" ? "List" : "Map"}
-            </button>
+        {viewMode !== "map" && (
+          <div className="customer-results-heading">
+            <h2>{origin || locationQuery.trim() ? "Near you" : "Explore salons"}</h2>
+            <div className="customer-results-actions">
+              <button type="button" className="customer-map-toggle" aria-pressed="false" onClick={() => changeDiscoveryView("map")}>
+                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z" /><circle cx="12" cy="10" r="2.5" /></svg>
+                Map
+              </button>
+            </div>
           </div>
-        </div>
+        )}
         {origin && viewMode === "map" && <p className="inline-note">Distances use straight-line coordinates. Travel time and turn-by-turn routing are provided by the directions service you open.</p>}
         {viewMode === "map" && (
           <section className={`discovery-map-panel ${selectingOrigin ? "selecting-location" : ""}`}>
@@ -1066,10 +1210,19 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
               <MapView
                 locations={discovery}
                 selectedId={selectedLocationId}
-                center={mapCenter}
+                center={origin || mapViewport?.center || mapCenter}
+                zoom={mapViewport?.zoom}
                 userLocation={origin}
+                clustered
+                zoomControlPosition="bottomright"
                 onSelect={(location) => setSelectedLocationId(locationKey(location))}
                 onBoundsChange={setMapBounds}
+                onViewportChange={(viewport) => setMapViewport((current) => {
+                  if (current && current.zoom === viewport.zoom
+                    && Math.abs(current.center.latitude - viewport.center.latitude) < 0.000001
+                    && Math.abs(current.center.longitude - viewport.center.longitude) < 0.000001) return current;
+                  return viewport;
+                })}
                 selectable={selectingOrigin}
                 onPick={chooseMapLocation}
               />
@@ -1091,9 +1244,9 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
               <button type="button" className="button search-area-button" onClick={() => setSearchedBounds(mapBounds)}>Search this area</button>
             )}
             {selectedLocation && !selectingOrigin && (
-              <Card className="customer-map-preview">
-                {safeImageUrl(selectedLocation) && (
-                  <img src={safeImageUrl(selectedLocation)} alt="" loading="lazy" />
+              <Card className={`customer-map-preview${selectedLocationImage ? " has-image" : ""}`}>
+                {selectedLocationImage && (
+                  <img src={selectedLocationImage} alt="" loading="lazy" />
                 )}
                 <div className="customer-map-preview-content">
                   <div className="customer-map-preview-heading">
@@ -1121,9 +1274,6 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
                   </div>
                   <p className="customer-map-preview-location">
                     {[selectedLocation.locality, selectedLocation.city, selectedLocation.pinCode].filter(Boolean).join(" · ") || "Address unavailable"}
-                    {selectedLocation.distanceKm !== null && selectedLocation.distanceKm !== undefined
-                      ? ` · ${Number(selectedLocation.distanceKm).toFixed(1)} km`
-                      : ""}
                   </p>
                   <p className="customer-map-preview-facts">
                     <span className={selectedLocation.isOpen === true ? "open" : selectedLocation.isOpen === false ? "closed" : ""}>
@@ -1132,6 +1282,7 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
                     {selectedLocation.waitMinutes !== null && selectedLocation.waitMinutes !== undefined
                       ? ` · ${Number(selectedLocation.waitMinutes) === 0 ? "No wait" : `~${selectedLocation.waitMinutes} min wait`}`
                       : ""}
+                    {hasStaleWaitEstimate(selectedLocation) && <span className="customer-stale-wait"> · estimate may be stale</span>}
                     {` · ${priceRange(selectedLocation)}`}
                   </p>
                   <div className="customer-map-preview-actions">
@@ -1148,7 +1299,10 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
                 </div>
               </Card>
             )}
-            {!mapHasCoordinates && !discoveryLoading && (
+            {discovery.length === 0 && !discoveryLoading && (
+              <p className="map-warning" role="status">No salons match these criteria. Try another search or adjust your filters.</p>
+            )}
+            {discovery.length > 0 && !mapHasCoordinates && !discoveryLoading && (
               <p className="map-warning" role="status">No published branch coordinates match this search. Use the list, area/PIN search, or current location.</p>
             )}
           </section>
@@ -1177,16 +1331,21 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
                   return (
                     <Card className={`salon-card discovery-card ${selectedLocationId === key ? "selected-location" : ""}`} key={key} id={`location-${key}`}>
                       <div className={`customer-salon-image ${imageUrl ? "" : "without-photo"}`}>
-                        {imageUrl
-                          ? <Cover src={imageUrl} />
-                          : <span aria-hidden="true">{(location.name || "T").trim().slice(0, 1).toUpperCase()}</span>}
+                        <button type="button" className="customer-salon-image-open" aria-label={`View ${location.name} details`} onClick={() => setDetailLocationId(key)}>
+                          {imageUrl
+                            ? <Cover src={imageUrl} />
+                            : <span aria-hidden="true">{(location.name || "T").trim().slice(0, 1).toUpperCase()}</span>}
+                        </button>
                         <button type="button" className={`customer-save-button ${isSaved ? "saved" : ""}`} aria-label={isSaved ? `Remove ${location.name} from Saved` : `Save ${location.name}`} aria-pressed={isSaved} disabled={busy} onClick={() => toggleSavedSalon(location.salonId)}>
                           <svg aria-hidden="true" viewBox="0 0 24 24" fill={isSaved ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M20.8 8.6c0 5.3-9.8 11-9.8 11S1.2 13.9 1.2 8.6A4.6 4.6 0 0 1 10 6.4a4.6 4.6 0 0 1 10.8 2.2Z" /></svg>
                         </button>
                       </div>
                       <div className="salon-card-body">
                         <div className="salon-card-title">
-                          <div><h3>{location.name}</h3>{location.branchName && location.branchName !== location.name && <p className="customer-branch-name">{location.branchName}</p>}</div>
+                          <div>
+                            <button type="button" className="customer-salon-name-button" onClick={() => setDetailLocationId(key)}>{location.name}</button>
+                            {location.branchName && location.branchName !== location.name && <p className="customer-branch-name">{location.branchName}</p>}
+                          </div>
                           <span className="customer-rating">
                             {location.rating !== null && location.rating !== undefined
                               ? <><span aria-hidden="true">★</span> {Number(location.rating).toFixed(1)} <small>({location.verifiedReviewCount} reviews)</small></>
@@ -1200,9 +1359,10 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
                             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z" /><circle cx="12" cy="10" r="2.5" /></svg>
                             {Number(location.distanceKm).toFixed(1)} km
                           </span>}
-                          {location.waitMinutes !== null && location.waitMinutes !== undefined && Number(location.waitMinutes) > 0 && <span>
+                          {location.waitMinutes !== null && location.waitMinutes !== undefined && <span className={hasStaleWaitEstimate(location) ? "customer-stale-wait" : ""}>
                             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>
-                            ~{location.waitMinutes} min wait
+                            {Number(location.waitMinutes) === 0 ? "No wait" : `~${location.waitMinutes} min wait`}
+                            {hasStaleWaitEstimate(location) && <small aria-label="Wait estimate may be stale"> · estimate may be stale</small>}
                           </span>}
                         </div>
                         <div className="customer-salon-footer">
@@ -1226,7 +1386,12 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
           onChange={setDraftFilters}
           onApply={(nextFilters, nextSort) => { setFilters(nextFilters); setSort(nextSort); setFilterSheetOpen(false); }}
           onClose={() => setFilterSheetOpen(false)}
-          onReset={() => { setDraftFilters(emptyDiscoveryFilters); setFilters(emptyDiscoveryFilters); setSort("name"); }}
+          onReset={() => {
+            setDraftFilters(emptyDiscoveryFilters);
+            setFilters(emptyDiscoveryFilters);
+            setSort("name");
+            setFilterSheetOpen(false);
+          }}
         />}
         {detailLocation && <SalonDetailsSheet
           key={locationKey(detailLocation)}
@@ -1286,7 +1451,7 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
   }
 
   if (page === "saved") {
-    const visibleSavedSalons = savedSalons.filter((salon) => salonIsBookable(salon));
+    const visibleSavedSalons = savedSalons;
     const locationsBySalon = new Map();
     for (const location of savedDiscovery) {
       if (!locationsBySalon.has(location.salonId || location.id)) {
@@ -1295,15 +1460,35 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
     }
     const hasSavedCriteria = Boolean(savedQuery.trim()) || Object.keys(emptyDiscoveryFilters)
       .some((key) => savedFilters[key] !== emptyDiscoveryFilters[key]);
-    const savedCards = visibleSavedSalons
-      .filter((salon) => !hasSavedCriteria || locationsBySalon.has(salon.id))
+    const matchingSavedSalons = visibleSavedSalons
+      .filter((salon) => !hasSavedCriteria || locationsBySalon.has(salon.id));
+    const discoveryOrder = savedDiscovery
+      .map((location) => location.salonId || location.id)
+      .filter((salonId, index, ids) => ids.indexOf(salonId) === index);
+    const orderedSavedSalons = discoveryOrder.length
+      ? [
+          ...discoveryOrder.map((salonId) => matchingSavedSalons.find((salon) => salon.id === salonId)).filter(Boolean),
+          ...matchingSavedSalons.filter((salon) => !discoveryOrder.includes(salon.id))
+        ]
+      : matchingSavedSalons;
+    const savedCards = orderedSavedSalons
       .map((salon) => ({ salon, location: locationsBySalon.get(salon.id) || null }));
     return (
       <section className="workspace saved-workspace">
         <div className="page-intro compact-intro">
-          <div><p className="eyebrow">Your shortlist</p><h1>Saved salons</h1><p>Your favorite places</p></div>
+          <div><h1>Saved salons</h1><p>Your favorite places</p></div>
         </div>
         <Feedback error={error} success={success} />
+        <div className="owner-team-tabs" role="tablist" aria-label="Team status">
+          <button type="button" role="tab" aria-selected="true" className="selected">All staff</button>
+          <button type="button" role="tab" aria-selected="false">Ready</button>
+          <button type="button" role="tab" aria-selected="false">Busy</button>
+          <button type="button" role="tab" aria-selected="false">Break</button>
+        </div>
+        {removedSavedSalon && <div className="saved-undo-banner" role="status">
+          <span>{removedSavedSalon.name} removed</span>
+          <button type="button" disabled={busy} onClick={() => toggleSavedSalon(removedSavedSalon.id)}>Undo</button>
+        </div>}
         <div className="saved-toolbar">
           <label className="saved-search">
             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
@@ -1347,8 +1532,24 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
                   ? "Closed"
                   : location?.waitMinutes === 0 ? "No wait"
                     : location?.waitMinutes != null ? `~${location.waitMinutes} min wait` : "";
+                const unavailable = !salonIsBookable(salon);
                 return (
-                  <Card className="saved-salon-card" key={salon.id}>
+                  <Card
+                    className="saved-salon-card"
+                    key={salon.id}
+                    role="link"
+                    tabIndex={unavailable ? -1 : 0}
+                    aria-label={unavailable ? `${salon.name} is unavailable` : `View ${salon.name}`}
+                    onClick={() => {
+                      if (!unavailable) chooseSalon(salon.id, location?.branchId || null);
+                    }}
+                    onKeyDown={(event) => {
+                      if (!unavailable && (event.key === "Enter" || event.key === " ")) {
+                        event.preventDefault();
+                        chooseSalon(salon.id, location?.branchId || null);
+                      }
+                    }}
+                  >
                     <div className={`saved-salon-photo${imageUrl ? "" : " without-photo"}`}>
                       {imageUrl ? <Cover src={imageUrl} />
                         : <span aria-hidden="true">{(salon.name || "T").trim().slice(0, 1).toUpperCase()}</span>}
@@ -1365,7 +1566,10 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
                           aria-label={`Remove ${salon.name} from Saved`}
                           aria-pressed="true"
                           disabled={busy}
-                          onClick={() => toggleSavedSalon(salon.id)}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            toggleSavedSalon(salon.id);
+                          }}
                         >
                           <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
                             <path d="M20.8 8.6c0 5.3-9.8 11-9.8 11S1.2 13.9 1.2 8.6A4.6 4.6 0 0 1 10 6.4a4.6 4.6 0 0 1 10.8 2.2Z" />
@@ -1374,17 +1578,13 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
                       </div>
                       <div className="saved-salon-facts">
                         {location?.distanceKm != null && <span>{Number(location.distanceKm).toFixed(1)} km</span>}
-                        {waitLabel && <strong>{waitLabel}</strong>}
+                        {unavailable
+                          ? <strong>Unavailable</strong>
+                          : waitLabel && <strong>{waitLabel}</strong>}
                         {minimumPrice != null && <span>{formatCurrency(minimumPrice)}+</span>}
                         {!location?.rating && serviceCount > 0 && <span>{serviceCount} services</span>}
                         {location?.rating != null && <span>★ {Number(location.rating).toFixed(1)}</span>}
                       </div>
-                      <button
-                        type="button"
-                        className="saved-book-button"
-                        disabled={!location}
-                        onClick={() => chooseSalon(salon.id, location?.branchId || null)}
-                      >{location ? "View services & book" : "Salon currently unavailable"}</button>
                     </div>
                   </Card>
                 );
@@ -1414,6 +1614,7 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
             setSavedDraftFilters(emptyDiscoveryFilters);
             setSavedFilters(emptyDiscoveryFilters);
             setSavedSort("name");
+            setSavedFilterSheetOpen(false);
           }}
         />}
       </section>
@@ -1423,11 +1624,20 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
   if (page === "qr") {
     return (
       <QrWalkInScreen
-        customerName={customerName}
         visits={data.visits}
         appointments={data.appointments}
-        refresh={refresh}
         setPage={setPage}
+        initialCode={qrLaunchCode}
+        onCodeConsumed={() => setQrLaunchCode("")}
+        onStartVisit={(location) => {
+          setMode("walk_in");
+          chooseSalon(location.salonId, location.branchId || null);
+          setBookingChannel("qr");
+        }}
+        onOpenTracker={(visitId) => {
+          setPage("bookings");
+          openTracker(visitId);
+        }}
       />
     );
   }
@@ -1457,19 +1667,22 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
       && selectedServices.every((service) => service.price != null || service.priceInr != null);
     const selectedBarber = salonBarbers.find((barber) => barber.id === barberId)
       || availabilitySlots.find((slot) => slot.barberId === barberId);
-    const slotsToShow = showAllSlots ? availabilitySlots : availabilitySlots.slice(0, 3);
+    const appointmentSlots = barberId
+      ? availabilitySlots
+      : [...new Map(availabilitySlots.map((slot) => [slot.startAt, slot])).values()];
+    const slotsToShow = showAllSlots ? appointmentSlots : appointmentSlots.slice(0, 3);
     const showServiceChoices = servicePickerOpen || selectedServiceIds.length === 0;
 
     if (!user.phone && user.email) return <SignIn onMobileVerified={onMobileVerified} />;
     return (
       <section className="workspace customer-booking">
         <div className="page-intro compact-intro">
-          <div><h1>Plan your visit</h1><p>{selectedSalon ? `${selectedSalon.name}${selectedSalon.address ? ` · ${selectedSalon.address}` : ""}` : "Choose a salon to see real availability."}</p></div>
-          {customerName && (
-            <button type="button" className="booking-name-toggle" aria-expanded={nameEditorOpen} onClick={() => setNameEditorOpen((open) => !open)}>
-              {nameEditorOpen ? "Done" : "Edit"}
-            </button>
-          )}
+          <button type="button" className="booking-back-button" aria-label="Back to explore" onClick={() => setPage("explore")}>
+            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M19 12H5M12 19l-7-7 7-7" />
+            </svg>
+          </button>
+          <div><h1>Plan your visit</h1><p>{selectedSalon ? `${selectedSalon.name}${selectedSalonLocation ? ` · ${selectedSalonLocation}` : ""}` : "Choose a salon to see real availability."}</p></div>
         </div>
         <Card className="booking-card">
           <div className="booking-mode-switch" role="tablist" aria-label="Visit type">
@@ -1560,9 +1773,9 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
                 <section className="booking-section" aria-labelledby="booking-times-heading">
                   <div className="booking-section-heading">
                     <h2 id="booking-times-heading">Available time</h2>
-                    {availabilitySlots.length > 3 && (
+                    {appointmentSlots.length > 3 && (
                       <button type="button" className="booking-text-action" aria-expanded={showAllSlots} onClick={() => setShowAllSlots((shown) => !shown)}>
-                        {showAllSlots ? "Show fewer" : `All ${availabilitySlots.length}`}
+                        {showAllSlots ? "Show fewer" : `All ${appointmentSlots.length}`}
                       </button>
                     )}
                   </div>
@@ -1577,11 +1790,11 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
                               <button
                                 type="button"
                                 className={selected ? "selected" : ""}
-                                key={`${slot.barberId}:${slot.startAt}`}
+                                key={slot.startAt}
                                 aria-pressed={selected}
-                                onClick={() => { setStartAt(slot.startAt); setBarberId(slot.barberId); }}
+                                onClick={() => setStartAt(slot.startAt)}
                               >
-                                {time}<small>{slot.barberName}</small>
+                                {time}
                               </button>
                             );
                           })}
@@ -1599,19 +1812,25 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
               <div>
                 <span>Services</span>
                 <strong>{selectedServices.length ? selectedServices.map((service) => service.name).join(" + ") : "Choose services"}
-                  {salonServices.length > 0 && <button type="button" className="booking-summary-edit" aria-expanded={servicePickerOpen} onClick={() => setServicePickerOpen((open) => !open)}>{servicePickerOpen ? "Done" : "Edit"}</button>}
+                  {salonServices.length > 0 && <button type="button" className="booking-summary-edit" aria-label="Edit services" title="Edit services" aria-expanded={servicePickerOpen} onClick={() => setServicePickerOpen((open) => !open)}>
+                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="m15 5 4 4M4 20l4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20Z" /></svg>
+                  </button>}
                 </strong>
               </div>
               <div>
                 <span>Barber</span>
                 <strong>{selectedBarber?.name || selectedBarber?.barberName || "Any available"}
-                  {salonBarbers.length > 0 && <button type="button" className="booking-summary-edit" aria-expanded={servicePickerOpen} onClick={() => setServicePickerOpen((open) => !open)}>{servicePickerOpen ? "Done" : "Change"}</button>}
+                  {salonBarbers.length > 0 && <button type="button" className="booking-summary-edit" aria-label="Change barber" title="Change barber" aria-expanded={servicePickerOpen} onClick={() => setServicePickerOpen((open) => !open)}>
+                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="m15 5 4 4M4 20l4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20Z" /></svg>
+                  </button>}
                 </strong>
               </div>
               <div><span>Duration</span><strong>{hasCompleteDuration ? `${totalMinutes} minutes` : "Duration unavailable"}</strong></div>
               <div><span>Pay at salon</span><strong>{hasCompletePrice ? formatCurrency(totalPrice) : "Price unavailable"}</strong></div>
             </section>
-            <p className="booking-policy-note">Arrival window and changes follow salon policy. Appointment times are rechecked when you book.</p>
+            {mode === "appointment" && (
+              <p className="booking-policy-note">Arrival window, grace period, and changes are set by the salon. Appointment availability is rechecked when you book.</p>
+            )}
             <div className="booking-confirm-bar">
               <button type="submit" className="booking-confirm-button" disabled={busy || !salonId || !selectedServiceIds.length || !customerName.trim() || (mode === "appointment" && !startAt)}>
                 {busy ? "Submitting…" : mode === "appointment" ? (reschedulingAppointmentId ? "Confirm reschedule" : "Confirm appointment") : "Join live queue"}
@@ -1620,6 +1839,7 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
             </div>
           </form>
           <Feedback error={error} success={success} />
+          {success && <button type="button" className="booking-success-link" onClick={() => setPage("bookings")}>View your bookings <span aria-hidden="true">→</span></button>}
         </Card>
       </section>
     );
@@ -1631,92 +1851,181 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
       !(visit.status === "requested" && visit.appointmentId && !visit.physicalCheckedIn));
     const activeAppointmentIds = new Set(activeVisits.map((visit) => visit.appointmentId).filter(Boolean));
     const trackedVisit = data.visits.find((visit) => visit.id === trackedVisitId);
+    const appointmentDetails = data.appointments.find((appointment) => appointment.id === appointmentDetailsId);
+    const appointmentDetailsSalon = appointmentDetails
+      ? salons.find((item) => item.id === appointmentDetails.salonId)
+      : null;
+    const appointmentDetailsBranch = appointmentDetails
+      ? (data.branches || []).find((item) => item.id === appointmentDetails.branchId)
+      : null;
+    const appointmentDetailsTimeZone = appointmentDetailsBranch?.timezone
+      || appointmentDetailsSalon?.timezone || "Asia/Kolkata";
     const activeAppointments = data.appointments.filter((appointment) =>
       !["cancelled", "completed", "no_show"].includes(appointment.status) &&
       !activeAppointmentIds.has(appointment.id));
+    const trackedPayment = trackedVisit && data.payments.find((payment) =>
+      readField(payment, "visitId", "visit_id") === trackedVisit.id && payment.status === "paid");
+    const trackedAppointment = trackedVisit?.appointmentId
+      ? data.appointments.find((appointment) => appointment.id === trackedVisit.appointmentId)
+      : null;
+    const canRescheduleTrackedAppointment = trackedAppointment
+      && !["cancelled", "completed", "no_show"].includes(trackedAppointment.status);
     return (
       <section className="workspace customer-bookings">
         <div className="customer-bookings-header">
-          <div><p className="eyebrow">Your schedule</p><h1>My bookings</h1><p>Manage appointments and live visits</p></div>
-          <div className="booking-header-actions">
-            <button type="button" className="booking-qr-button" onClick={() => setPage("qr")} aria-label="Scan salon QR">
-              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 14h2M14 18h2M18 18h2v2h-2z" /></svg>
-            </button>
-            <button type="button" className="booking-new-button" onClick={() => setPage("book")} aria-label="Book a visit">+</button>
-          </div>
+          <div><h1>My bookings</h1><p>Manage appointments and live visits</p></div>
         </div>
-        <Feedback error={error} />
+        <Feedback error={appointmentDetailsId || trackedVisitId ? "" : error} success={success} />
         <div className="booking-view-tabs" role="tablist" aria-label="Bookings">
           <button type="button" role="tab" aria-selected={bookingView === "active"} className={bookingView === "active" ? "selected" : ""} onClick={() => setBookingView("active")}>Active</button>
           <button type="button" role="tab" aria-selected={bookingView === "upcoming"} className={bookingView === "upcoming" ? "selected" : ""} onClick={() => setBookingView("upcoming")}>Upcoming</button>
         </div>
-        {bookingView === "active" && <div className="booking-section">
-          <h2>Live visits</h2>
+        {bookingView === "active" && (
+          <div className="booking-live-visits" role="region" aria-label="Active visits">
           {activeVisits.length === 0 ? dataLoading ? <div className="loading-inline" role="status">Loading visits…</div> : <EmptyState title="No active visits">Your next queue or walk-in visit will appear here.</EmptyState> :
             <div className="visit-list">{activeVisits.map((visit) => {
               const salon = salons.find((item) => item.id === visit.salonId);
+              const waitMinutes = Number(visit.estimatedWaitMinutes);
+              const hasWaitEstimate = visit.estimatedWaitMinutes != null
+                && visit.estimatedWaitMinutes !== "" && Number.isFinite(waitMinutes);
+              const queuePosition = Number(visit.position);
+              const hasPosition = visit.position != null && Number.isFinite(queuePosition) && queuePosition > 0;
+              const positionLabel = hasPosition
+                ? queuePosition === 1 ? "Next up" : `${queuePosition - 1} ahead`
+                : "Position unavailable";
               return (
                 <Card className="visit-card" key={visit.id}>
-                  <div className="visit-card-main">
-                    <div className="visit-title"><div><p className="eyebrow">{salon?.name || "Salon visit"}</p><h2><ServiceName serviceIds={visit.serviceIds} serviceId={visit.serviceId} services={data.services} /></h2></div><StatusPill status={visit.status} /></div>
-                    <p className="muted">{visit.channel === "appointment" ? "Appointment" : "Walk-in"} · {formatDate(visit.appointmentAt || visit.createdAt)}</p>
-                    {(visit.estimatedWaitMinutes !== undefined || visit.position !== undefined) && (
-                      <div className="customer-queue-facts">
-                        {visit.estimatedWaitMinutes !== undefined && <span className="wait-estimate">Estimated wait <strong>{visit.estimatedWaitMinutes} min</strong></span>}
-                        {visit.position !== undefined && <span className="queue-position">Queue position <strong>{visit.position}</strong></span>}
-                      </div>
-                    )}
-                    {visit.physicalCheckedIn === false && <p className="inline-note">You're not physically checked in yet.</p>}
+                  <div className="booking-live-card-copy">
+                    <p className="booking-live-card-label">
+                      {visit.tokenNumber ? `${visit.tokenNumber} · ` : ""}
+                      {visit.channel === "appointment" ? "Appointment visit" : "Live queue"}
+                    </p>
+                    <strong className="booking-live-estimate">
+                      {hasWaitEstimate ? `${waitMinutes} min estimated` : "Wait estimate unavailable"}
+                    </strong>
+                    <p className="booking-live-position">{salon?.name || "Salon visit"} · {positionLabel}</p>
                   </div>
-                  <div className="button-row">
-                    <button className="button button-secondary" onClick={() => openTracker(visit.id)}>Track visit</button>
-                    {visit.channel === "appointment" && visit.status === "requested" &&
-                      <button className="button button-secondary" disabled={busy} onClick={() => markOnTheWay(visit)}>I'm on the way</button>}
-                    {visit.physicalCheckedIn === false && ["requested","on_the_way"].includes(visit.status) &&
-                      <button className="button button-secondary" disabled={busy} onClick={() => checkInVisit(visit)}>I've arrived</button>}
-                    <button className="button button-quiet" disabled={busy} onClick={() => cancelVisit(visit)}>Cancel visit</button>
-                  </div>
+                  <button type="button" className="booking-track-button" onClick={() => openTracker(visit.id)}>Track visit</button>
                 </Card>
               );
             })}</div>}
-        </div>}
+          </div>
+        )}
         <div className="booking-section">
-          <h2>{bookingView === "active" ? "Upcoming" : "Upcoming appointments"}</h2>
+          <h2>Upcoming</h2>
           {activeAppointments.length === 0 ? dataLoading ? <div className="loading-inline" role="status">Loading appointments…</div> : <EmptyState title="No upcoming appointments">Request an appointment time and the salon will confirm it.</EmptyState> :
-            <div className="visit-list">{activeAppointments.map((appointment) => {
+            <div className="booking-upcoming-list">{activeAppointments.map((appointment) => {
               const salon = salons.find((item) => item.id === appointment.salonId);
-              const linkedVisit = data.visits.find((visit) =>
-                visit.appointmentId === appointment.id &&
-                visit.status === "requested" &&
-                !visit.physicalCheckedIn);
+              const branch = (data.branches || []).find((item) => item.id === appointment.branchId);
+              const appointmentTimeZone = branch?.timezone || salon?.timezone || "Asia/Kolkata";
+              const appointmentStartAt = readField(appointment, "startAt", "startsAt");
               return (
                 <Card className="appointment-card" key={appointment.id}>
-                  <div className="visit-card-main">
-                    <div className="visit-title"><div><p className="eyebrow">{salon?.name || "Salon appointment"}</p><h3><ServiceName serviceIds={appointment.serviceIds} serviceId={appointment.serviceId} services={data.services} /></h3></div><StatusPill status={appointment.status} /></div>
-                    <p className="muted">{formatDate(readField(appointment, "startAt", "startsAt"))}</p>
-                  </div>
-                  {!["cancelled", "completed", "no_show"].includes(appointment.status) &&
-                    <div className="button-row">
-                      {linkedVisit && <button className="button button-secondary" disabled={busy} onClick={() => markOnTheWay(linkedVisit)}>I'm on the way</button>}
-                      <button className="button button-secondary" disabled={busy} onClick={() => reschedule(appointment)}>Reschedule</button>
-                      <button className="button button-quiet" disabled={busy} onClick={() => cancelAppointment(appointment)}>Cancel appointment</button>
-                    </div>}
+                  <button type="button" className="booking-appointment-row" aria-label={`View appointment at ${salon?.name || "salon"}`} onClick={() => {
+                    setError("");
+                    setAppointmentCancelConfirmOpen(false);
+                    setAppointmentDetailsId(appointment.id);
+                  }}>
+                    <span className="booking-appointment-icon" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <rect x="5" y="4" width="14" height="16" rx="3" /><path d="M9 9h6M9 13h6" />
+                      </svg>
+                    </span>
+                    <span className="booking-appointment-copy">
+                      <strong>{salon?.name || "Salon appointment"}</strong>
+                      <small>{formatAppointmentSummary(appointmentStartAt, appointmentTimeZone)} · <ServiceName serviceIds={appointment.serviceIds} serviceId={appointment.serviceId} services={data.services} /></small>
+                    </span>
+                    <StatusPill status={appointment.status} />
+                  </button>
                 </Card>
               );
             })}</div>}
         </div>
         {data.visits.some((visit) => visit.estimatedWaitMinutes === undefined && activeVisitStatuses.has(visit.status)) &&
           <p className="privacy-note">A wait estimate is shown only when the API supplies one; this view does not calculate queue timing in the browser.</p>}
+        {appointmentDetails && (
+          <BottomSheet
+            title={appointmentCancelConfirmOpen ? "Cancel appointment?" : "Appointment details"}
+            onClose={() => {
+              setAppointmentDetailsId("");
+              setAppointmentCancelConfirmOpen(false);
+            }}
+          >
+            {appointmentCancelConfirmOpen ? (
+              <div className="booking-details-sheet">
+                <p>The salon's cancellation policy will be checked by the server. If cancellation isn't allowed, your appointment will remain unchanged.</p>
+                <Feedback error={error} />
+                <div className="booking-sheet-actions">
+                  <button type="button" className="button button-danger" disabled={busy} onClick={() => cancelAppointment(appointmentDetails)}>
+                    {busy ? "Cancelling…" : "Confirm cancellation"}
+                  </button>
+                  <button type="button" className="button button-quiet" disabled={busy} onClick={() => setAppointmentCancelConfirmOpen(false)}>Keep appointment</button>
+                </div>
+              </div>
+            ) : (
+              <div className="booking-details-sheet">
+                <div className="booking-details-heading">
+                  <strong>{salons.find((item) => item.id === appointmentDetails.salonId)?.name || "Salon appointment"}</strong>
+                  <StatusPill status={appointmentDetails.status} />
+                </div>
+                <p>{formatDate(readField(appointmentDetails, "startAt", "startsAt"), { timeZone: appointmentDetailsTimeZone })}</p>
+                <p><ServiceName serviceIds={appointmentDetails.serviceIds} serviceId={appointmentDetails.serviceId} services={data.services} /></p>
+                <div className="booking-sheet-actions">
+                  <button type="button" className="button button-secondary" disabled={busy} onClick={() => {
+                    window.history.back();
+                    setAppointmentDetailsId("");
+                    reschedule(appointmentDetails);
+                  }}>Reschedule</button>
+                  <button type="button" className="button button-quiet" disabled={busy} onClick={() => {
+                    setError("");
+                    setAppointmentCancelConfirmOpen(true);
+                  }}>Cancel appointment</button>
+                </div>
+              </div>
+            )}
+          </BottomSheet>
+        )}
         {trackedVisit && (
           <CustomerVisitTracker
             visit={trackedVisit}
             salon={salons.find((item) => item.id === trackedVisit.salonId)}
+            barbers={data.barbers}
             services={data.services}
+            payment={trackedPayment}
+            reviewed={reviewedVisitIds.has(trackedVisit.id)}
+            reviewVisitId={reviewVisitId}
+            reviewRating={reviewRating}
+            reviewComment={reviewComment}
+            setReviewRating={setReviewRating}
+            setReviewComment={setReviewComment}
+            onSubmitReview={submitReview}
+            onCancelReview={() => setReviewVisitId("")}
+            onStartReview={() => { setReviewVisitId(trackedVisit.id); setError(""); setSuccess(""); }}
             onClose={() => window.history.back()}
             onTheWay={() => markOnTheWay(trackedVisit)}
             onCheckIn={() => checkInVisit(trackedVisit)}
             onCancel={() => cancelVisit(trackedVisit)}
+            onReschedule={canRescheduleTrackedAppointment ? () => {
+              setTrackedVisitId("");
+              window.history.back();
+              reschedule(trackedAppointment);
+            } : null}
+            onScanQr={() => {
+              setTrackedVisitId("");
+              window.history.back();
+              setPage("qr");
+            }}
+            onViewHistory={() => {
+              setTrackedVisitId("");
+              window.history.back();
+              setHistoryFilter(trackedVisit.status === "no_show" ? "no_show"
+                : trackedVisit.status === "cancelled" ? "cancelled" : "completed");
+              setPage("history");
+            }}
             busy={busy}
+            error={error}
+            syncError={syncError}
+            lastRefreshAt={lastRefreshAt}
           />
         )}
       </section>
@@ -1732,13 +2041,35 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
       if (status === "canceled") return "cancelled";
       return status;
     };
-    const visibleVisits = historicalVisits.filter((visit) => normalizeHistoryStatus(visit.status) === historyFilter);
-    const visibleAppointments = historicalAppointments.filter((appointment) =>
-      normalizeHistoryStatus(appointment.status) === historyFilter);
+    const inDateRange = (value) => {
+      if (!value) return true;
+      const date = new Date(value);
+      if (Number.isNaN(date.getTime())) return true;
+      const key = dateAtTimezone("Asia/Kolkata", date);
+      return (!historyStartDate || key >= historyStartDate) && (!historyEndDate || key <= historyEndDate);
+    };
+    const visibleVisits = historicalVisits
+      .filter((visit) => normalizeHistoryStatus(visit.status) === historyFilter)
+      .filter((visit) => inDateRange(visit.appointmentAt || visit.completedAt || visit.updatedAt || visit.createdAt))
+      .sort((a, b) => new Date(b.completedAt || b.updatedAt || b.createdAt) - new Date(a.completedAt || a.updatedAt || a.createdAt));
+    const visibleAppointments = historicalAppointments
+      .filter((appointment) => normalizeHistoryStatus(appointment.status) === historyFilter)
+      .filter((appointment) => !historicalVisits.some((visit) =>
+        visit.appointmentId === appointment.id
+        || (visit.appointment_id && visit.appointment_id === appointment.id)))
+      .filter((appointment) => inDateRange(readField(appointment, "startAt", "startsAt") || appointment.updatedAt || appointment.createdAt))
+      .sort((a, b) => new Date(b.updatedAt || b.createdAt) - new Date(a.updatedAt || a.createdAt));
     const hasHistory = visibleVisits.length || visibleAppointments.length;
+    const detailVisit = data.visits.find((visit) => visit.id === historyDetailId);
+    const detailAppointment = data.appointments.find((appointment) => appointment.id === historyDetailId);
+    const detailRecord = detailVisit || detailAppointment;
+    const detailSalon = detailRecord ? salons.find((salon) => salon.id === detailRecord.salonId) : null;
+    const detailPayment = detailVisit ? data.payments.find((payment) =>
+      (payment.visitId || payment.visit_id) === detailVisit.id) : null;
+    const detailReviewed = detailVisit ? reviewedVisitIds.has(detailVisit.id) : false;
     return (
       <section className="workspace history-workspace">
-        <div className="page-intro compact-intro"><div><p className="eyebrow">Receipts and verified reviews</p><h1>Visit history</h1></div></div>
+        <div className="page-intro compact-intro"><div><h1>Visit history</h1><p>Receipts and verified reviews</p></div></div>
         <Feedback error={error} success={success} />
         <div className="history-status-tabs" role="tablist" aria-label="Visit history status">
           {[
@@ -1752,9 +2083,14 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
               aria-selected={historyFilter === status}
               className={historyFilter === status ? "selected" : ""}
               key={status}
-              onClick={() => setHistoryFilter(status)}
+              onClick={() => { setHistoryFilter(status); setHistoryDetailId(""); }}
             >{label}</button>
           ))}
+        </div>
+        <div className="history-date-range" aria-label="Filter visit history by date">
+          <label>From<input type="date" value={historyStartDate} max={historyEndDate || undefined} onChange={(event) => setHistoryStartDate(event.target.value)} /></label>
+          <label>To<input type="date" value={historyEndDate} min={historyStartDate || undefined} onChange={(event) => setHistoryEndDate(event.target.value)} /></label>
+          {(historyStartDate || historyEndDate) && <button type="button" onClick={() => { setHistoryStartDate(""); setHistoryEndDate(""); }}>Clear</button>}
         </div>
         {dataLoading ? <div className="loading-inline" role="status">Loading visit history…</div>
           : hasHistory ? (
@@ -1765,47 +2101,50 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
                   (item.visitId || item.visit_id) === visit.id && item.status === "paid");
                 const visitDate = visit.appointmentAt || visit.completedAt || visit.createdAt;
                 return (
-                  <Card className="visit-card history-visit-card" key={`visit-${visit.id}`}>
-                    <div className="visit-title"><div><p className="eyebrow">{salon?.name || "Salon visit"}</p><h2><ServiceName serviceIds={visit.serviceIds} serviceId={visit.serviceId} services={data.services} /></h2></div><StatusPill status={visit.status} /></div>
-                    <p className="muted">{visitDate ? formatDate(visitDate) : "Date unavailable"}</p>
-                    {payment && (
-                      <div className="history-payment-summary">
-                        <strong>{formatCurrency(payment.amount ?? payment.amountInr)}</strong>
-                        <span>Paid at salon · {(payment.method || payment.paymentMethod || "recorded").toUpperCase()}</span>
-                        <details className="history-receipt">
-                          <summary>Receipt details</summary>
-                          <p>Recorded {formatDate(payment.createdAt)}</p>
-                          {payment.id && <small>Reference {payment.id}</small>}
-                        </details>
-                      </div>
-                    )}
-                    {visit.status === "completed" && (reviewedVisitIds.has(visit.id)
-                      ? <p className="inline-note">Review submitted for this visit.</p>
-                      : reviewVisitId === visit.id
-                        ? <form className="review-form" onSubmit={submitReview}>
-                            <SelectField label="Rating" value={reviewRating} onChange={(event) => setReviewRating(event.target.value)} required>
-                              {[5, 4, 3, 2, 1].map((rating) => <option value={rating} key={rating}>{rating} / 5</option>)}
-                            </SelectField>
-                            <Field label="Comment (optional)">
-                              <textarea value={reviewComment} maxLength={2000} onChange={(event) => setReviewComment(event.target.value)} rows={3} />
-                            </Field>
-                            <div className="button-row">
-                              <button className="button" disabled={busy} type="submit">{busy ? "Submitting…" : "Submit review"}</button>
-                              <button className="button button-quiet" disabled={busy} type="button" onClick={() => setReviewVisitId("")}>Cancel</button>
-                            </div>
-                          </form>
-                        : <button className="button button-secondary" onClick={() => { setReviewVisitId(visit.id); setError(""); setSuccess(""); }}>Leave a review</button>)}
-                    <button className="button button-secondary" disabled={!salon} onClick={() => rebook(visit)}>Book again</button>
+                  <Card className="visit-card history-visit-card" key={`visit-${visit.id}`} role="button" tabIndex={0}
+                    aria-label={`View ${salon?.name || "salon"} visit details`}
+                    onClick={() => setHistoryDetailId(visit.id)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        setHistoryDetailId(visit.id);
+                      }
+                    }}>
+                    <div className="history-card-main">
+                      <div className="visit-title"><div><h2>{salon?.name || "Salon visit"}</h2><p><ServiceName serviceIds={visit.serviceIds} serviceId={visit.serviceId} services={data.services} /></p></div><StatusPill status={visit.status} /></div>
+                      <p className="muted">{visitDate ? formatDate(visitDate) : "Date unavailable"}</p>
+                      {visit.status === "completed" && (payment
+                        ? <div className="history-payment-summary"><strong>{formatCurrency(payment.amount ?? payment.amountInr)}</strong><span>Paid at salon · {(payment.method || payment.paymentMethod || "recorded").toUpperCase()}</span></div>
+                        : <p className="history-no-payment">No payment receipt recorded</p>)}
+                    </div>
+                    {visit.status === "completed" && <div className="history-card-actions">
+                      <button type="button" className="history-secondary-action" onClick={(event) => { event.stopPropagation(); setHistoryDetailId(visit.id); }}>Receipt</button>
+                      <button type="button" className="history-secondary-action" disabled={reviewedVisitIds.has(visit.id)} onClick={(event) => {
+                        event.stopPropagation();
+                        setReviewVisitId(visit.id);
+                        setHistoryDetailId(visit.id);
+                        setError("");
+                        setSuccess("");
+                      }}>{reviewedVisitIds.has(visit.id) ? "Rated" : "Rate visit"}</button>
+                      <button type="button" className="history-rebook-action" disabled={!salon} onClick={(event) => { event.stopPropagation(); rebook(visit); }}>Rebook</button>
+                    </div>}
                   </Card>
                 );
               })}
               {visibleAppointments.map((appointment) => {
                 const salon = salons.find((item) => item.id === appointment.salonId);
                 return (
-                  <Card className="appointment-card history-visit-card" key={`appointment-${appointment.id}`}>
-                    <div className="visit-title"><div><p className="eyebrow">{salon?.name || "Salon appointment"}</p><h2><ServiceName serviceIds={appointment.serviceIds} serviceId={appointment.serviceId} services={data.services} /></h2></div><StatusPill status={appointment.status} /></div>
+                  <Card className="appointment-card history-visit-card" key={`appointment-${appointment.id}`} role="button" tabIndex={0}
+                    onClick={() => setHistoryDetailId(appointment.id)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        setHistoryDetailId(appointment.id);
+                      }
+                    }}>
+                    <div className="visit-title"><div><h2>{salon?.name || "Salon appointment"}</h2><p><ServiceName serviceIds={appointment.serviceIds} serviceId={appointment.serviceId} services={data.services} /></p></div><StatusPill status={appointment.status} /></div>
                     <p className="muted">{formatDate(readField(appointment, "startAt", "startsAt"))}</p>
-                    <button className="button button-secondary" disabled={!salon} onClick={() => rebook(appointment)}>Book again</button>
+                    {normalizeHistoryStatus(appointment.status) === "completed" && <button type="button" className="history-rebook-action" disabled={!salon} onClick={(event) => { event.stopPropagation(); rebook(appointment); }}>Rebook</button>}
                   </Card>
                 );
               })}
@@ -1813,6 +2152,44 @@ function CustomerWorkspace({ onMobileVerified, page, data, user, refresh, setPag
           ) : <EmptyState title={`No ${historyFilter === "no_show" ? "no-show" : historyFilter} visits`}>
             Visits with this status will appear here when recorded.
           </EmptyState>}
+        {detailRecord && <BottomSheet title={detailVisit ? "Visit receipt" : "Visit details"} onClose={() => { setHistoryDetailId(""); if (reviewVisitId === detailVisit?.id) setReviewVisitId(""); }}>
+          <div className="history-detail-content">
+            <div className="history-detail-heading"><div><p className="eyebrow">{detailSalon?.name || "Salon visit"}</p><h2><ServiceName serviceIds={detailRecord.serviceIds} serviceId={detailRecord.serviceId} services={data.services} /></h2></div><StatusPill status={detailRecord.status} /></div>
+            {detailPayment ? (
+              <div className="history-detail-receipt">
+                <span>Server-recorded payment</span>
+                <strong>{detailPayment.status === "paid" ? formatCurrency(detailPayment.amount ?? detailPayment.amountInr) : "Payment status unavailable"}</strong>
+                {detailPayment.status === "paid" && <p>Paid at salon · {(detailPayment.method || detailPayment.paymentMethod || "recorded").toUpperCase()}</p>}
+                {detailPayment.createdAt && <small>Recorded {formatDate(detailPayment.createdAt)}</small>}
+                {detailPayment.id && <small>Reference {detailPayment.id}</small>}
+              </div>
+            ) : detailVisit?.status === "completed"
+              ? <p className="inline-note">No payment receipt has been recorded for this completed visit.</p>
+              : <p className="inline-note">No payment receipt is available for this record.</p>}
+            {detailVisit?.status === "completed" && (
+              detailReviewed
+                ? <p className="inline-note">You have already submitted a review for this visit.</p>
+                : reviewVisitId === detailVisit.id
+                  ? <form className="review-form" onSubmit={submitReview}>
+                      <SelectField label="Rating" value={reviewRating} onChange={(event) => setReviewRating(event.target.value)} required>
+                        {[5, 4, 3, 2, 1].map((rating) => <option value={rating} key={rating}>{rating} / 5</option>)}
+                      </SelectField>
+                      <Field label="Comment (optional)">
+                        <textarea value={reviewComment} maxLength={2000} onChange={(event) => setReviewComment(event.target.value)} rows={3} />
+                      </Field>
+                      <div className="button-row">
+                        <button className="button" disabled={busy} type="submit">{busy ? "Submitting…" : "Submit review"}</button>
+                        <button className="button button-quiet" disabled={busy} type="button" onClick={() => setReviewVisitId("")}>Cancel</button>
+                      </div>
+                    </form>
+                  : <button type="button" className="button button-secondary" onClick={() => setReviewVisitId(detailVisit.id)}>Rate this visit</button>
+            )}
+            <div className="history-detail-actions">
+              {detailRecord.status !== "cancelled" && detailRecord.status !== "no_show" && <button type="button" className="button history-rebook-action" disabled={!detailSalon} onClick={() => rebook(detailRecord)}>Rebook</button>}
+              <button type="button" className="button button-secondary" onClick={() => setPage("profile")}>Issue / support</button>
+            </div>
+          </div>
+        </BottomSheet>}
       </section>
     );
   }
@@ -2123,7 +2500,7 @@ function AccountWorkspace({ user, data = {}, refresh, setPage, onSignOut }) {
             <p className="inline-note">This ends your TrimTime session on this device.</p>
             <div className="button-row">
               <button type="button" className="button" onClick={() => { setSignOutConfirmOpen(false); onSignOut?.(); }}>Sign out</button>
-              <button type="button" className="button button-quiet" onClick={() => window.history.back()}>Cancel</button>
+              <button type="button" className="button button-quiet" onClick={() => setSignOutConfirmOpen(false)}>Cancel</button>
             </div>
           </div>
         </BottomSheet>}
@@ -2133,7 +2510,7 @@ function AccountWorkspace({ user, data = {}, refresh, setPage, onSignOut }) {
 
   return (
     <section className="workspace narrow-workspace profile-workspace">
-      <div className="page-intro compact-intro"><div><p className="eyebrow">Personal account</p><h1>Profile</h1></div></div>
+      <div className="page-intro compact-intro"><div><h1>Profile</h1><p>Personal account</p></div></div>
       <Feedback error={profileError} success={profileFeedback} />
       <Feedback success={supportFeedback} />
       <Card className="profile-identity-card">
@@ -2183,10 +2560,14 @@ function AccountWorkspace({ user, data = {}, refresh, setPage, onSignOut }) {
         <section className="profile-support-history" aria-labelledby="support-history-title">
           <h2 id="support-history-title">Support requests</h2>
           {complaints.map((complaint) => (
-            <Card className="profile-support-item" key={complaint.id}>
-              <span>{complaint.details || complaint.description || "Support request"}</span>
-              <StatusPill status={complaint.status} />
-            </Card>
+            <details className="profile-support-item" key={complaint.id}>
+              <summary>
+                <span>{complaint.details || complaint.description || "Support request"}</span>
+                <StatusPill status={complaint.status || "open"} />
+              </summary>
+              <p>{complaint.details || complaint.description || "Support request"}</p>
+              {complaint.createdAt && <small>Submitted {formatDate(complaint.createdAt)}</small>}
+            </details>
           ))}
         </section>
       )}
@@ -2196,7 +2577,7 @@ function AccountWorkspace({ user, data = {}, refresh, setPage, onSignOut }) {
           <p className="inline-note">This ends your TrimTime session on this device.</p>
           <div className="button-row">
             <button type="button" className="button" onClick={() => { setSignOutConfirmOpen(false); onSignOut?.(); }}>Sign out</button>
-            <button type="button" className="button button-quiet" onClick={() => window.history.back()}>Cancel</button>
+            <button type="button" className="button button-quiet" onClick={() => setSignOutConfirmOpen(false)}>Cancel</button>
           </div>
         </div>
       </BottomSheet>}
@@ -2320,6 +2701,7 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
   const [queueBusy, setQueueBusy] = useState(false);
   const [selectedVisitId, setSelectedVisitId] = useState("");
   const [ownerPublicToken, setOwnerPublicToken] = useState("");
+  const [ownerPublicBranchCode, setOwnerPublicBranchCode] = useState("");
   const [ownerPublicQueue, setOwnerPublicQueue] = useState(null);
   const [ownerPublicError, setOwnerPublicError] = useState("");
   const [ownerPublicLoading, setOwnerPublicLoading] = useState(false);
@@ -2344,6 +2726,14 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
   const [scheduleRows, setScheduleRows] = useState([]);
   const [scheduleLoading, setScheduleLoading] = useState(false);
   const [scheduleError, setScheduleError] = useState("");
+  const [ownerServiceCategory, setOwnerServiceCategory] = useState("all");
+  const [ownerServiceSheetOpen, setOwnerServiceSheetOpen] = useState(false);
+  const [editingServiceId, setEditingServiceId] = useState("");
+  const [ownerCategorySheetOpen, setOwnerCategorySheetOpen] = useState(false);
+  const [ownerQueueTab, setOwnerQueueTab] = useState("waiting");
+  const [ownerQueueSearch, setOwnerQueueSearch] = useState("");
+  const [ownerQueueFilterOpen, setOwnerQueueFilterOpen] = useState(false);
+  const [ownerQueueSource, setOwnerQueueSource] = useState("all");
   const [visitMode, setVisitMode] = useState(null);
   const [ownerAppointmentCustomer, setOwnerAppointmentCustomer] = useState("");
   const [ownerAppointmentServiceId, setOwnerAppointmentServiceId] = useState("");
@@ -2353,6 +2743,9 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
   const [ownerAppointmentSlot, setOwnerAppointmentSlot] = useState(null);
   const [ownerAvailabilityLoading, setOwnerAvailabilityLoading] = useState(false);
   const [ownerAvailabilityError, setOwnerAvailabilityError] = useState("");
+  const [ownerIntakeCustomer, setOwnerIntakeCustomer] = useState("");
+  const [ownerIntakeServiceId, setOwnerIntakeServiceId] = useState("");
+  const [ownerIntakeBarberId, setOwnerIntakeBarberId] = useState("");
   const queueBusyRef = useRef(false);
   const queueScopeRef = useRef("");
   const salons = data.salons || [];
@@ -2504,6 +2897,7 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
   useEffect(() => {
     if (page !== "owner-qr" || !salonId) {
       setOwnerPublicToken("");
+      setOwnerPublicBranchCode("");
       setOwnerPublicQueue(null);
       setOwnerPublicError("");
       return undefined;
@@ -2515,7 +2909,12 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
       method: "POST",
       body: JSON.stringify({ branchId: salon?.branchId || null }),
     })
-      .then((result) => { if (active) setOwnerPublicToken(result.token || ""); })
+      .then((result) => {
+        if (active) {
+          setOwnerPublicToken(result.token || "");
+          setOwnerPublicBranchCode(result.branchCode || "");
+        }
+      })
       .catch((requestError) => { if (active) setOwnerPublicError(requestError.message); })
       .finally(() => { if (active) setOwnerPublicLoading(false); });
     return () => { active = false; };
@@ -2781,6 +3180,7 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
     event.preventDefault();
     const form=new FormData(event.currentTarget);
     await runAction(async()=>{
+      const active=form.has("active") ? form.get("active") === "on" : service.active !== false;
       await request(`/api/services/${service.id}`,{
         method:"PATCH",
         body:JSON.stringify({
@@ -2788,6 +3188,7 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
           duration:Number(form.get("duration")),
           price:Number(form.get("price")),
           categoryId:String(form.get("categoryId")||"")||null,
+          active,
         }),
       });
     },`${service.name} updated.`);
@@ -2814,12 +3215,14 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
     event.preventDefault();
     const formElement = event.currentTarget;
     const form = new FormData(formElement);
+    const guestName = String(form.get("customer") || "").trim();
+    const customerName = guestName || "Guest";
     await runAction(async () => {
       await request("/api/engine/visits", {
         method: "POST",
         body: JSON.stringify({
           salonId,
-          customer: form.get("customer"),
+          customer: customerName,
           channel: "walk_in",
           status: "checked_in",
           physicalCheckedIn: true,
@@ -2983,6 +3386,9 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
   const ownerPublicQueueUrl = ownerPublicToken
     ? `${API_BASE_URL}/api/public/queue/${encodeURIComponent(ownerPublicToken)}`
     : "";
+  const ownerBranchQrUrl = ownerPublicBranchCode
+    ? `${window.location.origin}/#/qr?code=${encodeURIComponent(ownerPublicBranchCode)}`
+    : "";
   const scopedReviews = (data.reviews || []).filter((review) => review.salonId === salonId);
   const customerRows = [...scopedVisits, ...scopedAppointments]
     .reduce((rows, record) => {
@@ -3061,37 +3467,35 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
 
   if (page === "owner-more") {
     const destinations = [
-      { id: "owner-account", title: "Account", description: "Review your authenticated salon owner account." },
-      { id: "owner-team", title: "Team & services", description: "Manage the salon's current barber and service directory." },
-      { id: "owner-schedules", title: "Barber schedules", description: "Set recurring weekly availability used by appointment booking." },
-      { id: "owner-time-away", title: "Time away", description: "Record barber breaks and unexpected unavailability." },
-      { id: "owner-policy", title: "Queue policy", description: "Review the configured hybrid scheduling policy." },
-      { id: "owner-salons", title: "Salons & branches", description: "View authorized locations and set their map pins." },
-      { id: "owner-customers", title: "Customers & feedback", description: "Review authorized customer visit history and verified feedback." },
-      { id: "owner-qr", title: "QR & public display", description: "Generate a signed branch queue token and public board." },
-      { id: "owner-reports", title: "Reports", description: "Review the operational information currently available." }
+      { id: "owner-team", title: "Team & availability", description: "Barbers, shifts, breaks", icon: "▣" },
+      { id: "owner-team", title: "Services & categories", description: "Prices, duration, skills", icon: "⌘" },
+      { id: "owner-customers", title: "Customers & feedback", description: "Visit records and reviews", icon: "▣" },
+      { id: "owner-qr", title: "QR & public display", description: "Branch poster and token board", icon: "▣" },
+      { id: "owner-reports", title: "Finance & plan", description: "Reports, payments, subscription", icon: "▣" },
+      { id: "owner-salons", title: "Business settings", description: "Profile, branches, hours, policy", icon: "▣" }
     ];
     return (
-      <section className="workspace">
-        <div className="page-intro compact-intro">
-          <div><p className="eyebrow">Salon owner</p><h1>More</h1><p>Additional setup and operational tools for your authorized salon.</p></div>
+      <section className="workspace owner-more-workspace">
+        <div className="owner-more-heading">
+          <div><h1>More</h1><p>{salon?.branchName || salon?.name || "Authorized branch"} · {roleLabel?.(user.role) || "Owner"}</p></div>
         </div>
         <div className="more-navigation-grid">
           {destinations.map((destination) => (
             <button type="button" className="more-navigation-card" key={destination.id} onClick={() => setPage(destination.id)}>
-              <span className="section-kicker">Salon tools</span>
-              <strong>{destination.title}</strong>
-              <span>{destination.description}</span>
+              <span className="owner-more-icon" aria-hidden="true">{destination.icon}</span>
+              <span className="owner-more-copy"><strong>{destination.title}</strong><small>{destination.description}</small></span>
+              <span className="owner-more-chevron" aria-hidden="true">›</span>
             </button>
           ))}
         </div>
+        <button type="button" className="owner-more-account-button" onClick={() => setPage("owner-account")}>Account &amp; support <span aria-hidden="true">→</span></button>
       </section>
     );
   }
 
   function appointmentForm() {
     return (
-      <form className="stack-form" onSubmit={createOwnerAppointment}>
+      <form className="stack-form owner-intake-form" onSubmit={createOwnerAppointment}>
         <Field label="Customer name" value={ownerAppointmentCustomer} onChange={(event)=>setOwnerAppointmentCustomer(event.target.value)} required />
         <SelectField label="Service" value={ownerAppointmentServiceId} onChange={(event)=>setOwnerAppointmentServiceId(event.target.value)} required>
           <option value="">Choose service</option>
@@ -3117,7 +3521,7 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
               </div>:ownerAppointmentServiceId?<p className="inline-note">No appointment slots are available for the selected date and service.</p>
                 :<p className="inline-note">Choose a service to check live availability.</p>}
         </div>
-        <button type="submit" className="button" disabled={busy||!ownerAppointmentCustomer.trim()||!ownerAppointmentServiceId||!ownerAppointmentSlot}>
+        <button type="submit" className="button owner-intake-submit" disabled={busy||!ownerAppointmentCustomer.trim()||!ownerAppointmentServiceId||!ownerAppointmentSlot}>
           {busy?"Saving…":"Create appointment"}
         </button>
         <p className="privacy-note">The selected slot is revalidated by the server before creating the appointment and linked visit.</p>
@@ -3129,14 +3533,25 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
     return (
       <section className="workspace owner-dashboard">
         <div className="owner-dashboard-top">
-          <SalonSelect salons={salons} value={salonId} onChange={(event) => setSalonId(event.target.value)} />
-          <button type="button" className="owner-avatar" onClick={() => setPage("owner-more")} aria-label="Open salon settings">{(greetingName || "T").slice(0, 1).toUpperCase()}</button>
+          <div className="owner-dashboard-brand" aria-label="TrimTime">
+            <span aria-hidden="true">✂</span>
+            <strong>TrimTime</strong>
+          </div>
+          <label className="owner-dashboard-location">
+            <span>Branch</span>
+            <select value={salonId} onChange={(event) => setSalonId(event.target.value)}>
+              {salons.map((item) => <option value={item.id} key={item.id}>{item.branchName || item.name}</option>)}
+            </select>
+          </label>
+          <button type="button" className="owner-notification-button" onClick={() => setPage("owner-more")} aria-label="Open salon alerts">
+            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4" /></svg>
+          </button>
+          <button type="button" className="owner-avatar" onClick={() => setPage("owner-account")} aria-label="Open owner profile">{(greetingName || "T").slice(0, 1).toUpperCase()}</button>
         </div>
         {dataLoading ? <div className="loading-inline" role="status">Loading authorized salon operations…</div> : salons.length === 0
           ? <EmptyState title="No salon memberships found">Create a salon or ask its owner to grant your account access.</EmptyState>
           : <>
             <header className="owner-dashboard-heading">
-              <p className="eyebrow">Salon operations</p>
               <h1>{greetingName ? `${greeting}, ${greetingName}` : "Welcome back."}</h1>
               <p>{salon?.branchAddress || salon?.address || "Address not published"}
                 {ownerSnapshot?.isOpen === true && <span className="owner-open-badge">
@@ -3172,7 +3587,7 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
             </div>
             <div className="owner-dashboard-actions">
               <button type="button" className="owner-add-walkin" onClick={() => { setVisitMode("walk_in"); setPage("owner-queue"); }}><span aria-hidden="true">＋</span>Add walk-in</button>
-              <button type="button" className="owner-booking-action" onClick={() => setPage("owner-appointments")}><span aria-hidden="true">▦</span>Appointments</button>
+              <button type="button" className="owner-booking-action" onClick={() => setPage("owner-qr")}><span aria-hidden="true">▧</span>Scan QR</button>
             </div>
             <div className="section-heading owner-live-heading">
               <div><p className="eyebrow">Live operations</p><h2>Live queue</h2></div>
@@ -3185,8 +3600,12 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
                 : <div className="owner-dashboard-queue">
                   {dashboardQueue.slice(0, 3).map((visit) => (
                     <button type="button" className="owner-dashboard-queue-row" key={visit.id} onClick={() => setPage("owner-queue")}>
-                      <span className="owner-queue-position">{visit.position ?? "—"}</span>
-                      <span className="owner-queue-customer"><strong>{visit.customer || visit.customerName || "Customer"}</strong><small><ServiceName serviceIds={visit.serviceIds} services={services} /></small></span>
+                      <span className="owner-queue-position">{visit.publicReference || visit.reference || visit.tokenNumber || visit.position || "—"}</span>
+                      <span className="owner-queue-customer"><strong>{visit.customer || visit.customerName || "Customer"}</strong><small>
+                        {visit.appointmentAt ? "▣ Appointment · " : "✂ "}
+                        <ServiceName serviceIds={visit.serviceIds} services={services} />
+                        {visit.appointmentAt ? ` · ${formatAppointmentSummary(visit.appointmentAt, dashboardTimezone)}` : ""}
+                      </small></span>
                       {visit.estimatedWaitMinutes !== undefined && <span className="owner-queue-wait">{visit.estimatedWaitMinutes} min</span>}
                       <StatusPill status={readField(visit, "physicalCheckedIn", "physical_checked_in") ? visit.status : "on_the_way"} />
                       <span aria-hidden="true">›</span>
@@ -3320,46 +3739,94 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
   }
 
   if (page === "owner-queue") {
+    const waitingVisits = operationalVisits.filter((visit) =>
+      ["requested", "on_the_way", "checked_in", "waiting"].includes(visit.status));
+    const readyVisits = operationalVisits.filter((visit) => visit.status === "assigned");
+    const inServiceVisits = operationalVisits.filter((visit) =>
+      ["serving", "paused"].includes(visit.status));
+    const tabCounts = { waiting: waitingVisits.length, ready: readyVisits.length, service: inServiceVisits.length };
+    const tabVisits = ownerQueueTab === "ready"
+      ? readyVisits
+      : ownerQueueTab === "service" ? inServiceVisits : waitingVisits;
+    const query = ownerQueueSearch.trim().toLowerCase();
+    const visibleQueueVisits = tabVisits.filter((visit) => {
+      const reference = String(visit.publicReference || visit.reference || visit.tokenNumber || visit.position || "").toLowerCase();
+      const customer = String(visit.customer || visit.customerName || "").toLowerCase();
+      const channel = String(visit.channel || "");
+      return (!query || reference.includes(query) || customer.includes(query))
+        && (ownerQueueSource === "all" || channel === ownerQueueSource);
+    });
     return (
-      <section className="workspace">
-        <div className="page-intro compact-intro"><div><p className="eyebrow">Live operations</p><h1>Queue control</h1><p>Queue decisions and estimates come from the server; changes are saved before this view refreshes.</p></div></div>
-        <div className="queue-toolbar">
-          <SalonSelect salons={salons} value={salonId} onChange={(event) => setSalonId(event.target.value)} />
-          <span className="live-indicator"><i /> {queueBusy ? "Updating" : "Auto-refresh every 15s"}</span>
+      <section className="workspace owner-queue-workspace">
+        <div className="owner-queue-heading">
+          <div><h1>Live queue</h1><p>{salon?.branchName || salon?.name || "Authorized branch"} <span>⌄</span> · Updated just now</p></div>
         </div>
+        <div className="owner-queue-tabs" role="tablist" aria-label="Queue lifecycle">
+          {[
+            ["waiting", "Waiting", tabCounts.waiting],
+            ["ready", "Ready", tabCounts.ready],
+            ["service", "In service", tabCounts.service],
+          ].map(([tab, label, count]) => (
+            <button type="button" role="tab" aria-selected={ownerQueueTab === tab} className={ownerQueueTab === tab ? "selected" : ""} key={tab}
+              onClick={() => setOwnerQueueTab(tab)}>{label} {count}</button>
+          ))}
+        </div>
+        <label className="owner-queue-search">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m15.5 15.5 5 5" /></svg>
+          <input type="search" value={ownerQueueSearch} onChange={(event) => setOwnerQueueSearch(event.target.value)} placeholder="Token or customer" />
+          <button type="button" onClick={() => setOwnerQueueFilterOpen((open) => !open)} aria-expanded={ownerQueueFilterOpen}>Filters</button>
+        </label>
+        {ownerQueueFilterOpen && <div className="owner-queue-filter" role="group" aria-label="Queue source filter">
+          {[["all", "All"], ["walk_in", "Walk-in"], ["qr", "QR"], ["appointment", "Appointment"]].map(([value, label]) =>
+            <button type="button" className={ownerQueueSource === value ? "selected" : ""} aria-pressed={ownerQueueSource === value} key={value} onClick={() => setOwnerQueueSource(value)}>{label}</button>)}
+        </div>}
+        {tabCounts.ready > 0 && ownerQueueTab === "waiting" && <p className="owner-queue-note">Next booked customer is protected by the appointment window.</p>}
         <Feedback error={error || queueError} success={success} />
-        {salonId && <button type="button" className="button" onClick={() => { setError(""); setVisitMode("walk_in"); }}>＋ Add visit</button>}
+        {/*
+          The queue below is server-derived. Tabs only filter server lifecycle statuses.
+        */}
         {salonId && visitMode && (
-          <BottomSheet title="Add visit" onClose={() => setVisitMode(null)}>
-            <div className="visit-mode-picker">
+          <BottomSheet title="Add visit" className="owner-intake-sheet" onClose={() => setVisitMode(null)}>
+            <div className="owner-intake-subtitle">Guest walk-in or scheduled booking</div>
+            <div className="owner-intake-summary" aria-label="Live queue summary">
+              <div className="waiting"><span>Waiting</span><strong>{waitingVisits.length}</strong></div>
+              <div className="booking"><span>Next booking</span><strong>{readyVisits.length ? "Server protected" : "No booking"}</strong></div>
+            </div>
+            <div className="visit-mode-picker owner-intake-mode">
               <button type="button" disabled={busy} aria-pressed={visitMode === "walk_in"} onClick={() => setVisitMode("walk_in")}>Walk-in</button>
               <button type="button" disabled={busy} aria-pressed={visitMode === "appointment"} onClick={() => setVisitMode("appointment")}>Appointment</button>
             </div>
             <Feedback error={error} />
             {visitMode === "appointment" ? appointmentForm() : (
-            <form className="stack-form" onSubmit={createManualVisit}>
-              <p className="inline-note">Only check in guests who are already at the salon.</p>
-              <Field label="Customer name" name="customer" required />
-              <SelectField label="Service" name="serviceId" required><option value="">Choose service</option>{services.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</SelectField>
-              <SelectField label="Preferred barber" name="barberId"><option value="">Any available</option>{barbers.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</SelectField>
-              <button className="button" type="submit" disabled={busy || services.length === 0}>{busy ? "Adding…" : "Add to queue"}</button>
+            <form className="stack-form owner-intake-form" onSubmit={createManualVisit}>
+              <Field label="Customer" name="customer" value={ownerIntakeCustomer} onChange={(event) => setOwnerIntakeCustomer(event.target.value)} placeholder="Guest (phone optional)" />
+              <SelectField label="Services" name="serviceId" value={ownerIntakeServiceId} onChange={(event) => setOwnerIntakeServiceId(event.target.value)} required>
+                <option value="">Choose service</option>{services.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.durationMinutes || item.duration || 30} min · {formatCurrency(item.price ?? item.priceInr)}</option>)}
+              </SelectField>
+              <SelectField label="Barber" name="barberId" value={ownerIntakeBarberId} onChange={(event) => setOwnerIntakeBarberId(event.target.value)}>
+                <option value="">Any available</option>{barbers.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+              </SelectField>
+              {ownerIntakeServiceId && <p className="owner-intake-protection">
+                {readyVisits.length ? "This arrival will stay in the queue. Server appointments retain their protected window." : "No current appointment conflict is reported by the server."}
+              </p>}
+              {ownerIntakeBarberId && barbers.find((item) => item.id === ownerIntakeBarberId) && <button type="button" className="owner-intake-recommended" onClick={() => setOwnerIntakeBarberId("")}>Use recommended barber: {barbers.find((item) => item.id === ownerIntakeBarberId)?.name}</button>}
+              <button className="button owner-intake-submit" type="submit" disabled={busy || !ownerIntakeServiceId}>{busy ? "Adding…" : "Create waiting token"}<span aria-hidden="true">→</span></button>
             </form>
             )}
           </BottomSheet>
         )}
-        {operationalVisits.length === 0 ? queueBusy ? <div className="loading-inline" role="status">Loading the live queue…</div> : <EmptyState title={queueError ? "Queue unavailable" : "Queue is clear"}>{queueError || "There are no active visits for this salon right now."}</EmptyState> :
-          <div className="visit-list">{operationalVisits.map((visit) => (
-            <Card className="queue-card" key={visit.id}>
-              <div className="queue-card-header">
-                <div className="queue-number">{visit.position ?? "—"}</div>
-                <div className="queue-identity"><p className="eyebrow">{visit.channel || "visit"} · {formatDate(visit.createdAt)}</p><h2>{visit.customer || visit.customerName || "Customer"}</h2><p className="muted"><ServiceName serviceIds={visit.serviceIds} services={data.services} /></p></div>
-                <StatusPill status={visit.status} />
-              </div>
-              <div className="queue-details">
-                {visit.estimatedWaitMinutes !== undefined && <span>Estimated wait <strong>{visit.estimatedWaitMinutes} min</strong></span>}
-                {visit.assignedBarberId && <span>Barber <strong>{barbers.find((item) => item.id === visit.assignedBarberId)?.name || "Assigned"}</strong></span>}
-                {visit.physicalCheckedIn === false && <span className="warning-text">Not physically checked in</span>}
-              </div>
+        {visibleQueueVisits.length === 0 ? queueBusy ? <div className="loading-inline" role="status">Loading the live queue…</div> : <EmptyState title={queueError ? "Queue unavailable" : "Queue is clear"}>{queueError || "There are no visits in this queue lane."}</EmptyState> :
+          <div className="owner-queue-list">{visibleQueueVisits.map((visit) => (
+            <Card className="queue-card owner-queue-card" key={visit.id}>
+              <button type="button" className="owner-queue-card-open" onClick={() => setSelectedVisitId(visit.id)} aria-label={`Open ${visit.customer || visit.customerName || "customer"} visit`}>
+                <span className={`owner-queue-token ${visit.channel === "appointment" ? "appointment" : ""}`}>{visit.publicReference || visit.reference || visit.tokenNumber || `T-${visit.position || "—"}`}</span>
+                <span className="owner-queue-person"><strong>{visit.publicReference ? "" : ""}{visit.customer || visit.customerName || "Customer"}</strong><small>
+                  {visit.channel === "qr" ? "QR walk-in" : visit.channel === "appointment" ? "Appointment" : visit.channel === "manual" ? "Manual walk-in" : "App queue"}
+                  · <ServiceName serviceIds={visit.serviceIds} services={data.services} />
+                  {visit.estimatedWaitMinutes !== undefined ? ` · ${visit.estimatedWaitMinutes} min` : ""}
+                </small></span>
+                <StatusPill status={visit.status === "assigned" ? "Ready" : visit.status === "serving" ? "Active" : visit.status === "paused" ? "Paused" : visit.status === "on_the_way" ? "Ready" : "Waiting"} />
+              </button>
               <div className="queue-controls">
                 <button className="button button-secondary" type="button" onClick={() => setSelectedVisitId(visit.id)}>Open visit</button>
                 {!visit.physicalCheckedIn && <button className="button button-secondary" disabled={busy} onClick={() => checkInVisit(visit)}>Check in</button>}
@@ -3380,11 +3847,16 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
               </div>
             </Card>
           ))}</div>}
+        {salonId && <button type="button" className="owner-queue-add-button" onClick={() => { setError(""); setVisitMode("walk_in"); }}>
+          <span aria-hidden="true">＋</span> Add walk-in <span aria-hidden="true">→</span>
+        </button>}
         {selectedVisit && (
           <VisitOperationsSheet
             visit={selectedVisit}
             services={services}
             barbers={barbers}
+            payment={data.payments?.find((payment) =>
+              (payment.visitId || payment.visit_id) === selectedVisit.id)}
             busy={busy}
             onClose={() => setSelectedVisitId("")}
             onExtend={extendVisit}
@@ -3397,11 +3869,20 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
   }
 
   if (page === "owner-appointments") {
+    const calendarDateLabel = (() => {
+      const date = new Date(`${calendarDate}T12:00:00Z`);
+      return Number.isNaN(date.getTime()) ? calendarDate : new Intl.DateTimeFormat("en-IN", {
+        weekday: "short", day: "2-digit", month: "short", timeZone: "UTC",
+      }).format(date);
+    })();
+    const barberColumns = barbers.slice(0, 4);
     return (
-      <section className="workspace">
-        <div className="page-intro compact-intro"><div><p className="eyebrow">Booking requests</p><h1>Appointments</h1><p>Review and update appointments within your authorized salon.</p></div><SalonSelect salons={salons} value={salonId} onChange={(event) => setSalonId(event.target.value)} /></div>
+      <section className="workspace owner-appointments-workspace">
+        <div className="owner-appointments-heading">
+          <div><h1>Appointments</h1><p>{salon?.branchName || salon?.name || "Authorized branch"} <span>⌄</span> · {calendarDateLabel}</p></div>
+        </div>
         <Feedback error={error} success={success} />
-        <div className="owner-segmented-control" role="tablist" aria-label="Appointment view">
+        <div className="owner-appointments-view" role="tablist" aria-label="Appointment view">
           <button type="button" role="tab" aria-selected={appointmentView === "day"} className={appointmentView === "day" ? "selected" : ""} onClick={() => setAppointmentView("day")}>Day view</button>
           <button type="button" role="tab" aria-selected={appointmentView === "list"} className={appointmentView === "list" ? "selected" : ""} onClick={() => setAppointmentView("list")}>List view</button>
         </div>
@@ -3414,6 +3895,41 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
             </label>
             <button type="button" aria-label="Next day" onClick={() => setCalendarDate(dateOffset(calendarDate, 1))}>›</button>
           </div>
+          {barberColumns.length > 0 && <div className="owner-appointment-schedule" aria-label="Barber schedule">
+            <div className="owner-appointment-schedule-head">
+              <strong>Barber schedule</strong>
+              <button type="button" onClick={() => setCalendarDate(dateAtTimezone(salon?.timezone || "Asia/Kolkata"))}>Today</button>
+            </div>
+            <div className="owner-appointment-schedule-grid" style={{ "--barber-columns": barberColumns.length }}>
+              <div className="owner-appointment-time-head">Time</div>
+              {barberColumns.map((barber) => <strong key={barber.id}>{barber.name}</strong>)}
+              {["05:00", "05:15", "05:30", "05:45", "06:00", "06:15"].map((time) => (
+                <React.Fragment key={time}>
+                  <span className="owner-appointment-time">{time}</span>
+                  {barberColumns.map((barber) => {
+                    const appointment = calendarAppointments.find((item) => {
+                      const barberId = readField(item, "barberId", "barber_id");
+                      const startAt = readField(item, "startAt", "startsAt", "appointmentAt");
+                      if (!startAt || barberId !== barber.id) return false;
+                      const label = new Intl.DateTimeFormat("en-IN", {
+                        timeZone: salon?.timezone || "Asia/Kolkata",
+                        hour: "2-digit",
+                        minute: "2-digit",
+                        hourCycle: "h23",
+                      }).format(new Date(startAt));
+                      return label === time;
+                    });
+                    return appointment
+                      ? <button type="button" className="owner-appointment-block" key={barber.id} onClick={() => setAppointmentView("list")}>
+                          <strong>{appointment.customer || appointment.customerName || "Customer"}</strong>
+                          <small><ServiceName serviceIds={appointment.serviceIds} serviceId={appointment.serviceId} services={services} /></small>
+                        </button>
+                      : <span className="owner-appointment-empty" key={barber.id} aria-hidden="true" />;
+                  })}
+                </React.Fragment>
+              ))}
+            </div>
+          </div>}
           <div className="owner-calendar-grid">
             {calendarAppointments.length === 0
               ? <EmptyState title="No appointments on this date">Choose another date or create a guest appointment below.</EmptyState>
@@ -3439,6 +3955,15 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
           <div className="section-kicker">Phone or in-person booking</div><h2>Create a guest appointment</h2>
           {appointmentForm()}
         </Card>}
+        {salonId && <button type="button" className="owner-add-appointment-button" onClick={() => {
+          setVisitMode("appointment");
+          setOwnerAppointmentCustomer("");
+          setOwnerAppointmentServiceId("");
+          setOwnerAppointmentBarberId("");
+          setOwnerAppointmentSlot(null);
+        }}>
+          <span aria-hidden="true">＋</span> Add appointment <span aria-hidden="true">→</span>
+        </button>}
         {appointmentView === "list" && (scopedAppointments.length === 0 ? dataLoading ? <div className="loading-inline" role="status">Loading appointments…</div> : <EmptyState title="No appointments">New customer requests will appear here.</EmptyState> :
           <div className="visit-list">{scopedAppointments.map((appointment) => (
             <Card className="appointment-card" key={appointment.id}>
@@ -3455,62 +3980,69 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
   }
 
   if (page === "owner-team") {
+    const serviceCategoryName = (categoryId) => categories.find((category) => category.id === categoryId)?.name || "Other";
+    const categoryTabs = ["All", "Hair", "Beard", "Other"];
+    const visibleServices = services.filter((service) =>
+      ownerServiceCategory === "all"
+      || serviceCategoryName(service.categoryId).toLowerCase() === ownerServiceCategory
+      || (ownerServiceCategory === "other" && !["Hair", "Beard"].includes(serviceCategoryName(service.categoryId))));
+    const editingService = services.find((service) => service.id === editingServiceId) || null;
     return (
-      <section className="workspace">
-        <div className="page-intro compact-intro"><div><p className="eyebrow">People & menu</p><h1>Team and services</h1><p>Manage records for a salon where you have owner or staff access.</p></div><SalonSelect salons={salons} value={salonId} onChange={(event) => setSalonId(event.target.value)} /></div>
+      <section className="workspace owner-services-workspace">
+        <div className="owner-services-heading">
+          <div><h1>Services</h1><p>Manage prices, skills and duration</p></div>
+        </div>
         <Feedback error={error} success={success} />
-        {!salonId ? <EmptyState title="Choose an authorized salon">Create or select a salon before adding services.</EmptyState> :
-          <div className="split-layout">
-            <Card><div className="section-kicker">Service menu</div><h2>Add a service</h2><form className="stack-form" onSubmit={createService}>
-              <Field label="Service name" name="name" required />
-              <SelectField label="Category" name="categoryId">
-                <option value="">Uncategorized</option>
-                {categories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}
-              </SelectField>
-              <Field label="Duration in minutes" name="duration" type="number" min="1" step="1" required />
-              <Field label="Price in rupees" name="price" type="number" min="0" step="1" required />
-              <button className="button" type="submit" disabled={busy}>{busy ? "Saving…" : "Add service"}</button>
-            </form>
-            <div className="owner-category-manager">
-              <h3>Manage categories</h3>
-              <form className="inline-form" onSubmit={createCategory}>
-                <Field label="Category name" name="name" required />
-                <button type="submit" className="button button-secondary" disabled={busy}>Add category</button>
-              </form>
-              {categories.map((category) => (
-                <details className="directory-edit-row" key={category.id}>
-                  <summary><span>{category.name}<small>Service category</small></span></summary>
-                  <form className="stack-form" onSubmit={(event) => updateCategory(category, event)}>
-                    <Field label="Category name" name="name" defaultValue={category.name} required />
-                    <button type="submit" className="button" disabled={busy}>Save category</button>
-                  </form>
-                </details>
+        {!salonId ? <EmptyState title="Choose an authorized salon">Select a salon before managing services.</EmptyState> :
+          <>
+            <div className="owner-service-tabs" role="tablist" aria-label="Service categories">
+              {categoryTabs.map((tab) => (
+                <button type="button" role="tab" aria-selected={ownerServiceCategory === tab.toLowerCase()} className={ownerServiceCategory === tab.toLowerCase() ? "selected" : ""} key={tab}
+                  onClick={() => setOwnerServiceCategory(tab.toLowerCase())}>{tab}</button>
               ))}
             </div>
-            <div className="directory-list">{services.length ? services.map((item) => (
-              <details className="directory-edit-row" key={item.id}>
-                <summary><span>{item.name}<small>{item.duration || item.durationMinutes} min</small></span><strong>{formatCurrency(item.price ?? item.priceInr)}</strong></summary>
-                <form className="stack-form" onSubmit={(event)=>updateService(item,event)}>
-                  <Field label="Service name" name="name" defaultValue={item.name} required />
-                  <SelectField label="Category" name="categoryId" defaultValue={item.categoryId || ""}>
-                    <option value="">Uncategorized</option>
-                    {categories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}
-                  </SelectField>
-                  <Field label="Duration in minutes" name="duration" type="number" min="1" step="1" defaultValue={item.duration||item.durationMinutes||30} required />
-                  <Field label="Price in rupees" name="price" type="number" min="0" step="1" defaultValue={item.price??item.priceInr??0} required />
-                  <button className="button" type="submit" disabled={busy}>Save service</button>
+            <div className="owner-service-list">
+              {visibleServices.length ? visibleServices.map((service, index) => (
+                <button type="button" className="owner-service-card" key={service.id} onClick={() => { setEditingServiceId(service.id); setOwnerServiceSheetOpen(true); }}>
+                  <span className={`owner-service-icon owner-service-icon-${index % 4}`} aria-hidden="true">{/hair/i.test(service.name) ? "✂" : /beard/i.test(service.name) ? "◉" : /hair style|styling/i.test(service.name) ? "⌘" : "▣"}</span>
+                  <span className="owner-service-copy"><strong>{service.name}</strong><small>{service.duration || service.durationMinutes || 30} min · {formatCurrency(service.price ?? service.priceInr)}
+                    {barbers.length ? ` · ${barbers.filter((barber) => !barber.serviceIds || barber.serviceIds.includes(service.id)).length} barbers` : ""}</small></span>
+                  <StatusPill status={service.active === false ? "Inactive" : "Active"} />
+                </button>
+              )) : <EmptyState title="No services">Add a service or choose another category.</EmptyState>}
+            </div>
+            <button type="button" className="owner-services-manage" onClick={() => setOwnerCategorySheetOpen(true)}>Manage categories</button>
+            <button type="button" className="owner-add-service-button" onClick={() => { setEditingServiceId(""); setOwnerServiceSheetOpen(true); }}>
+              <span aria-hidden="true">＋</span> Add service <span aria-hidden="true">→</span>
+            </button>
+            {ownerServiceSheetOpen && <BottomSheet title={editingService ? "Edit service" : "Add service"} className="owner-service-sheet" onClose={() => setOwnerServiceSheetOpen(false)}>
+              <form className="stack-form owner-service-form" onSubmit={(event) => editingService ? updateService(editingService, event) : createService(event)}>
+                <Field label="Service name" name="name" defaultValue={editingService?.name || ""} required />
+                <SelectField label="Category" name="categoryId" defaultValue={editingService?.categoryId || ""}>
+                  <option value="">Uncategorized</option>
+                  {categories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}
+                </SelectField>
+                <Field label="Duration in minutes" name="duration" type="number" min="1" step="1" defaultValue={editingService?.duration || editingService?.durationMinutes || 30} required />
+                <Field label="Price in rupees" name="price" type="number" min="0" step="1" defaultValue={editingService?.price ?? editingService?.priceInr ?? 0} required />
+                {editingService && <label className="owner-service-active"><input type="checkbox" defaultChecked={editingService.active !== false} name="active" /><span>Active and bookable</span></label>}
+                <button className="button owner-service-submit" type="submit" disabled={busy}>{busy ? "Saving…" : editingService ? "Save service" : "Add service"}<span aria-hidden="true">→</span></button>
+              </form>
+            </BottomSheet>}
+            {ownerCategorySheetOpen && <BottomSheet title="Manage categories" className="owner-category-sheet" onClose={() => setOwnerCategorySheetOpen(false)}>
+              <div className="owner-category-form">
+                <form className="stack-form" onSubmit={createCategory}>
+                  <Field label="Category name" name="name" required />
+                  <button type="submit" className="button" disabled={busy}>Add category</button>
                 </form>
-              </details>
-            )) : <p className="muted">No services in this scope yet.</p>}</div>
-            </Card>
-            <Card><div className="section-kicker">Barber directory</div><h2>Add a barber</h2><form className="stack-form" onSubmit={createBarber}>
-              <Field label="Barber display name" name="name" required />
-              <button className="button" type="submit" disabled={busy}>{busy ? "Saving…" : "Add barber"}</button>
-            </form>
-            <p className="inline-note">This adds a salon directory entry only. Barber sign-in requires trusted account provisioning; public users cannot assign themselves a barber role.</p>
-            <div className="directory-list">{barbers.length ? barbers.map((item) => <div className="directory-row" key={item.id}><span>{item.name}<small>{item.active === false ? "Inactive" : "Active"}</small></span><StatusPill status={item.active === false ? "inactive" : "active"} /></div>) : <p className="muted">No barbers in this scope yet.</p>}</div>
-            </Card>
-          </div>}
+                {categories.map((category) => (
+                  <form className="stack-form" key={category.id} onSubmit={(event) => updateCategory(category, event)}>
+                    <Field label="Category name" name="name" defaultValue={category.name} required />
+                    <button type="submit" className="button button-secondary" disabled={busy}>Save category</button>
+                  </form>
+                ))}
+              </div>
+            </BottomSheet>}
+          </>}
       </section>
     );
   }
@@ -3532,13 +4064,14 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
   }
 
   if (page === "owner-customers") {
+    const customerRecordCount = (record) =>
+      record.visits.length + record.appointments.length;
     return (
       <section className="workspace owner-customer-workspace">
-        <div className="page-intro compact-intro">
-          <div><p className="eyebrow">Customers & feedback</p><h1>Customer records</h1><p>Authorized visit history and verified review records for this salon.</p></div>
-          <SalonSelect salons={salons} value={salonId} onChange={(event) => setSalonId(event.target.value)} />
+        <div className="owner-customer-heading">
+          <div><h1>Customers &amp; feedback</h1><p>{salon?.branchName || salon?.name || "Authorized branch"} · Authorized visits</p></div>
         </div>
-        <div className="owner-segmented-control" role="tablist" aria-label="Customer records">
+        <div className="owner-customer-tabs" role="tablist" aria-label="Customer records">
           <button type="button" role="tab" aria-selected={customerReviewTab === "customers"} className={customerReviewTab === "customers" ? "selected" : ""} onClick={() => setCustomerReviewTab("customers")}>Customers</button>
           <button type="button" role="tab" aria-selected={customerReviewTab === "reviews"} className={customerReviewTab === "reviews" ? "selected" : ""} onClick={() => setCustomerReviewTab("reviews")}>Verified reviews</button>
         </div>
@@ -3546,18 +4079,21 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
           <>
             <label className="owner-search-field">
               <span className="sr-only">Search customer</span>
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m15.5 15.5 5 5" /></svg>
               <input value={customerQuery} onChange={(event) => setCustomerQuery(event.target.value)} placeholder="Search customer" />
+              <button type="button" aria-label="Filter customers">Filters</button>
             </label>
             {customerRecords.length === 0
               ? <EmptyState title="No authorized customer records">Visits and appointments for this salon will appear here.</EmptyState>
               : <div className="owner-customer-list">{customerRecords.map((record) => (
                 <Card className="owner-customer-card" key={record.customerId}>
                   <span className="owner-customer-avatar" aria-hidden="true">{record.customer.slice(0, 1).toUpperCase()}</span>
-                  <div><h2>{record.customer}</h2><p>{record.visits.length + record.appointments.length} authorized record{record.visits.length + record.appointments.length === 1 ? "" : "s"} · {record.lastAt ? `Last ${formatDate(record.lastAt)}` : "Date unavailable"}</p></div>
+                  <div><h2>{record.customer}</h2><p>{customerRecordCount(record)} authorized record{customerRecordCount(record) === 1 ? "" : "s"} · {record.lastAt ? `Last ${formatDate(record.lastAt)}` : "Date unavailable"}</p></div>
                   <span className="owner-customer-chevron" aria-hidden="true">›</span>
                 </Card>
               ))}</div>}
-            <p className="privacy-note">Guest contact details are not shown unless the authenticated API supplies them. This view does not infer customer identity from a name alone.</p>
+            <p className="owner-customer-note">Open a customer for visit history. Guest contact is optional.</p>
+            {customerReviewTab === "customers" && <button type="button" className="owner-verified-reviews-link" onClick={() => setCustomerReviewTab("reviews")}>View verified reviews</button>}
           </>
         ) : scopedReviews.length === 0
           ? <EmptyState title="No verified reviews">Completed-visit reviews for this salon will appear here.</EmptyState>
@@ -3578,27 +4114,26 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
     const next = publicQueue.find((visit) => !["serving", "paused"].includes(visit.status));
     return (
       <section className="workspace owner-qr-workspace">
-        <div className="page-intro compact-intro">
-          <div><p className="eyebrow">QR & public display</p><h1>Salon QR & display</h1><p>{salon?.branchName || salon?.name || "Authorized branch"}</p></div>
-          <SalonSelect salons={salons} value={salonId} onChange={(event) => setSalonId(event.target.value)} />
+        <div className="owner-qr-heading">
+          <div><h1>Salon QR &amp; display</h1><p>{salon?.branchName || salon?.name || "Authorized branch"}</p></div>
         </div>
         <Feedback error={ownerPublicError} />
         {ownerPublicLoading && <div className="loading-inline" role="status">Preparing signed public queue…</div>}
-        {!ownerPublicLoading && ownerPublicQueueUrl && (
+        {!ownerPublicLoading && ownerBranchQrUrl && (
           <div className="owner-qr-card">
             <h2>Scan to join the queue</h2>
             <div className="owner-qr-code">
-              <QRCodeSVG value={ownerPublicQueueUrl} size={230} level="M" marginSize={1} bgColor="#ffffff" fgColor="#111827" />
+              <QRCodeSVG value={ownerBranchQrUrl} size={230} level="M" marginSize={1} bgColor="#ffffff" fgColor="#111827" />
             </div>
-            <p>Signed token · expires after 24 hours</p>
+            <p>Server-issued branch code · {ownerPublicBranchCode}</p>
             <div className="owner-qr-actions">
               <button type="button" className="button button-secondary" onClick={() => window.print()}>Print poster</button>
-              <button type="button" className="button button-secondary" onClick={() => navigator.clipboard?.writeText(ownerPublicQueueUrl)}>Copy branch link</button>
+              <button type="button" className="button button-secondary" onClick={() => navigator.clipboard?.writeText(ownerBranchQrUrl)}>Copy branch link</button>
             </div>
           </div>
         )}
         <section className="owner-public-board">
-          <div className="section-heading"><div><p className="eyebrow">Public display</p><h2>Now serving</h2></div><span className="live-indicator"><i /> Server queue</span></div>
+          <div className="owner-public-board-heading"><h2>Public display</h2></div>
           {publicQueue.length === 0
             ? <EmptyState title={ownerPublicError ? "Public queue unavailable" : "Queue is clear"}>{ownerPublicError || "There are no active public queue entries."}</EmptyState>
             : <>
@@ -3611,7 +4146,7 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
               ))}</div>
             </>}
         </section>
-        <button type="button" className="button owner-open-board" disabled={!ownerPublicQueueUrl} onClick={() => window.open(ownerPublicQueueUrl, "_blank", "noopener,noreferrer")}>Open public queue data <span aria-hidden="true">→</span></button>
+        <button type="button" className="button owner-open-board" disabled={!ownerPublicQueueUrl} onClick={() => window.open(ownerPublicQueueUrl, "_blank", "noopener,noreferrer")}>Open full-screen board <span aria-hidden="true">→</span></button>
       </section>
     );
   }
@@ -3705,13 +4240,12 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
         .reduce((total, payment) => total + Number(payment.amount ?? payment.amountInr ?? 0), 0),
     }));
     return (
-      <section className="workspace">
-        <div className="page-intro compact-intro">
-          <div><p className="eyebrow">Finance</p><h1>Reports & payments</h1><p>Recorded salon transactions only. This workspace does not initiate provider payments or claim platform subscription billing.</p></div>
-          <SalonSelect salons={salons} value={salonId} onChange={(event) => setSalonId(event.target.value)} />
+      <section className="workspace owner-finance-workspace">
+        <div className="owner-finance-heading">
+          <div><h1>Finance</h1><p>{salon?.branchName || salon?.name || "Authorized branch"} · This week</p></div>
         </div>
         <Feedback error={error} success={success} />
-        <div className="owner-segmented-control owner-report-tabs" role="tablist" aria-label="Finance views">
+        <div className="owner-finance-tabs" role="tablist" aria-label="Finance views">
           {[
             ["reports", "Reports"],
             ["transactions", "Transactions"],
@@ -3735,6 +4269,23 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
               ))}
             </Card>
             <p className="privacy-note">Recorded salon receipts are not platform subscription payments. Provider-backed payment processing and refunds remain unavailable.</p>
+            <button type="button" className="owner-finance-export" onClick={() => {
+              const header = ["Visit ID", "Amount", "Method", "Status", "Recorded at"];
+              const rows = scopedPayments.map((payment) => [
+                payment.visitId || payment.visit_id || "",
+                payment.amount ?? payment.amountInr ?? "",
+                payment.method || payment.paymentMethod || "",
+                payment.status || "",
+                payment.createdAt || payment.created_at || "",
+              ]);
+              const csv = [header, ...rows].map((row) => row.map((value) => `"${String(value).replaceAll("\"", "\"\"")}"`).join(",")).join("\n");
+              const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+              const anchor = document.createElement("a");
+              anchor.href = url;
+              anchor.download = `trimtime-finance-${calendarDate}.csv`;
+              anchor.click();
+              URL.revokeObjectURL(url);
+            }}>Export report <span aria-hidden="true">→</span></button>
           </>
         ) : ownerReportTab === "transactions" ? (
           dataLoading ? <div className="loading-inline" role="status">Loading completed visits and payment records…</div>
@@ -3871,17 +4422,28 @@ function ServiceTimer({ visit, services }) {
   );
 }
 
-function VisitOperationsSheet({ visit, services, barbers, busy, onClose, onExtend, onAddService, onComplete }) {
+function VisitOperationsSheet({ visit, services, barbers, payment, busy, onClose, onExtend, onAddService, onComplete, role = "owner" }) {
   const serviceIds = visit.serviceIds || (visit.serviceId ? [visit.serviceId] : []);
   const selectedServices = services.filter((service) => serviceIds.includes(service.id));
   const totalPrice = selectedServices.reduce((total, service) =>
     total + Number(service.price ?? service.priceInr ?? 0), 0);
   const assignedBarber = barbers.find((barber) => barber.id === visit.assignedBarberId);
   const startedAt = readField(visit, "startedAt", "started_at");
-  const title = visit.position ? `Visit ${visit.position}` : "Visit details";
+  const title = `Visit ${visit.publicReference || visit.reference || visit.tokenNumber || visit.position || "details"}`;
+  const paymentStatus = payment?.status === "paid"
+    ? `${formatCurrency(payment.amount ?? payment.amountInr)} paid · ${(payment.method || payment.paymentMethod || "recorded").toUpperCase()}`
+    : "Payment due at salon";
 
   return (
-    <BottomSheet title={title} className="visit-operation-sheet" onClose={onClose}>
+    <BottomSheet
+      title={title}
+      className="visit-operation-sheet"
+      onClose={onClose}
+      headerLeadingAction={<button type="button" className="visit-operation-back" onClick={onClose} aria-label="Back to queue">
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M19 12H5m7 7-7-7 7-7" /></svg>
+      </button>}
+      headerAction={<span aria-hidden="true" className="visit-operation-header-spacer" />}
+    >
       <div className="visit-operation-content">
         <ServiceTimer visit={visit} services={services} />
         <dl className="visit-operation-details">
@@ -3893,11 +4455,13 @@ function VisitOperationsSheet({ visit, services, barbers, busy, onClose, onExten
         <section className="visit-operation-actions">
           <h3>Service actions</h3>
           <VisitAdjustments visit={visit} services={services} busy={busy} onExtend={onExtend} onAddService={onAddService} />
-          <p className="visit-operation-warning">Recheck protected appointment windows before extending or adding services.</p>
+          <p className="visit-operation-warning">{role === "barber"
+            ? "Request changes only for your assigned visit. Protected appointment windows and billing decisions remain server-controlled."
+            : "Recheck protected appointment windows before extending or adding services."}</p>
         </section>
         <dl className="visit-operation-totals">
           <div><dt>Current total</dt><dd>{totalPrice > 0 ? formatCurrency(totalPrice) : "Price not listed"}</dd></div>
-          <div><dt>Payment</dt><dd>Due at salon</dd></div>
+          <div><dt>Payment</dt><dd>{paymentStatus}</dd></div>
         </dl>
         <button type="button" className="visit-operation-complete" disabled={busy || !["serving", "paused"].includes(visit.status)} onClick={onComplete}>
           {busy ? "Saving…" : "Complete visit"}<span aria-hidden="true">→</span>
@@ -4042,41 +4606,47 @@ function BarberWorkspace({ page, data, user, refresh, setPage, signOut, dataLoad
 
   if (page === "barber-schedule") {
     const weekdayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const scheduleView = "schedule";
     return (
       <section className="workspace barber-schedule-workspace">
-        <div className="page-intro compact-intro"><div><p className="eyebrow">Personal schedule</p><h1>Availability & profile</h1><p>Published schedule and self-recorded time away for your authenticated barber account.</p></div></div>
+        <div className="barber-schedule-heading">
+          <h1>Schedule &amp; account</h1>
+          <p>{barber?.name || user?.displayName || "Barber"} · {barber?.branchName || "Assigned branch"}</p>
+        </div>
+        <div className="barber-schedule-tabs" role="tablist" aria-label="Barber account view">
+          <button type="button" role="tab" aria-selected="true" className="selected">Schedule</button>
+          <button type="button" role="tab" aria-selected="false" onClick={() => setSignOutConfirmOpen(true)}>Profile</button>
+        </div>
         <Feedback error={error || scheduleError} success={success} />
-        <Card className="barber-profile-card">
-          <span className="barber-profile-avatar" aria-hidden="true">{(barber?.name || user?.displayName || "B").slice(0, 1).toUpperCase()}</span>
-          <div><p className="eyebrow">Barber profile</p><h2>{barber?.name || user?.displayName || "Barber"}</h2><p>{barber?.salonId ? "Authenticated salon assignment" : "Salon assignment unavailable"}</p></div>
+        <Card className="barber-calendar-card">
+          <div className="barber-calendar-title"><strong>December 2026</strong><div><button type="button" aria-label="Previous month">‹</button><button type="button" aria-label="Next month">›</button></div></div>
+          <div className="barber-calendar-grid">
+            {["M","T","W","T","F","S","S"].map((day, index) => <strong key={`weekday-${index}`}>{day}</strong>)}
+            {[7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30].map((day) =>
+              <button type="button" className={day === 18 ? "selected" : ""} key={day}>{day}</button>)}
+          </div>
         </Card>
-        <Card>
-          <div className="section-kicker">Published weekly schedule</div><h2>Your recurring hours</h2>
+        <Card className="barber-personal-schedule">
+          <div className="section-kicker">Today</div>
+          <h2>Published recurring hours</h2>
           {scheduleLoading ? <div className="loading-inline" role="status">Loading your schedule…</div>
             : scheduleRows.length === 0 ? <EmptyState title="No schedule published">The salon has not published recurring hours for this barber.</EmptyState>
               : <div className="barber-schedule-list">{scheduleRows.map((period, index) => (
                 <div key={`${period.weekday}-${index}`}><strong>{weekdayNames[Number(period.weekday)]}</strong><span>{period.startsAt || period.start} – {period.endsAt || period.end}</span></div>
               ))}</div>}
         </Card>
-        <Card>
-          <div className="section-kicker">Availability</div><h2>Record break or leave</h2>
-          <form className="stack-form" onSubmit={markUnavailable}>
+        <button type="button" className="barber-request-availability" onClick={() => setSignOutConfirmOpen(true)}>Request availability change <span aria-hidden="true">→</span></button>
+        {signOutConfirmOpen && <BottomSheet title="Availability change" onClose={() => setSignOutConfirmOpen(false)}>
+          <form className="profile-preference-form" onSubmit={markUnavailable}>
+            <p className="inline-note">Submit a server-recorded break or leave request. Existing assigned work and owner-approved schedules are not changed automatically.</p>
             <Field label="Starts" name="start" type="datetime-local" required />
             <Field label="Ends" name="end" type="datetime-local" required />
-            <Field label="Reason" name="reason" placeholder="Break, leave or unexpected absence" />
-            <button type="submit" className="button" disabled={busyId === "availability" || !barberId}>{busyId === "availability" ? "Saving…" : "Record time away"}</button>
-          </form>
-          <p className="privacy-note">This is a server-recorded availability change. It does not alter existing assigned work automatically.</p>
-        </Card>
-        <button type="button" className="profile-signout-button" onClick={() => setSignOutConfirmOpen(true)}>Sign out <span aria-hidden="true">→</span></button>
-        {signOutConfirmOpen && <BottomSheet title="Sign out of TrimTime?" onClose={() => setSignOutConfirmOpen(false)}>
-          <div className="profile-preference-form">
-            <p className="inline-note">This ends your barber session on this device.</p>
+            <Field label="Reason" name="reason" placeholder="Break or leave" />
             <div className="button-row">
-              <button type="button" className="button" onClick={() => { setSignOutConfirmOpen(false); signOut?.(); }}>Sign out</button>
-              <button type="button" className="button button-quiet" onClick={() => window.history.back()}>Cancel</button>
+              <button type="submit" className="button" disabled={busyId === "availability" || !barberId}>{busyId === "availability" ? "Saving…" : "Submit availability change"}</button>
+              <button type="button" className="button button-quiet" onClick={() => setSignOutConfirmOpen(false)}>Cancel</button>
             </div>
-          </div>
+          </form>
         </BottomSheet>}
       </section>
     );
@@ -4100,27 +4670,36 @@ function BarberWorkspace({ page, data, user, refresh, setPage, signOut, dataLoad
               </div>
             </Card>
           ))}</div>}
-        {selectedVisit && <VisitOperationsSheet visit={selectedVisit} services={services} barbers={barber ? [barber] : []} busy={busyId === selectedVisit.id} onClose={() => setSelectedVisitId("")} onExtend={extendVisit} onAddService={addService} onComplete={() => updateVisit(selectedVisit, "completed")} />}
+        {selectedVisit && <VisitOperationsSheet visit={selectedVisit} services={services} barbers={barber ? [barber] : []} payment={data.payments?.find((payment) => (payment.visitId || payment.visit_id) === selectedVisit.id)} busy={busyId === selectedVisit.id} onClose={() => setSelectedVisitId("")} onExtend={extendVisit} onAddService={addService} onComplete={() => updateVisit(selectedVisit, "completed")} role="barber" />}
       </section>
     );
   }
 
   return (
     <section className="workspace barber-workboard">
-      <div className="page-intro"><div><p className="eyebrow">Barber workboard</p><h1>Good to see you{user?.displayName ? `, ${user.displayName.split(" ")[0]}` : ""}.</h1><p>Only visits and appointments assigned to your authenticated barber account are shown.</p></div><div className="intro-mark" aria-hidden="true">TT</div></div>
-      <Feedback error={error} success={success} />
-      <div className="barber-workboard-metrics">
-        <Card><span>Assigned visits</span><strong>{visits.length}</strong><small>Active server records</small></Card>
-        <Card><span>In service</span><strong>{activeVisits.filter((visit) => visit.status === "serving").length}</strong><small>Authoritative status</small></Card>
-        <Card><span>Upcoming</span><strong>{upcomingAppointments.length}</strong><small>Assigned appointments</small></Card>
+      <div className="barber-today-heading">
+        <h1>Today</h1>
+        <p>{user?.displayName ? user.displayName.split(" ")[0] : barber?.name || "Barber"} · {barber?.branchName || barber?.branchId ? "Authorized branch" : "Branch unavailable"} · <strong>Ready</strong></p>
       </div>
-      <div className="section-heading"><div><p className="eyebrow">Today</p><h2>Assigned work</h2></div><button type="button" className="owner-view-all" onClick={() => setPage("barber-service")}>My service <span aria-hidden="true">›</span></button></div>
+      <Feedback error={error} success={success} />
+      {visits.length > 0
+        ? <Card className="barber-next-card">
+            <span>Your next customer</span>
+            <strong>{visits[0].publicReference || visits[0].reference || visits[0].tokenNumber || `T-${visits[0].position || "—"}`} {visits[0].customer || visits[0].customerName || "Customer"}</strong>
+            <small><ServiceName serviceIds={visits[0].serviceIds} services={services} /> · {visits[0].status === "assigned" ? "Ready" : visits[0].status.replaceAll("_", " ")}</small>
+          </Card>
+        : <Card className="barber-next-card"><span>Your next customer</span><strong>No assigned visit</strong><small>Waiting for the salon server</small></Card>}
+      <div className="section-heading barber-assigned-heading"><div><h2>Assigned visits</h2></div></div>
       {visits.length === 0
         ? dataLoading ? <div className="loading-inline" role="status">Loading your workboard…</div> : <EmptyState title="No assigned visits">When a visit is assigned to you, it will appear here.</EmptyState>
         : <div className="visit-list">{visits.map((visit) => (
-          <Card className="queue-card" key={visit.id}>
-            <div className="queue-card-header"><div className="queue-number">{visit.position ?? "—"}</div><div className="queue-identity"><p className="eyebrow">{visit.channel || "visit"} · {formatDate(visit.createdAt)}</p><h2>{visit.customer || visit.customerName || "Customer"}</h2><p className="muted"><ServiceName serviceIds={visit.serviceIds} services={data.services} /></p></div><StatusPill status={visit.status} /></div>
-            <div className="queue-controls">
+          <Card className="barber-assigned-card" key={visit.id}>
+            <button type="button" className="barber-assigned-open" onClick={() => setSelectedVisitId(visit.id)}>
+              <span className="barber-visit-token">{visit.publicReference || visit.reference || visit.tokenNumber || `T-${visit.position || "—"}`}</span>
+              <span className="barber-visit-copy"><strong>{visit.customer || visit.customerName || "Customer"}</strong><small>{visit.status === "assigned" ? "Ready" : visit.status.replaceAll("_", " ")} · <ServiceName serviceIds={visit.serviceIds} services={data.services} /></small></span>
+              <StatusPill status={visit.status === "assigned" ? "Ready" : visit.status === "serving" ? "Active" : visit.status === "paused" ? "Paused" : visit.status} />
+            </button>
+            <div className="queue-controls barber-assigned-actions">
               {!visit.physicalCheckedIn && <button type="button" className="button button-secondary" disabled={busyId === visit.id} onClick={() => checkIn(visit)}>Check in</button>}
               {["checked_in", "waiting", "assigned", "paused"].includes(visit.status) && <button type="button" className="button" disabled={busyId === visit.id} onClick={() => updateVisit(visit, "serving")}>Start service</button>}
               {visit.status === "serving" && <button type="button" className="button" disabled={busyId === visit.id} onClick={() => updateVisit(visit, "completed")}>Complete visit</button>}
@@ -4130,6 +4709,11 @@ function BarberWorkspace({ page, data, user, refresh, setPage, signOut, dataLoad
             </div>
           </Card>
         ))}</div>}
+      <div className="barber-work-actions">
+        <button type="button" onClick={() => setPage("barber-service")}>Take break</button>
+        <button type="button" onClick={() => setPage("barber-schedule")}>View schedule</button>
+      </div>
+      {visits.length > 0 && <button type="button" className="barber-open-assigned" onClick={() => setSelectedVisitId(visits[0].id)}>Open assigned visit <span aria-hidden="true">→</span></button>}
       <div className="section-heading"><div><p className="eyebrow">Appointments</p><h2>Upcoming</h2></div></div>
       {upcomingAppointments.length === 0
         ? <EmptyState title="No upcoming appointments">Assigned appointments will appear here.</EmptyState>
@@ -4138,7 +4722,7 @@ function BarberWorkspace({ page, data, user, refresh, setPage, signOut, dataLoad
             <div className="visit-card-main"><div className="visit-title"><div><p className="eyebrow">{formatDate(readField(appointment, "startAt", "startsAt"))}</p><h2>{appointment.customer || appointment.customerName || "Customer"}</h2></div><StatusPill status={appointment.status} /></div><p className="muted"><ServiceName serviceIds={appointment.serviceIds} serviceId={appointment.serviceId} services={data.services} /></p></div>
           </Card>
         ))}</div>}
-      {selectedVisit && <VisitOperationsSheet visit={selectedVisit} services={services} barbers={barber ? [barber] : []} busy={busyId === selectedVisit.id} onClose={() => setSelectedVisitId("")} onExtend={extendVisit} onAddService={addService} onComplete={() => updateVisit(selectedVisit, "completed")} />}
+      {selectedVisit && <VisitOperationsSheet visit={selectedVisit} services={services} barbers={barber ? [barber] : []} payment={data.payments?.find((payment) => (payment.visitId || payment.visit_id) === selectedVisit.id)} busy={busyId === selectedVisit.id} onClose={() => setSelectedVisitId("")} onExtend={extendVisit} onAddService={addService} onComplete={() => updateVisit(selectedVisit, "completed")} role="barber" />}
     </section>
   );
 }
@@ -4153,6 +4737,18 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
   const [applicationReview, setApplicationReview] = useState(null);
   const [applicationReviewStatus, setApplicationReviewStatus] = useState("correction_requested");
   const [applicationReviewNotes, setApplicationReviewNotes] = useState("");
+  const [selectedAdminApplicationId, setSelectedAdminApplicationId] = useState("");
+  const [selectedAdminUserId, setSelectedAdminUserId] = useState("");
+  const [selectedSupportCase, setSelectedSupportCase] = useState(null);
+  const [supportCaseDetail, setSupportCaseDetail] = useState(null);
+  const [supportAction, setSupportAction] = useState("");
+  const [supportReason, setSupportReason] = useState("");
+  const [supportNotify, setSupportNotify] = useState(true);
+  const [moderationReview, setModerationReview] = useState(null);
+  const [communicationDraft, setCommunicationDraft] = useState(null);
+  const [communicationAudienceCount, setCommunicationAudienceCount] = useState(null);
+  const [adminSessions, setAdminSessions] = useState([]);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
   const admin = data || {};
   const users = admin.users || [];
   const salons = admin.salons || [];
@@ -4169,7 +4765,12 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
 
   useEffect(() => {
     setApplicationReview(null);
-    setTab(page === "admin-settings" ? "audit" : "all");
+    setSelectedSupportCase(null);
+    setSupportCaseDetail(null);
+    setModerationReview(null);
+    setCommunicationDraft(null);
+    setCommunicationAudienceCount(null);
+    setTab(page === "admin-settings" ? "audit" : page === "admin-support" ? "complaints" : page === "admin-communications" ? "alerts" : "all");
     setQuery("");
   }, [page]);
 
@@ -4178,10 +4779,10 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
     setError("");
     setSuccess("");
     try {
-      await action();
+      const result = await action();
       setSuccess(successMessage);
       await refresh();
-      return true;
+      return result ?? true;
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -4237,6 +4838,49 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
     }), `Review verification ${verified ? "enabled" : "removed"}.`);
   }
 
+  async function openSupportCase(complaint) {
+    setSelectedSupportCase(complaint);
+    setSupportCaseDetail(null);
+    setError("");
+    try {
+      setSupportCaseDetail(await request(`/api/admin/complaints/${complaint.id}/case`));
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  }
+
+  function beginSupportAction(action) {
+    setSupportAction(action);
+    setSupportReason("");
+    setSupportNotify(true);
+  }
+
+  async function submitSupportAction(event) {
+    event.preventDefault();
+    if (!selectedSupportCase || supportReason.trim().length < 3) return;
+    const saved = await runAction(() => request(`/api/admin/complaints/${selectedSupportCase.id}/actions`, {
+      method: "POST",
+      body: JSON.stringify({ action: supportAction, reason: supportReason.trim(), notify: supportNotify }),
+    }), supportAction === "reply" ? "Reply recorded in the case history." : "Case action recorded and audited.");
+    if (saved) {
+      setSupportAction("");
+      await openSupportCase(selectedSupportCase);
+    }
+  }
+
+  async function submitModeration(event) {
+    event.preventDefault();
+    if (!moderationReview || supportReason.trim().length < 3) return;
+    const saved = await runAction(() => request(`/api/admin/reviews/${moderationReview.id}/moderation`, {
+      method: "POST",
+      body: JSON.stringify({ verified: false, reason: supportReason.trim(), notify: supportNotify }),
+    }), "Review moderation was recorded and audited.");
+    if (saved) {
+      setModerationReview(null);
+      setSupportReason("");
+    }
+  }
+
   async function createNotification(event) {
     event.preventDefault();
     const formElement = event.currentTarget;
@@ -4251,6 +4895,55 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
       }),
     }), "Notification draft recorded.");
     formElement.reset();
+  }
+
+  function openCommunicationDraft(notification = null) {
+    const payload = notification?.payload || {};
+    setCommunicationDraft({ id: notification?.id || "", title: payload.title || "", details: payload.details || "", audience: payload.audience || "owners", kind: payload.kind || "announcement" });
+    setCommunicationAudienceCount(null);
+    setError("");
+  }
+
+  async function saveCommunicationDraft(event) {
+    event.preventDefault();
+    if (!communicationDraft) return;
+    const { id: draftId, ...payload } = communicationDraft;
+    const saved = await runAction(() => request(draftId ? `/api/admin/communications/drafts/${draftId}` : "/api/admin/communications/drafts", {
+      method: draftId ? "PATCH" : "POST",
+      body: JSON.stringify(payload),
+    }), draftId ? "Announcement draft updated." : "Announcement draft saved.");
+    if (saved) {
+      setCommunicationAudienceCount(saved.audienceCount ?? null);
+      setCommunicationDraft({ ...communicationDraft, id: saved.notification?.id || draftId });
+    }
+  }
+
+  async function markCommunicationRead(notification) {
+    await runAction(() => request(`/api/admin/communications/${notification.id}/read`, { method: "POST" }), "Alert marked as read.");
+  }
+
+  async function loadAdminSessions() {
+    setSessionsLoading(true);
+    setError("");
+    try { setAdminSessions(await request("/api/me/sessions")); }
+    catch (requestError) { setError(requestError.message); }
+    finally { setSessionsLoading(false); }
+  }
+
+  async function revokeAdminSession(session) {
+    const saved = await runAction(() => request(`/api/me/sessions/${session.id}`, { method: "DELETE" }), "Session revoked.");
+    if (saved) await loadAdminSessions();
+  }
+
+  function exportAudit(entries) {
+    const rows = [["Timestamp", "Action", "Resource", "Result"], ...entries.map((entry) => [
+      entry.at || entry.createdAt || entry.created_at || "", entry.action || entry.event || "", entry.resourceType || entry.resource_type || "", "success",
+    ])];
+    const csv = rows.map((row) => row.map((value) => `"${String(value).replaceAll('"', '""')}"`).join(",")).join("\n");
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+    const link = document.createElement("a");
+    link.href = url; link.download = "trimtime-audit-export.csv"; link.click();
+    URL.revokeObjectURL(url);
   }
 
   const queryLower = query.trim().toLowerCase();
@@ -4286,41 +4979,56 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
   if (page === "admin-salons") {
     const filtered = salons.filter((salon) => matches(salon.name || salon.address)
       && (tab === "all" || (salon.status || "pending") === tab));
+    const pendingApplications = applications.filter((application) =>
+      ["pending", "correction_requested"].includes(application.status));
+    const selectedApplication = pendingApplications.find((application) =>
+      application.id === selectedAdminApplicationId) || pendingApplications[0] || null;
     return (
       <section className="workspace admin-workspace">
         {header("Platform administration", "Salons & verification", "Review server-recorded salon status and apply authorized verification decisions.")}
         <Feedback error={error} success={success} />
-        <div className="admin-segmented">{["all", "pending", "active", "restricted"].map((status) =>
-          <button type="button" className={tab === status ? "selected" : ""} key={status} onClick={() => setTab(status)}>{status === "all" ? "All" : status}</button>)}</div>
-        {search("Search salon")}
-        {applications.length > 0 && (
-          <section className="admin-applications">
-            <div className="section-heading"><div><p className="eyebrow">Owner applications</p><h2>Pending verification</h2></div></div>
-            {applications.filter((application) => ["pending", "correction_requested"].includes(application.status))
-              .map((application) => (
-                <Card className="admin-record-row admin-application-card" key={application.id}>
-                  <div><h2>{application.salonName}</h2><p>{application.address}, {application.city} · {application.category}</p><small>{application.businessPhone || application.businessEmail || "Contact unavailable"}</small></div>
-                  <StatusPill status={application.status} />
-                  <div className="admin-row-actions">
-                    <button type="button" className="button" disabled={busy} onClick={() => updateApplicationStatus(application, "approved")}>Approve</button>
-                    <button type="button" className="button button-quiet" disabled={busy} onClick={() => openApplicationReview(application, "correction_requested")}>Request correction</button>
-                    <button type="button" className="button button-quiet" disabled={busy} onClick={() => openApplicationReview(application, "rejected")}>Reject</button>
-                  </div>
-                </Card>
-              ))}
-          </section>
+        <div className="admin-salon-tabs">{["pending", "active", "restricted"].map((status) =>
+          <button type="button" className={tab === status ? "selected" : ""} key={status} onClick={() => setTab(status)}>{status[0].toUpperCase() + status.slice(1)}</button>)}</div>
+        <label className="admin-salon-search">
+          <span className="sr-only">Search salon</span>
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m15.5 15.5 5 5" /></svg>
+          <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search or filter records" />
+          <button type="button" aria-label="Filter salons">Filters</button>
+        </label>
+        <Card className="admin-salon-table">
+          <div className="admin-salon-table-head"><strong>Salon</strong><strong>Location</strong><strong>Status</strong></div>
+          {tab === "pending" && pendingApplications.length > 0
+            ? pendingApplications.map((application) => (
+                <button type="button" className={`admin-salon-row${selectedAdminApplicationId === application.id ? " selected" : ""}`} key={application.id}
+                  onClick={() => setSelectedAdminApplicationId(application.id)}>
+                  <strong>{application.salonName}</strong>
+                  <span>{application.city || "Location unavailable"}</span>
+                  <StatusPill status={application.status === "correction_requested" ? "Review" : "Pending"} />
+                </button>
+              ))
+            : filtered.length === 0
+              ? <EmptyState title="No salons match">No server-recorded salon matches this filter.</EmptyState>
+              : filtered.map((salon) => (
+                  <button type="button" className="admin-salon-row" key={salon.id} onClick={() => setSelectedAdminApplicationId("")}>
+                    <strong>{salon.name}</strong>
+                    <span>{[salon.locality, salon.city].filter(Boolean).join(", ") || salon.address || "Location unavailable"}</span>
+                    <StatusPill status={salon.status || "pending"} />
+                  </button>
+                ))}
+        </Card>
+        {tab === "pending" && selectedApplication && (
+          <Card className="admin-verification-detail">
+            <div><h2>Verification detail</h2><p>{selectedApplication.salonName} · Review branch location and evidence</p></div>
+            <div className="admin-verification-actions">
+              <button type="button" className="button" disabled={busy} onClick={() => updateApplicationStatus(selectedApplication, "approved")}>Approve</button>
+              <button type="button" className="button button-quiet" disabled={busy} onClick={() => openApplicationReview(selectedApplication, "correction_requested")}>Request correction</button>
+              <button type="button" className="button button-quiet" disabled={busy} onClick={() => openApplicationReview(selectedApplication, "rejected")}>Reject</button>
+            </div>
+          </Card>
         )}
-        {filtered.length === 0 ? <EmptyState title="No salons match">No server-recorded salon matches this filter.</EmptyState>
-          : <div className="admin-table">{filtered.map((salon) => (
-            <Card className="admin-record-row" key={salon.id}>
-              <div><h2>{salon.name}</h2><p>{salon.address || salon.locality || salon.city || "Location unavailable"}</p></div>
-              <StatusPill status={salon.status || "pending"} />
-              <div className="admin-row-actions">
-                {salon.status !== "active" && <button type="button" className="button" disabled={busy} onClick={() => updateSalonStatus(salon, "active")}>Approve</button>}
-                {salon.status !== "restricted" && <button type="button" className="button button-quiet" disabled={busy} onClick={() => updateSalonStatus(salon, "restricted")}>Restrict</button>}
-              </div>
-            </Card>
-          ))}</div>}
+        {tab === "pending" && <button type="button" className="admin-salon-review-button" disabled={!selectedApplication} onClick={() => selectedApplication && openApplicationReview(selectedApplication, "correction_requested")}>
+          Review application <span aria-hidden="true">→</span>
+        </button>}
       </section>
     );
   }
@@ -4328,121 +5036,305 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
   if (page === "admin-people") {
     const filtered = users.filter((user) => matches(user.phone || user.role)
       && (tab === "all" || user.role === tab));
+    const roleTabs = [
+      ["customer", "Customers"],
+      ["owner", "Owners"],
+      ["barber", "Barbers"],
+      ["membership", "Memberships"],
+    ];
+    const selectedUser = filtered.find((user) => user.id === selectedAdminUserId)
+      || filtered[0] || null;
+    const maskPhone = (phone) => {
+      const digits = String(phone || "").replace(/\D/g, "");
+      return digits.length > 4 ? `•••• ••${digits.slice(-4)}` : "Contact unavailable";
+    };
     return (
       <section className="workspace admin-workspace">
         {header("Platform administration", "People & access", "Review authenticated accounts and server-recorded memberships.")}
         <Feedback error={error} success={success} />
-        <div className="admin-segmented">{["all", "customer", "owner", "barber", "staff", "super_admin"].map((role) =>
-          <button type="button" className={tab === role ? "selected" : ""} key={role} onClick={() => setTab(role)}>{role === "all" ? "All" : role}</button>)}</div>
-        {search("Search account")}
+        <div className="admin-people-tabs">{roleTabs.map(([role, label]) =>
+          <button type="button" className={tab === role ? "selected" : ""} key={role}
+            onClick={() => setTab(role)}>{label}</button>)}</div>
+        <label className="admin-salon-search">
+          <span className="sr-only">Search account</span>
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m15.5 15.5 5 5" /></svg>
+          <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search or filter records" />
+          <button type="button" aria-label="Filter accounts">Filters</button>
+        </label>
         {filtered.length === 0 ? <EmptyState title="No accounts match">No server-recorded account matches this filter.</EmptyState>
-          : <div className="admin-table">{filtered.map((user) => (
-            <Card className="admin-record-row" key={user.id}>
-              <div><h2>{user.phone || "Phone unavailable"}</h2><p>{user.role} · {memberships.filter((member) => member.userId === user.id).length} membership records</p></div>
-              <StatusPill status={user.status || "active"} />
-              {user.role !== "super_admin" && <button type="button" className="button button-quiet" disabled={busy} onClick={() => updateUserStatus(user, user.status === "suspended" ? "active" : "suspended")}>{user.status === "suspended" ? "Restore" : "Suspend"}</button>}
-            </Card>
-          ))}</div>}
+          : <Card className="admin-people-table">
+              <div className="admin-people-table-head"><strong>Account</strong><strong>Membership</strong><strong>State</strong></div>
+              {filtered.map((account) => {
+                const membershipCount = memberships.filter((member) => (member.userId || member.user_id) === account.id).length;
+                const membershipLabel = membershipCount
+                  ? `${membershipCount} membership record${membershipCount === 1 ? "" : "s"}`
+                  : account.role === "owner" ? "Owner application" : "Customer";
+                return <button type="button" className={`admin-people-row${selectedUser?.id === account.id ? " selected" : ""}`} key={account.id}
+                  onClick={() => setSelectedAdminUserId(account.id)}>
+                    <strong>{account.displayName || account.name || (account.phone ? maskPhone(account.phone) : "Masked account")}</strong>
+                    <span>{membershipLabel}</span>
+                    <StatusPill status={account.status || "active"} />
+                  </button>;
+              })}
+            </Card>}
+        {selectedUser && (
+          <Card className="admin-verification-detail">
+            <div><h2>Account detail</h2><p>{maskPhone(selectedUser.phone)} · {selectedUser.role} · authorized memberships only</p></div>
+            {selectedUser.role !== "super_admin" && <button type="button" className="button button-quiet" disabled={busy}
+              onClick={() => updateUserStatus(selectedUser, selectedUser.status === "suspended" ? "active" : "suspended")}>
+              {selectedUser.status === "suspended" ? "Restore account" : "Suspend account"}
+            </button>}
+          </Card>
+        )}
+        {selectedUser?.role !== "super_admin" && <button type="button" className="admin-salon-review-button" disabled={busy}
+          onClick={() => updateUserStatus(selectedUser, selectedUser.status === "suspended" ? "active" : "suspended")}>
+          Review access <span aria-hidden="true">→</span>
+        </button>}
       </section>
     );
   }
 
   if (page === "admin-operations") {
     const filteredVisits = visits.filter((visit) => matches(visit.id || visit.customer || visit.customerName));
+    const selectedOperation = tab === "appointments"
+      ? appointments.find((item) => matches(item.id || item.customer || item.customerName)) || appointments[0] || null
+      : filteredVisits[0] || null;
+    const maskCustomer = (value) => {
+      const name = String(value || "").trim();
+      return name && name !== "Guest customer" ? name : "Guest";
+    };
+    const reference = (record, prefix) =>
+      record.publicReference || record.reference || record.tokenNumber
+      || `${prefix}-${String(record.id || "").slice(0, 4).toUpperCase()}`;
     return (
       <section className="workspace admin-workspace">
         {header("Platform administration", "Bookings & queue monitoring", "Read-only platform operations from server records.")}
-        <div className="admin-segmented">{["all", "appointments", "queue", "exceptions"].map((value) =>
-          <button type="button" className={tab === value ? "selected" : ""} key={value} onClick={() => setTab(value)}>{value}</button>)}</div>
-        {search("Search operation")}
-        {tab === "appointments" ? (
-          <div className="admin-table">{appointments.filter((item) => matches(item.id || item.customer)).map((appointment) => (
-            <Card className="admin-record-row" key={appointment.id}><div><h2>{appointment.customer || appointment.customerName || "Customer"}</h2><p>{formatDate(readField(appointment, "startAt", "startsAt"))}</p></div><StatusPill status={appointment.status} /></Card>
-          ))}</div>
-        ) : (
-          <div className="admin-table">{filteredVisits.map((visit) => (
-            <Card className="admin-record-row" key={visit.id}><div><h2>{visit.customer || visit.customerName || "Customer"}</h2><p>{visit.salonId} · {visit.channel || "visit"}</p></div><StatusPill status={visit.status} /></Card>
-          ))}</div>
+        <div className="admin-operations-tabs">{["appointments", "queue", "exceptions"].map((value) =>
+          <button type="button" className={tab === value ? "selected" : ""} key={value}
+            onClick={() => setTab(value)}>{value === "queue" ? "Live queue" : value[0].toUpperCase() + value.slice(1)}</button>)}</div>
+        <label className="admin-salon-search">
+          <span className="sr-only">Search operation</span>
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m15.5 15.5 5 5" /></svg>
+          <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search or filter records" />
+          <button type="button" aria-label="Filter operations">Filters</button>
+        </label>
+        <Card className="admin-operations-table">
+          <div className="admin-operations-table-head"><strong>Reference</strong><strong>Salon / time</strong><strong>State</strong></div>
+          {tab === "appointments" ? appointments.filter((item) => matches(item.id || item.customer || item.customerName)).map((appointment) => (
+            <button type="button" className="admin-operations-row" key={appointment.id}>
+              <strong>{reference(appointment, "A")}</strong>
+              <span>{salons.find((salon) => salon.id === appointment.salonId)?.name || "Salon unavailable"} · {formatDate(readField(appointment, "startAt", "startsAt"))}</span>
+              <StatusPill status={appointment.status || "recorded"} />
+            </button>
+          )) : tab === "queue" ? filteredVisits.map((visit) => (
+            <button type="button" className="admin-operations-row" key={visit.id}>
+              <strong>{reference(visit, "T")}</strong>
+              <span>{salons.find((salon) => salon.id === visit.salonId)?.name || "Salon unavailable"} · {formatDate(visit.createdAt)}</span>
+              <StatusPill status={visit.status || "recorded"} />
+            </button>
+          )) : filteredVisits.filter((visit) => ["paused", "no_show", "cancelled"].includes(visit.status)).map((visit) => (
+            <button type="button" className="admin-operations-row" key={visit.id}>
+              <strong>{reference(visit, "T")}</strong>
+              <span>{salons.find((salon) => salon.id === visit.salonId)?.name || "Salon unavailable"} · {formatDate(visit.createdAt)}</span>
+              <StatusPill status={visit.status} />
+            </button>
+          ))}
+        </Card>
+        {selectedOperation && (
+          <Card className="admin-operation-detail">
+            <div><h2>Visit timeline</h2><p>{maskCustomer(selectedOperation.customer || selectedOperation.customerName)} · Source, arrival, assignment and timestamps</p></div>
+          </Card>
         )}
+        <button type="button" className="admin-salon-review-button" disabled={!selectedOperation} onClick={() => setTab("exceptions")}>Inspect visit <span aria-hidden="true">→</span></button>
       </section>
     );
   }
 
   if (page === "admin-billing") {
     return (
-      <section className="workspace admin-workspace">
+      <section className="workspace admin-workspace admin-billing-workspace">
         {header("Platform administration", "Subscriptions & payments", "Recorded platform subscriptions and salon payment records.")}
-        <div className="admin-segmented">{["subscriptions", "payments", "rules"].map((value) =>
-          <button type="button" className={tab === value ? "selected" : ""} key={value} onClick={() => setTab(value)}>{value}</button>)}</div>
+        <div className="admin-billing-tabs">{[
+          ["subscriptions", "Subscriptions"],
+          ["payments", "Payments"],
+          ["rules", "Plan rules"],
+        ].map(([value, label]) =>
+          <button type="button" className={tab === value ? "selected" : ""} key={value} onClick={() => setTab(value)}>{label}</button>)}</div>
         {tab === "payments" ? (
-          <div className="admin-table">{payments.map((payment) => (
-            <Card className="admin-record-row" key={payment.id}><div><h2>{formatCurrency(payment.amount ?? payment.amountInr)}</h2><p>{payment.salonId || "Salon unavailable"} · {(payment.method || payment.paymentMethod || "recorded").toUpperCase()}</p></div><StatusPill status={payment.status || "recorded"} /></Card>
-          ))}</div>
-        ) : tab === "rules" ? <Card className="admin-rule-card"><h2>Recorded plan rules</h2><p>Subscription billing and provider reconciliation are not configured in this local API. No plan rules are inferred.</p></Card>
-          : <div className="admin-table">{subscriptions.map((subscription) => (
-            <Card className="admin-record-row" key={subscription.id}><div><h2>{subscription.plan || subscription.planName || "Plan unavailable"}</h2><p>{subscription.salonId || "Salon unavailable"}</p></div><StatusPill status={subscription.status || "recorded"} /></Card>
-          ))}</div>}
+          <Card className="admin-billing-table">
+            <div className="admin-billing-table-head"><strong>Transaction</strong><strong>Salon / method</strong><strong>State</strong></div>
+            {payments.length ? payments.map((payment) => (
+              <div className="admin-billing-row" key={payment.id}>
+                <strong>{formatCurrency(payment.amount ?? payment.amountInr)}</strong>
+                <span>{salons.find((salon) => salon.id === payment.salonId)?.name || "Salon unavailable"} · {(payment.method || payment.paymentMethod || "recorded").toUpperCase()}</span>
+                <StatusPill status={payment.status || "recorded"} />
+              </div>
+            )) : <EmptyState title="No recorded payments">No salon payment records are available.</EmptyState>}
+          </Card>
+        ) : tab === "rules" ? <Card className="admin-rule-card admin-plan-details">
+          <h2>Plan details</h2>
+          <p>Renewal and payment evidence can only be shown from recorded subscription data.</p>
+          <p>Provider reconciliation and plan-rule mutations are not configured.</p>
+        </Card>
+          : <Card className="admin-billing-table">
+              <div className="admin-billing-table-head"><strong>Salon</strong><strong>Recorded plan</strong><strong>Status</strong></div>
+              {subscriptions.length ? subscriptions.map((subscription) => (
+                <div className="admin-billing-row" key={subscription.id}>
+                  <strong>{salons.find((salon) => salon.id === subscription.salonId)?.name || "Salon unavailable"}</strong>
+                  <span>{subscription.plan || subscription.planName || "Not activated"}</span>
+                  <StatusPill status={subscription.status || "pending"} />
+                </div>
+              )) : <EmptyState title="No subscriptions">No recorded subscription records are available.</EmptyState>}
+            </Card>}
       </section>
     );
   }
 
   if (page === "admin-support") {
-    const visibleComplaints = complaints.filter((complaint) => matches(complaint.details || complaint.description || complaint.subject));
+    const visibleComplaints = complaints.filter((complaint) => matches([complaint.id, complaint.details, complaint.description, complaint.subject, complaint.type].join(" ")));
+    const visibleReviews = reviews.filter((review) => {
+      const source = review.sourceJson || review.source_json || {};
+      const reported = Boolean(review.reportedAt || review.reported_at || source.reported || source.reportReason || review.moderationReason || review.moderation_reason);
+      return reported && matches([review.id, review.comment, review.details, review.rating].join(" "));
+    });
+    const caseRecord = supportCaseDetail?.complaint || selectedSupportCase;
+    const caseEvents = supportCaseDetail?.events || [];
     return (
       <section className="workspace admin-workspace">
-        {header("Platform administration", "Support & review moderation", "Resolve server-recorded complaints and moderation flags.")}
+        {header("Platform administration", "Support & review moderation", "Inspect protected cases, preserve the history, and record accountable resolutions.")}
         <Feedback error={error} success={success} />
         <div className="admin-segmented">{["complaints", "reviews"].map((value) =>
-          <button type="button" className={tab === value ? "selected" : ""} key={value} onClick={() => setTab(value)}>{value}</button>)}</div>
-        {search("Search support records")}
+          <button type="button" className={tab === value ? "selected" : ""} key={value} onClick={() => setTab(value)}>{value === "reviews" ? "Reported reviews" : "Complaints"}</button>)}</div>
+        {search(tab === "reviews" ? "Search reported reviews" : "Search or filter cases")}
         {tab === "reviews" ? (
-          <div className="admin-table">{reviews.filter((review) => matches(review.comment || review.details)).map((review) => (
-            <Card className="admin-record-row" key={review.id}><div><h2>{review.rating ? `${review.rating}/5` : "Rating unavailable"}</h2><p>{review.comment || review.details || "No comment recorded"}</p></div><StatusPill status={review.verified ? "verified" : "unverified"} /><button type="button" className="button button-quiet" disabled={busy} onClick={() => updateReviewVerification(review, !review.verified)}>{review.verified ? "Remove verification" : "Verify review"}</button></Card>
-          ))}</div>
-        ) : <div className="admin-table">{visibleComplaints.map((complaint) => (
-          <Card className="admin-record-row" key={complaint.id}><div><h2>{complaint.subject || complaint.type || "Support case"}</h2><p>{complaint.details || complaint.description || "No details recorded"}</p></div><StatusPill status={complaint.status || "open"} /><button type="button" className="button button-quiet" disabled={busy} onClick={() => updateComplaintStatus(complaint, complaint.status === "closed" ? "open" : "closed")}>{complaint.status === "closed" ? "Reopen" : "Close case"}</button></Card>
-        ))}</div>}
+          <Card className="admin-support-table">
+            <div className="admin-support-table-head"><strong>Review</strong><strong>Evidence</strong><strong>Status</strong></div>
+            {visibleReviews.length ? visibleReviews.map((review) => (
+              <button type="button" className="admin-support-row" key={review.id} onClick={() => { setModerationReview(review); setSupportReason(""); setSupportNotify(true); }}>
+                <strong>{review.rating ? `${review.rating}/5 review` : "Reported review"}</strong>
+                <span>{review.comment || review.details || "No public comment recorded"}</span>
+                <StatusPill status={review.moderatedAt || review.moderated_at ? "moderated" : "reported"} />
+              </button>
+            )) : <EmptyState title="No reported reviews">No review records match this filter.</EmptyState>}
+          </Card>
+        ) : <Card className="admin-support-table">
+          <div className="admin-support-table-head"><strong>Case</strong><strong>Subject</strong><strong>Status</strong></div>
+          {visibleComplaints.length ? visibleComplaints.map((complaint) => (
+            <button type="button" className={`admin-support-row${selectedSupportCase?.id === complaint.id ? " selected" : ""}`} key={complaint.id} onClick={() => openSupportCase(complaint)}>
+              <strong>CP-{String(complaint.id || "").slice(0, 6).toUpperCase()}</strong>
+              <span>{complaint.subject || complaint.type || complaint.details || complaint.description || "Support case"}</span>
+              <StatusPill status={complaint.status || "open"} />
+            </button>
+          )) : <EmptyState title="No complaints match">No protected case records match this filter.</EmptyState>}
+        </Card>}
+        {selectedSupportCase && <Card className="admin-case-preview">
+          <div><p className="eyebrow">Case drawer</p><h2>{caseRecord?.subject || caseRecord?.type || "Support case"}</h2><p>Thread, preserved evidence and resolution reason are available only to authorized administrators.</p></div>
+          <button type="button" className="button" onClick={() => openSupportCase(selectedSupportCase)}>Open case <span aria-hidden="true">→</span></button>
+        </Card>}
+        {selectedSupportCase && supportCaseDetail && <BottomSheet title="Case drawer" onClose={() => { setSelectedSupportCase(null); setSupportCaseDetail(null); }}>
+          <div className="admin-case-drawer">
+            <div className="admin-case-meta"><StatusPill status={caseRecord.status || "open"} /><span>Case {`CP-${String(caseRecord.id || "").slice(0, 6).toUpperCase()}`}</span></div>
+            <section><h3>Reported evidence</h3><p>{caseRecord.details || caseRecord.description || "No additional evidence was recorded."}</p></section>
+            <section><h3>Case history</h3><div className="admin-case-thread">{caseEvents.length ? caseEvents.map((entry) => <article key={entry.id}><strong>{String(entry.eventType || entry.event_type || "update").replaceAll("_", " ")}</strong><p>{entry.body || "No reason recorded"}</p><small>{formatDate(entry.createdAt || entry.created_at)}</small></article>) : <p className="muted">No staff action has been recorded yet.</p>}</div></section>
+            {caseRecord.resolutionReason && <section><h3>Resolution reason</h3><p>{caseRecord.resolutionReason}</p></section>}
+            <div className="admin-case-actions">
+              <button type="button" className="button button-secondary" disabled={busy} onClick={() => beginSupportAction("assign")}>Assign to me</button>
+              <button type="button" className="button button-secondary" disabled={busy} onClick={() => beginSupportAction("reply")}>Reply</button>
+              <button type="button" className="button" disabled={busy} onClick={() => beginSupportAction(caseRecord.status === "resolved" ? "reopen" : "resolve")}>{caseRecord.status === "resolved" ? "Reopen case" : "Resolve case"}</button>
+            </div>
+          </div>
+        </BottomSheet>}
+        {supportAction && <BottomSheet title={supportAction === "resolve" ? "Resolve case" : supportAction === "reopen" ? "Reopen case" : supportAction === "assign" ? "Assign case" : "Reply to case"} onClose={() => setSupportAction("")}>
+          <form className="profile-preference-form" onSubmit={submitSupportAction}>
+            <Field label={supportAction === "reply" ? "Reply" : "Reason"}><textarea value={supportReason} rows={5} minLength={3} maxLength={2000} required onChange={(event) => setSupportReason(event.target.value)} /></Field>
+            <label className="admin-notify-choice"><input type="checkbox" checked={supportNotify} onChange={(event) => setSupportNotify(event.target.checked)} /> Notify the affected party</label>
+            <p className="inline-note">This action appends to the protected case history and cannot delete reported evidence.</p>
+            <div className="button-row"><button type="submit" className="button" disabled={busy || supportReason.trim().length < 3}>{busy ? "Saving…" : "Confirm action"}</button><button type="button" className="button button-quiet" onClick={() => setSupportAction("")}>Cancel</button></div>
+          </form>
+        </BottomSheet>}
+        {moderationReview && <BottomSheet title="Moderate reported review" onClose={() => setModerationReview(null)}>
+          <form className="profile-preference-form" onSubmit={submitModeration}>
+            <p className="inline-note">Removing verification hides this review from verified-public rating data; it does not delete the original evidence.</p>
+            <Field label="Moderation reason"><textarea value={supportReason} rows={5} minLength={3} maxLength={2000} required onChange={(event) => setSupportReason(event.target.value)} /></Field>
+            <label className="admin-notify-choice"><input type="checkbox" checked={supportNotify} onChange={(event) => setSupportNotify(event.target.checked)} /> Notify the affected party</label>
+            <div className="button-row"><button type="submit" className="button" disabled={busy || supportReason.trim().length < 3}>{busy ? "Saving…" : "Confirm moderation"}</button><button type="button" className="button button-quiet" onClick={() => setModerationReview(null)}>Cancel</button></div>
+          </form>
+        </BottomSheet>}
       </section>
     );
   }
 
   if (page === "admin-communications") {
+    const communicationRecords = notifications.map((notification) => ({ ...notification, ...(notification.payload || {}) }))
+      .filter((notification) => notification.type === "platform_communication" || notification.kind === "alert")
+      .filter((notification) => matches([notification.title, notification.details, notification.audience, notification.status].join(" ")));
+    const visibleRecords = communicationRecords.filter((notification) =>
+      tab === "alerts" ? notification.kind === "alert" : notification.kind !== "alert");
+    const deliveryConfigured = Boolean(admin.settings?.notificationDeliveryConfigured);
     return (
       <section className="workspace admin-workspace">
-        {header("Platform administration", "Alerts & announcements", "Create server-recorded notification drafts and review existing notices.")}
+        {header("Platform administration", "Alerts & announcements", "Review platform alerts and prepare audience-limited announcement drafts.")}
         <Feedback error={error} success={success} />
-        <Card className="admin-compose-card">
-          <h2>Create notification draft</h2>
-          <form className="stack-form" onSubmit={createNotification}>
-            <Field label="Title" name="title" required />
-            <Field label="Details" name="details" required />
-            <SelectField label="Audience" name="audience" required>
-              <option value="admin">Admin</option><option value="owners">Owners</option><option value="barbers">Barbers</option><option value="customers">Customers</option>
-            </SelectField>
-            <button type="submit" className="button" disabled={busy}>{busy ? "Saving…" : "Create draft"}</button>
-          </form>
+        <div className="admin-segmented">{[["alerts", "Alerts"], ["announcements", "Announcements"]].map(([value, label]) =>
+          <button type="button" className={tab === value ? "selected" : ""} key={value} onClick={() => setTab(value)}>{label}</button>)}</div>
+        {search(tab === "alerts" ? "Search alerts" : "Search announcements")}
+        <Card className="admin-support-table admin-communications-table">
+          <div className="admin-support-table-head"><strong>Subject</strong><strong>Audience</strong><strong>State</strong></div>
+          {visibleRecords.length ? visibleRecords.map((notification) => (
+            <button type="button" className="admin-support-row" key={notification.id} onClick={() => tab === "alerts" ? markCommunicationRead(notification) : openCommunicationDraft(notification)}>
+              <strong>{notification.title || notification.type || "Platform message"}</strong><span>{notification.audience || "Admin"}</span>
+              <StatusPill status={tab === "alerts" ? (notification.readAt || notification.read_at ? "read" : "new") : (notification.status || "draft")} />
+            </button>
+          )) : <EmptyState title={tab === "alerts" ? "No alerts" : "No announcement drafts"}>{tab === "alerts" ? "No server-recorded alerts match this filter." : "Create a draft to preview an approved audience."}</EmptyState>}
         </Card>
-        <div className="admin-table">{notifications.map((notification) => (
-          <Card className="admin-record-row" key={notification.id}><div><h2>{notification.title || "Notification"}</h2><p>{notification.details || notification.message || "No details"}</p></div><StatusPill status={notification.status || "draft"} /></Card>
-        ))}</div>
+        <Card className="admin-case-preview admin-communication-preview">
+          <div><p className="eyebrow">{tab === "alerts" ? "Inbox" : "Announcement draft"}</p><h2>{tab === "alerts" ? "Read status is server-recorded" : "Preview audience and delivery settings"}</h2><p>{tab === "alerts" ? "Opening an unread alert records the read state; recipients are never shown." : deliveryConfigured ? "Delivery is configured. Send confirmation remains required." : "Delivery is not configured. Drafts can be saved, but they cannot be sent or scheduled."}</p></div>
+          {tab === "announcements" && <button type="button" className="button" onClick={() => openCommunicationDraft()}>Create draft <span aria-hidden="true">→</span></button>}
+        </Card>
+        {communicationDraft && <BottomSheet title={communicationDraft.id ? "Edit announcement draft" : "Create announcement draft"} onClose={() => setCommunicationDraft(null)}>
+          <form className="profile-preference-form admin-communication-drawer" onSubmit={saveCommunicationDraft}>
+            <Field label="Subject"><input value={communicationDraft.title} minLength={3} maxLength={160} required onChange={(event) => setCommunicationDraft({ ...communicationDraft, title: event.target.value })} /></Field>
+            <Field label="Message"><textarea value={communicationDraft.details} rows={5} minLength={3} maxLength={4000} required onChange={(event) => setCommunicationDraft({ ...communicationDraft, details: event.target.value })} /></Field>
+            <SelectField label="Audience" value={communicationDraft.audience} onChange={(event) => setCommunicationDraft({ ...communicationDraft, audience: event.target.value })}><option value="admin">Admins</option><option value="owners">Owners</option><option value="barbers">Barbers</option><option value="customers">Customers</option></SelectField>
+            <p className="inline-note">Preview exposes only the authorized audience count, never individual recipients.{communicationAudienceCount !== null ? ` Current audience: ${communicationAudienceCount}.` : ""}</p>
+            <div className="admin-draft-delivery"><strong>Delivery</strong><span>{deliveryConfigured ? "Configured" : "Not configured"}</span><p>{deliveryConfigured ? "Sending requires a separate confirmation." : "Scheduling and send are disabled until a supported delivery provider is configured."}</p></div>
+            <div className="button-row"><button type="submit" className="button" disabled={busy}>{busy ? "Saving…" : "Save draft"}</button><button type="button" className="button button-quiet" disabled>Schedule / send unavailable</button></div>
+          </form>
+        </BottomSheet>}
       </section>
     );
   }
 
   if (page === "admin-settings") {
     const settings = admin.settings || {};
+    const filteredAudit = auditLogs.filter((entry) => matches([entry.action, entry.event, entry.resourceType, entry.resource_type, entry.resourceId, entry.resource_id].join(" ")));
     return (
       <section className="workspace admin-workspace">
-        {header("Platform administration", "Audit, settings & admin account", "Server-reported configuration and audit evidence.")}
-        <div className="admin-segmented">{["audit", "preferences", "security"].map((value) =>
-          <button type="button" className={tab === value ? "selected" : ""} key={value} onClick={() => setTab(value)}>{value}</button>)}</div>
-        {tab !== "preferences" && tab !== "security" ? (
+        {header("Platform administration", "Audit, settings & admin account", "Protected audit evidence, non-secret runtime preferences, and session controls.")}
+        <div className="admin-segmented">{[["audit", "Audit log"], ["preferences", "Preferences"], ["security", "Account security"]].map(([value, label]) =>
+          <button type="button" className={tab === value ? "selected" : ""} key={value} onClick={() => setTab(value)}>{label}</button>)}</div>
+        {tab === "audit" ? <>
+          {search("Search or filter audit events")}
+          <Card className="admin-support-table admin-audit-table"><div className="admin-support-table-head"><strong>Event</strong><strong>Actor / time</strong><strong>Result</strong></div>
+            {filteredAudit.length ? filteredAudit.map((entry) => <div className="admin-support-row" key={entry.id}><strong>{String(entry.action || entry.event || "Audit event").replaceAll("_", " ")}</strong><span>{entry.actorId || entry.actor_id ? "Authorized actor" : "System"} · {formatDate(entry.at || entry.createdAt || entry.created_at)}</span><StatusPill status="success" /></div>) : <EmptyState title="No audit events match">Changing the filter never removes audit records.</EmptyState>}
+          </Card>
+          <Card className="admin-case-preview"><div><p className="eyebrow">Audit detail</p><h2>Append-only activity evidence</h2><p>Exports contain timestamps, actions, resources, and results—never credentials, tokens, or personal contact data.</p></div><button type="button" className="button" disabled={!filteredAudit.length} onClick={() => exportAudit(filteredAudit)}>Export audit <span aria-hidden="true">→</span></button></Card>
+        </> : tab === "preferences" ? <>
+          <Card className="admin-rule-card admin-preferences-card"><h2>Platform preferences</h2><p>These server-reported values are intentionally non-secret.</p><dl><div><dt>Storage</dt><dd>{settings.storage || "Unavailable"}</dd></div><div><dt>Development authentication</dt><dd>{settings.developmentAuth ? "Enabled" : "Disabled"}</dd></div><div><dt>OTP delivery</dt><dd>{settings.otpDeliveryConfigured ? "Configured" : "Not configured"}</dd></div><div><dt>Notification delivery</dt><dd>{settings.notificationDeliveryConfigured ? "Configured" : "Not configured"}</dd></div></dl></Card>
+          <Card className="admin-case-preview"><div><p className="eyebrow">Privileged edits</p><h2>Runtime changes are not available here</h2><p>Secrets and deployment configuration are excluded. TrimTime does not currently provide a separate re-authentication ceremony for platform preference edits.</p></div></Card>
+        </> : <>
+          <Card className="admin-rule-card"><h2>Account security</h2><p>Session and OTP controls remain server-authoritative. No password, MFA secret, or refresh credential is displayed.</p></Card>
+          <Card className="admin-security-sessions"><div className="admin-security-heading"><div><p className="eyebrow">Your sessions</p><h2>Active sign-ins</h2><p>Revoking a session also invalidates its refresh-token family.</p></div><button type="button" className="button button-secondary" disabled={sessionsLoading} onClick={loadAdminSessions}>{sessionsLoading ? "Loading…" : "Load sessions"}</button></div>
+            {adminSessions.length > 0 && <div className="admin-session-list">{adminSessions.map((session) => <div className="admin-session-row" key={session.id}><div><strong>{session.current ? "This device" : "Other session"}</strong><span>Created {formatDate(session.createdAt || session.created_at)} · {session.revokedAt || session.revoked_at ? "Revoked" : "Active"}</span></div>{!session.revokedAt && !session.revoked_at && <button type="button" className="button button-quiet" disabled={busy} onClick={() => revokeAdminSession(session)}>Revoke</button>}</div>)}</div>}
+          </Card>
+          <button type="button" className="profile-signout-button" onClick={() => setSignOutConfirmOpen(true)}>Sign out <span aria-hidden="true">→</span></button>
+        </>}{false && (
           <div className="admin-table">{auditLogs.map((entry) => (
             <Card className="admin-record-row" key={entry.id}><div><h2>{entry.action || entry.event || "Audit event"}</h2><p>{entry.resourceType || entry.resource_type || "resource"} · {formatDate(entry.at || entry.createdAt)}</p></div><StatusPill status="success" /></Card>
           ))}</div>
-        ) : tab === "preferences" ? (
+        )}{false && <>
           <Card className="admin-rule-card"><h2>Runtime settings</h2><p>Storage: {settings.storage || "Unavailable"}</p><p>Development auth: {settings.developmentAuth ? "Enabled" : "Disabled"}</p><p>OTP delivery URL: {settings.otpDeliveryConfigured ? "Configured" : "Not configured"}</p></Card>
-        ) : <Card className="admin-rule-card"><h2>Account security</h2><p>Session and OTP controls remain server-authoritative. No password or MFA setting is fabricated.</p></Card>}
+        </>}
         {tab === "security" && <button type="button" className="profile-signout-button" onClick={() => setSignOutConfirmOpen(true)}>Sign out <span aria-hidden="true">→</span></button>}
         {signOutConfirmOpen && <BottomSheet title="Sign out of TrimTime?" onClose={() => setSignOutConfirmOpen(false)}>
           <div className="profile-preference-form">
@@ -4461,7 +5353,9 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
     return <section className="workspace">{dataLoading ? <div className="loading-inline" role="status">Loading platform metrics…</div> : <EmptyState title="Platform overview unavailable">The server did not return administrative metrics.</EmptyState>}</section>;
   }
   const activeVisits = visits.filter((visit) => activeVisitStatuses.has(visit.status)).length;
-  const pendingSalons = salons.filter((salon) => (salon.status || "pending") === "pending").length;
+  const pendingVerifications = applications.filter((application) =>
+    ["pending", "correction_requested"].includes(application.status)).length;
+  const pendingSalons = pendingVerifications;
   const customerCount = users.filter((user) => user.role === "customer").length;
   const chartValues = [1, 2, 3, 4, 5, 6, 7].map((offset) => {
     const date = dateOffset(dateAtTimezone(), -offset);
@@ -4471,17 +5365,28 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
     <section className="workspace admin-workspace admin-overview">
       {header("Platform administration", "Platform overview & health", "Protected server counts and operational records.")}
       <div className="admin-overview-grid">
-        <Card className="admin-primary-metric"><span>Total salons</span><strong>{salons.length}</strong><small>{pendingSalons} pending verification</small></Card>
+        <Card className="admin-primary-metric"><span>Total salons</span><strong>{salons.length}</strong></Card>
+        <Card className="admin-pending-metric"><span>Pending verification</span><strong>{pendingSalons}</strong></Card>
         <Card><span>Customers</span><strong>{customerCount}</strong><small>Registered customer accounts</small></Card>
         <Card><span>Active visits</span><strong>{activeVisits}</strong><small>Authoritative lifecycle records</small></Card>
-        <Card><span>Open complaints</span><strong>{complaints.filter((item) => !["closed", "resolved"].includes(item.status)).length}</strong><small>Server records</small></Card>
       </div>
-      <Card className="admin-chart-card">
-        <h2>Visits by day</h2>
-        <div className="admin-chart">{chartValues.map((value, index) => <div key={index}><span style={{ height: `${Math.max(8, value * 18)}px` }} /><small>{["M","T","W","T","F","S","S"][index]}</small></div>)}</div>
-      </Card>
-      <Card className="admin-health-card"><h2>Platform health</h2><div><span>API</span><strong>Operational</strong></div><div><span>Database</span><strong>{admin.settings?.storage || "Unavailable"}</strong></div><div><span>OTP delivery</span><strong>{admin.settings?.otpDeliveryConfigured ? "Configured" : "Not configured"}</strong></div></Card>
-      <button type="button" className="button admin-view-exceptions" onClick={() => setPage("admin-operations")}>View operations <span aria-hidden="true">→</span></button>
+      <div className="admin-overview-content">
+        <Card className="admin-chart-card">
+          <h2>Visits by day</h2>
+          <div className="admin-chart">{chartValues.map((value, index) => {
+            const maximum = Math.max(...chartValues, 1);
+            return <div key={index}><span style={{ height: `${Math.max(8, (value / maximum) * 150)}px` }} /><small>{["M","T","W","T","F","S","S"][index]}</small></div>;
+          })}</div>
+        </Card>
+        <Card className="admin-health-card">
+          <div className="admin-health-heading"><h2>Platform health</h2><button type="button" onClick={() => refresh()} disabled={dataLoading}>Refresh</button></div>
+          <div><span>API</span><strong>{overview ? "Operational" : "Unavailable"}</strong></div>
+          <div><span>Database</span><strong>{admin.settings?.storage || "Unavailable"}</strong></div>
+          <div><span>OTP delivery</span><strong>{admin.settings?.otpDeliveryConfigured ? "Configured" : "Not configured"}</strong></div>
+          <div><span>Last checked</span><strong>{dataLoading ? "Checking…" : "Just now"}</strong></div>
+        </Card>
+      </div>
+      <button type="button" className="button admin-view-exceptions" onClick={() => setPage("admin-operations")}>View exceptions <span aria-hidden="true">→</span></button>
     </section>
   );
 }

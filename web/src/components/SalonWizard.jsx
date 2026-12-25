@@ -14,10 +14,18 @@ async function geocode(path, params, signal) {
 }
 
 export default function SalonWizard({ application, user, submit, busy }) {
-  const [data, set] = useState(() => ({
-    contactName:user.displayName || "", businessPhone:user.phone || "", businessEmail:user.email || "",
-    ...application
-  }));
+  const draftKey = `trimtime.owner-draft.${user?.id || "anonymous"}`;
+  const [data, set] = useState(() => {
+    let draft = null;
+    try { draft = JSON.parse(localStorage.getItem(draftKey) || "null"); } catch {}
+    return {
+      contactName: user.displayName || "", businessPhone: user.phone || "", businessEmail: user.email || "",
+      salonName: "", category: "Unisex salon", address: "", locality: "", city: "", pinCode: "",
+      hours: "9 AM – 9 PM",
+      ...draft,
+      ...application
+    };
+  });
   const [step, go] = useState(0);
   const [prompt, ask] = useState(false);
   const [editing, edit] = useState(Boolean(application));
@@ -30,6 +38,17 @@ export default function SalonWizard({ application, user, submit, busy }) {
   function cancel() { job.current?.abort(); locate(false); }
   useEffect(()=>()=>job.current?.abort(),[]);
   useEffect(()=>{ heading.current?.focus(); },[step]);
+  useEffect(() => {
+    try { localStorage.setItem(draftKey, JSON.stringify({ ...data, ...pin })); } catch {}
+  }, [data, pin]);
+  function saveDraft() {
+    try {
+      localStorage.setItem(draftKey, JSON.stringify({ ...data, ...pin }));
+      notify("Draft saved on this device.");
+    } catch {
+      notify("Could not save the draft on this device.");
+    }
+  }
   function move(next) {
     cancel(); notify(""); go(next);
     if(next===1 && !asked.current){asked.current=true; ask(true);}
@@ -101,20 +120,20 @@ export default function SalonWizard({ application, user, submit, busy }) {
   const map = <Suspense fallback={<p>Loading map…</p>}><MapView locations={[]} center={pin} userLocation={pin}
     selectable={step===1} onPick={point=>pick(point)} className="owner-onboarding-map"/></Suspense>;
   return <form className="owner-onboarding-form salon-wizard" onSubmit={next}>
-    <nav aria-label="Application progress">{steps.map((label,i)=><button type="button" key={label}
-      disabled={busy || i>=step} aria-current={i===step?"step":undefined} onClick={()=>move(i)}>{label}{i<step?" ✓":""}</button>)}</nav>
+    <nav className="owner-onboarding-tabs" aria-label="Application progress">{steps.map((label,i)=><button type="button" key={label}
+      disabled={busy || i>step} aria-current={i===step?"step":undefined} onClick={()=>move(i)}>{label}{i<step?" ✓":""}</button>)}</nav>
     <section className="card stack-form">
       <h2 ref={heading} tabIndex={-1}>{["Salon details","Where is your salon?","Review your application"][step]}</h2>
       {application?.reviewNotes && <p>{application.reviewNotes}</p>}
       {step===0 && <>
-        <p>Step 1 — Business information</p>
         {field("salonName","Salon name",true)}
         <label className="field"><span>Business category *</span><select required value={data.category||""} onChange={e=>set({...data,category:e.target.value})}>
           <option value="">Choose category</option>{["Unisex salon","Men's salon","Women's salon","Barber shop"].map(c=><option key={c}>{c}</option>)}</select></label>
-        {field("contactName","Contact name",true)}
-        {field("businessPhone","Business phone",true,"tel")}
-        {field("businessEmail","Business email",false,"email")}
-        <small>Business contact details are reviewed separately and do not change your login.</small>
+        {field("address","Branch address",true)}
+        <button type="button" className="owner-onboarding-location-link" onClick={() => move(1)}>Set location on map</button>
+        <label className="field"><span>Hours</span><input value={data.hours || "9 AM – 9 PM"} maxLength={80} onChange={e=>set({...data,hours:e.target.value})} /></label>
+        <p className="owner-onboarding-status-note">Application status: Draft. Operations unlock only after authorized approval.</p>
+        <button type="button" className="owner-onboarding-draft-button" disabled={busy} onClick={saveDraft}>Save draft</button>
       </>}
       {step===1 && <>
         <p>Set your salon location so nearby customers can find your business.</p>

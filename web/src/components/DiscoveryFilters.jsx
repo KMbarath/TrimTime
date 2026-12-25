@@ -69,21 +69,55 @@ function FilterSwitch({ checked, onChange, children, ariaLabel }) {
   );
 }
 
+function RatingWaitChoices({ value, onChange }) {
+  const choices = [
+    { label: "Any rating", pressed: !value.minRating, patch: { minRating: "" } },
+    { label: "4+ stars", pressed: value.minRating === "4", patch: { minRating: "4" } },
+    { label: "<15 min", pressed: value.maxWait === "15", patch: { maxWait: "15" } }
+  ];
+
+  return (
+    <fieldset className="filter-choice-group">
+      <legend>Rating &amp; wait</legend>
+      <div className="filter-choice-list filter-rating-wait-list" role="group" aria-label="Rating and wait">
+        {choices.map(({ label, pressed, patch }) => (
+          <button
+            type="button"
+            className={`filter-choice${pressed ? " selected" : ""}`}
+            aria-pressed={pressed}
+            key={label}
+            onClick={() => {
+              triggerHaptic();
+              onChange(patch);
+            }}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+    </fieldset>
+  );
+}
+
 export default function DiscoveryFilters({ value, services, sort, locationAvailable, onChange, onApply, onClose, onReset }) {
   const [selectedSort, setSelectedSort] = useState(sort);
-  const [moreOpen, setMoreOpen] = useState(false);
-  const categories = [...new Set(services.map((service) => service.categoryName).filter(Boolean))].sort();
+  const allCategories = [...new Set(services.map((service) => service.categoryName).filter(Boolean))];
+  const featuredCategories = ["Haircut", "Beard", "Unisex"];
+  const categories = [
+    ...featuredCategories.filter((category) => allCategories.includes(category)),
+    ...allCategories.filter((category) => !featuredCategories.includes(category)).sort()
+  ];
   const serviceNames = [...new Set(services.map((service) => service.name).filter(Boolean))].sort();
-  const highestPrice = services.reduce((maximum, service) => {
-    const price = Number(service.price ?? service.priceInr);
-    return Number.isFinite(price) && price >= 0 ? Math.max(maximum, price) : maximum;
-  }, 0);
-  const priceCeiling = Math.max(500, Math.ceil(highestPrice / 500) * 500);
+  const prices = services.reduce((availablePrices, service) => {
+    const price = Number(service.maximumPrice ?? service.price ?? service.priceInr);
+    if (Number.isFinite(price) && price >= 0) availablePrices.push(price);
+    return availablePrices;
+  }, []);
+  const priceCeiling = Math.max(0, ...prices);
   const update = (patch) => onChange({ ...value, ...patch });
   const reset = () => {
     triggerHaptic();
     setSelectedSort("name");
-    setMoreOpen(false);
     onReset();
   };
 
@@ -92,19 +126,7 @@ export default function DiscoveryFilters({ value, services, sort, locationAvaila
       title="Filters"
       className="discovery-filter-sheet"
       onClose={onClose}
-      headerAction={
-        <div className="filter-header-actions">
-          <button
-            type="button"
-            className="filter-more-button"
-            aria-expanded={moreOpen}
-            onClick={() => setMoreOpen((open) => !open)}
-          >
-            More
-          </button>
-          <button type="button" className="filter-reset-button" onClick={reset}>Reset</button>
-        </div>
-      }
+      headerAction={<button type="button" className="filter-reset-button" onClick={reset}>Reset</button>}
     >
       <p className="filter-sheet-subtitle">Refine nearby salons</p>
       <form className="discovery-filter-form" onSubmit={(event) => {
@@ -113,7 +135,7 @@ export default function DiscoveryFilters({ value, services, sort, locationAvaila
         onApply(value, selectedSort);
       }}>
         <ChoiceChips
-          label="Service category"
+          label="Service"
           value={value.category}
           options={[["", "All"], ...categories.map((category) => [category, category])]}
           onSelect={(category) => update({ category, service: "" })}
@@ -128,53 +150,59 @@ export default function DiscoveryFilters({ value, services, sort, locationAvaila
           onSelect={(radiusKm) => update({ radiusKm })}
         />
 
-        <PriceRangeSlider
-          value={value}
-          maximum={priceCeiling}
-          onChange={(range) => onChange(range)}
-        />
+        {priceCeiling > 0 ? (
+          <PriceRangeSlider
+            value={value}
+            maximum={priceCeiling}
+            onChange={(range) => onChange(range)}
+          />
+        ) : (
+          <fieldset className="price-range-control">
+            <legend>Price range</legend>
+            <p className="filter-choice-hint">Price values are unavailable for range filtering.</p>
+          </fieldset>
+        )}
 
-        <div className="filter-rating-wait">
-          <ChoiceChips
-            label="Rating"
-            className="filter-compact-choice"
-            value={value.minRating}
-            options={[
-              ["", "Any"],
-              ["3", "3+", "3 stars and above"],
-              ["4", "4+", "4 stars and above"],
-              ["4.5", "4.5+", "4.5 stars and above"]
-            ]}
-            onSelect={(minRating) => update({ minRating })}
-          />
-          <ChoiceChips
-            label="Wait"
-            className="filter-compact-choice"
-            value={value.maxWait}
-            options={[
-              ["", "Any"],
-              ["15", "15m", "Maximum estimated wait of 15 minutes"],
-              ["30", "30m", "Maximum estimated wait of 30 minutes"],
-              ["60", "60m", "Maximum estimated wait of 60 minutes"]
-            ]}
-            onSelect={(maxWait) => update({ maxWait })}
-          />
+        <RatingWaitChoices value={value} onChange={update} />
+
+        <div className="filter-switch-list">
+          <FilterSwitch checked={value.openNow} onChange={(openNow) => update({ openNow })}>
+            Open now
+          </FilterSwitch>
+          <FilterSwitch checked={value.available} onChange={(available) => update({ available })}>
+            Available barber
+          </FilterSwitch>
+          <FilterSwitch
+            checked={value.appointmentAvailable}
+            ariaLabel="Appointment available today"
+            onChange={(appointmentAvailable) => update({ appointmentAvailable })}
+          >
+            Appointment available
+          </FilterSwitch>
         </div>
 
-        {moreOpen && (
+        <details className="filter-advanced-options">
+          <summary>More options</summary>
           <div className="filter-advanced-content">
-            <FilterSwitch
-              checked={value.appointmentAvailable}
-              ariaLabel="Appointment available today"
-              onChange={(appointmentAvailable) => update({ appointmentAvailable })}
-            >
-              Appointment available today
-            </FilterSwitch>
             <ChoiceChips
-              label="Sort by"
-              value={selectedSort}
-              options={sortOptions}
-              onSelect={setSelectedSort}
+              label="Additional rating"
+              value={value.minRating}
+              options={[
+                ["", "Any rating"],
+                ["3", "3+", "3 stars and above"],
+                ["4.5", "4.5+", "4.5 stars and above"]
+              ]}
+              onSelect={(minRating) => update({ minRating })}
+            />
+            <ChoiceChips
+              label="Maximum wait"
+              value={value.maxWait}
+              options={[
+                ["", "Any wait"],
+                ["30", "30 min", "Maximum estimated wait of 30 minutes"],
+                ["60", "60 min", "Maximum estimated wait of 60 minutes"]
+              ]}
+              onSelect={(maxWait) => update({ maxWait })}
             />
             {serviceNames.length > 0 && (
               <ChoiceChips
@@ -185,17 +213,14 @@ export default function DiscoveryFilters({ value, services, sort, locationAvaila
                 onSelect={(service) => update({ service, category: "" })}
               />
             )}
+            <ChoiceChips
+              label="Sort by"
+              value={selectedSort}
+              options={sortOptions}
+              onSelect={setSelectedSort}
+            />
           </div>
-        )}
-
-        <div className="filter-switch-list">
-          <FilterSwitch checked={value.openNow} onChange={(openNow) => update({ openNow })}>
-            Open now
-          </FilterSwitch>
-          <FilterSwitch checked={value.available} onChange={(available) => update({ available })}>
-            Available barber
-          </FilterSwitch>
-        </div>
+        </details>
 
         <div className="filter-actions">
           <button type="submit" className="filter-apply-button">

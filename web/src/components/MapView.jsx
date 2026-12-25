@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import L from "leaflet";
+import { MarkerClusterGroup } from "leaflet.markercluster";
 import "leaflet/dist/leaflet.css";
+import "leaflet.markercluster/dist/MarkerCluster.Default.css";
 
 const defaultCenter = [20.5937, 78.9629];
 const tileUrl = import.meta.env.VITE_MAP_TILE_URL
@@ -23,11 +25,15 @@ export default function MapView({
   locations = [],
   selectedId = null,
   center = null,
+  zoom = null,
   userLocation = null,
   onSelect,
   onBoundsChange,
+  onViewportChange,
   selectable = false,
   onPick,
+  clustered = false,
+  zoomControlPosition = "topleft",
   className = ""
 }) {
   const element = useRef(null);
@@ -36,30 +42,49 @@ export default function MapView({
   const callbacks = useRef({});
   const [tileError, setTileError] = useState(false);
 
-  callbacks.current = { onSelect, onBoundsChange, onPick, selectable };
+  callbacks.current = { onSelect, onBoundsChange, onViewportChange, onPick, selectable };
 
   useEffect(() => {
     if (!element.current) return undefined;
     const initialCenter = coordinates(center) || defaultCenter;
+    const initialZoom = Number.isFinite(zoom) ? Math.min(19, Math.max(3, zoom)) : coordinates(center) ? 13 : 5;
     const instance = L.map(element.current, {
       scrollWheelZoom: false,
-      zoomControl: true,
+      zoomControl: false,
       preferCanvas: true
-    }).setView(initialCenter, coordinates(center) ? 13 : 5);
+    }).setView(initialCenter, initialZoom);
+    L.control.zoom({ position: zoomControlPosition }).addTo(instance);
     const tiles = L.tileLayer(tileUrl, {
       attribution,
       maxZoom: 19,
       updateWhenIdle: true,
       keepBuffer: 2
     }).addTo(instance);
-    const markers = L.layerGroup().addTo(instance);
-    const publishBounds = () => {
+    const markers = clustered
+      ? new MarkerClusterGroup({
+        maxClusterRadius: 44,
+        disableClusteringAtZoom: 16,
+        showCoverageOnHover: false,
+        iconCreateFunction: (cluster) => L.divIcon({
+          className: "trimtime-map-cluster",
+          html: `<span>${cluster.getChildCount()}</span>`,
+          iconSize: [42, 42]
+        })
+      }).addTo(instance)
+      : L.layerGroup().addTo(instance);
+    const publishBounds = (publishViewport = true) => {
       const bounds = instance.getBounds();
       callbacks.current.onBoundsChange?.({
         west: bounds.getWest(),
         south: bounds.getSouth(),
         east: bounds.getEast(),
         north: bounds.getNorth()
+      });
+      if (!publishViewport) return;
+      const currentCenter = instance.getCenter();
+      callbacks.current.onViewportChange?.({
+        center: { latitude: currentCenter.lat, longitude: currentCenter.lng },
+        zoom: instance.getZoom()
       });
     };
     const choosePoint = (event) => {
@@ -71,7 +96,7 @@ export default function MapView({
     tiles.on("tileerror", () => setTileError(true));
     instance.on("moveend", publishBounds);
     instance.on("click", choosePoint);
-    publishBounds();
+    publishBounds(false);
 
     const observer = new ResizeObserver(() => instance.invalidateSize({ pan: false }));
     observer.observe(element.current);
@@ -91,18 +116,23 @@ export default function MapView({
   useEffect(() => {
     const point = coordinates(center);
     if (point && map.current) {
-      map.current.setView(point, Math.max(map.current.getZoom(), 13), {
+      const targetZoom = Number.isFinite(zoom) ? Math.min(19, Math.max(3, zoom)) : Math.max(map.current.getZoom(), 13);
+      const currentCenter = map.current.getCenter();
+      if (Math.abs(currentCenter.lat - point[0]) < 0.000001
+        && Math.abs(currentCenter.lng - point[1]) < 0.000001
+        && map.current.getZoom() === targetZoom) return;
+      map.current.setView(point, targetZoom, {
         animate: !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
         duration: 0.35,
         easeLinearity: 0.25
       });
     }
-  }, [center?.latitude, center?.longitude]);
+  }, [center?.latitude, center?.longitude, zoom]);
 
   useEffect(() => {
     if (!markerLayer.current) return;
     markerLayer.current.clearLayers();
-    for (const location of locations) {
+    for (const [index, location] of locations.entries()) {
       const point = coordinates(location);
       if (!point) continue;
       const selected = (location.branchId || location.salonId || location.id) === selectedId;
@@ -111,12 +141,12 @@ export default function MapView({
         && location.waitMinutes !== "" && Number.isFinite(waitMinutes) && waitMinutes >= 0;
       const waitLabel = waitMinutes === 0 ? "No wait" : `~${Math.round(waitMinutes)} min`;
       const icon = L.divIcon({
-        className: `trimtime-map-marker${hasWaitEstimate ? " wait-estimate" : ""}${selected ? " selected" : ""}`,
+        className: `trimtime-map-marker${hasWaitEstimate ? " wait-estimate" : ""}${selected ? " selected" : ""}${index % 2 ? " blue" : ""}`,
         html: hasWaitEstimate
           ? `<span><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"></circle><circle cx="6" cy="18" r="2.5"></circle><path d="m8 7 12 11M8 17 20 6"></path></svg><b>${waitLabel}</b></span>`
           : "<span><i></i></span>",
-        iconSize: hasWaitEstimate ? [76, 32] : [28, 36],
-        iconAnchor: hasWaitEstimate ? [38, 32] : [14, 34]
+        iconSize: hasWaitEstimate ? [92, 48] : [28, 36],
+        iconAnchor: hasWaitEstimate ? [46, 48] : [14, 34]
       });
       const marker = L.marker(point, { icon, title: location.branchName || location.name || "Salon" })
         .on("click", () => callbacks.current.onSelect?.(location))
@@ -132,14 +162,17 @@ export default function MapView({
     // Keep the selected point independent of salon marker refreshes.
     const point = coordinates(userLocation);
     if (map.current && point) {
-      const marker = L.circleMarker(point, {
-        className: "trimtime-user-location",
-        radius: 8,
-        weight: 3,
-        color: "#245CFF",
-        fillColor: "#FFFFFF",
-        fillOpacity: 1
-      }).bindTooltip("Your selected location").addTo(map.current);
+      const marker = L.marker(point, {
+        title: "Your location",
+        icon: L.divIcon({
+          className: "trimtime-user-location",
+          html: '<span aria-hidden="true"><i></i></span>',
+          iconSize: [48, 48],
+          iconAnchor: [24, 24]
+        }),
+        interactive: false,
+        keyboard: false,
+      }).bindTooltip("Your location").addTo(map.current);
       return () => marker.remove();
     }
   }, [userLocation?.latitude, userLocation?.longitude]);

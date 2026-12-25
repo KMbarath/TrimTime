@@ -1,5 +1,6 @@
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -99,6 +100,51 @@ test("public queue, barber self-service, categories and admin workspace use serv
   const token = await api("POST", "/api/me/salons/qa-salon/public-token", {}, owner.body.token);
   assert.equal(token.status, 200);
   assert.ok(token.body.token);
+  assert.match(token.body.branchCode, /^TT-[A-F0-9]{8}$/);
+
+  const branchPreview = await api("POST", "/api/public/branch-preview", {
+    code: token.body.branchCode,
+  });
+  assert.equal(branchPreview.status, 200);
+  assert.equal(branchPreview.body.locations[0].salonId, "qa-salon");
+  assert.equal(branchPreview.body.locations[0].services[0].id, "qa-service");
+  assert.equal("queue" in branchPreview.body, false);
+
+  const signedQrPreview = await api("POST", "/api/public/branch-preview", {
+    code: `${base}/api/public/queue/${encodeURIComponent(token.body.token)}`,
+  });
+  assert.equal(signedQrPreview.status, 200);
+  assert.equal(signedQrPreview.body.locations[0].salonId, "qa-salon");
+  assert.equal("queue" in signedQrPreview.body, false);
+
+  const appLinkPreview = await api("POST", "/api/public/branch-preview", {
+    code: `${base}/#/qr?code=${encodeURIComponent(token.body.branchCode)}`,
+  });
+  assert.equal(appLinkPreview.status, 200);
+  assert.equal(appLinkPreview.body.locations[0].salonId, "qa-salon");
+
+  const expiredPayload = Buffer.from(JSON.stringify({
+    salonId: "qa-salon",
+    branchId: null,
+    expiresAt: Date.now() - 1,
+  })).toString("base64url");
+  const expiredSignature = crypto.createHmac("sha256", process.env.AUTH_TOKEN_SECRET)
+    .update(expiredPayload)
+    .digest("base64url");
+  const expiredQrPreview = await api("POST", "/api/public/branch-preview", {
+    code: `${expiredPayload}.${expiredSignature}`,
+  });
+  assert.equal(expiredQrPreview.status, 400);
+
+  const arbitraryIdPreview = await api("POST", "/api/public/branch-preview", {
+    code: "qa-salon",
+  });
+  assert.equal(arbitraryIdPreview.status, 400);
+
+  const foreignCodePreview = await api("POST", "/api/public/branch-preview", {
+    code: "TT-FFFFFFFF",
+  });
+  assert.equal(foreignCodePreview.status, 404);
 
   const publicQueue = await api("GET", `/api/public/queue/${encodeURIComponent(token.body.token)}`);
   assert.equal(publicQueue.status, 200);

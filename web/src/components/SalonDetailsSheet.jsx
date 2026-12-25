@@ -9,6 +9,26 @@ const tabs = [
   ["reviews", "Reviews"]
 ];
 
+function ServiceIcon({ service }) {
+  const label = `${service.categoryName || ""} ${service.name}`.toLowerCase();
+  if (label.includes("beard") || label.includes("shav") || label.includes("trim")) {
+    return <svg aria-hidden="true" viewBox="0 0 48 48" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.4">
+      <path d="M12 14c2-3 5-4 12-4s10 1 12 4v12c0 8-5 13-12 13S12 34 12 26V14Z" />
+      <path d="M17 25c2 2 4 3 7 3s5-1 7-3M19 32h.01M29 32h.01M17 18c2-1 4-1 6 0M25 18c2-1 4-1 6 0" />
+    </svg>;
+  }
+  if (label.includes("wash") || label.includes("spa") || label.includes("condition")) {
+    return <svg aria-hidden="true" viewBox="0 0 48 48" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.4">
+      <path d="M24 5S12 19 12 28a12 12 0 0 0 24 0C36 19 24 5 24 5Z" />
+      <path d="M19 30c.5 3 2 4 5 5" />
+    </svg>;
+  }
+  return <svg aria-hidden="true" viewBox="0 0 48 48" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.4">
+    <circle cx="12" cy="12" r="5" /><circle cx="12" cy="36" r="5" />
+    <path d="m16 15 22 21M16 33 38 12" />
+  </svg>;
+}
+
 export default function SalonDetailsSheet({
   location,
   imageUrl,
@@ -40,6 +60,13 @@ export default function SalonDetailsSheet({
       title="TrimTime"
       className="salon-detail-sheet"
       onClose={onClose}
+      headerLeadingAction={
+        <button type="button" className="salon-detail-back" aria-label="Back to salon results" onClick={() => window.history.back()}>
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M19 12H5M12 19l-7-7 7-7" />
+          </svg>
+        </button>
+      }
       headerAction={
         <button
           type="button"
@@ -60,21 +87,31 @@ export default function SalonDetailsSheet({
           <p>
             <span className="salon-detail-rating">
               {location.rating !== null && location.rating !== undefined
-                ? `★ ${Number(location.rating).toFixed(1)} (${location.verifiedReviewCount} reviews)`
+                ? <><span className="salon-detail-rating-star" aria-hidden="true">★</span> {Number(location.rating).toFixed(1)} ({location.verifiedReviewCount} reviews)</>
                 : "Not yet rated"}
             </span>
-            <span>{[location.locality, location.distanceKm !== null && location.distanceKm !== undefined
-              ? `${Number(location.distanceKm).toFixed(1)} km`
-              : null].filter(Boolean).join(" · ")}</span>
+            <span className="salon-detail-address">
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z" /><circle cx="12" cy="10" r="2.5" />
+              </svg>
+              {[location.locality || location.address, location.distanceKm !== null && location.distanceKm !== undefined
+                ? `${Number(location.distanceKm).toFixed(1)} km`
+                : null].filter(Boolean).join(" · ") || "Address unavailable"}
+            </span>
           </p>
           <div className="salon-detail-facts">
             <span className={location.isOpen === true ? "open" : location.isOpen === false ? "closed" : ""}>
-              {location.isOpen === true ? "Open" : location.isOpen === false ? "Closed" : "Hours unavailable"}
+              {location.isOpen === true ? "Open" : location.isOpen === false ? "Closed" : "Hours unverified"}
             </span>
             {location.waitMinutes !== null && location.waitMinutes !== undefined && (
               <span>{Number(location.waitMinutes) === 0 ? "No wait" : `~${location.waitMinutes} min wait`}</span>
             )}
-            <a href={directions} target="_blank" rel="noreferrer">Directions</a>
+            <a href={directions} target="_blank" rel="noreferrer">
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="m4 4 16-1-5 18-4-8-7-4Z" /><path d="m11 13 5-5" />
+              </svg>
+              Directions
+            </a>
           </div>
         </div>
 
@@ -109,7 +146,7 @@ export default function SalonDetailsSheet({
                   aria-pressed={selected}
                   onClick={() => toggleService(service.id)}
                 >
-                  <span className="salon-detail-service-icon" aria-hidden="true">✂</span>
+                  <span className="salon-detail-service-icon"><ServiceIcon service={service} /></span>
                   <span className="salon-detail-service-copy">
                     <strong>{service.name}</strong>
                     <span>{formatCurrency(price)} · {duration} min</span>

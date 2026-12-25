@@ -139,10 +139,14 @@ export function pageDiscoveryLocations(locations, filters) {
   for (const location of locations) {
     for (const service of location.services || []) {
       if (service.name) {
-        serviceFacets.set(
-          `${text(service.categoryName)}\u0000${text(service.name)}`,
-          { name: service.name, categoryName: service.categoryName || null },
-        );
+        const key = `${text(service.categoryName)}\u0000${text(service.name)}`;
+        const facet = serviceFacets.get(key) || { name: service.name, categoryName: service.categoryName || null };
+        const rawPrice = service.price ?? service.priceInr;
+        const price = Number(rawPrice);
+        if (rawPrice !== "" && Number.isFinite(price) && price >= 0) {
+          facet.maximumPrice = Math.max(facet.maximumPrice ?? price, price);
+        }
+        serviceFacets.set(key, facet);
       }
     }
     const distanceKm = distanceInKilometers(filters.coordinates, location);
@@ -294,6 +298,19 @@ function estimatedWait(data, salonId, branchId, at) {
   return activeBarbers ? Math.ceil(minutes / activeBarbers) : null;
 }
 
+function latestVisitUpdate(data, salonId, branchId) {
+  let latest = null;
+  for (const visit of data.visits || []) {
+    if ((visit.salonId || visit.salon_id) !== salonId
+      || (visit.branchId || visit.branch_id || null) !== (branchId || null)) continue;
+    const updatedAt = visit.updatedAt || visit.updated_at || visit.createdAt || visit.created_at;
+    const timestamp = updatedAt ? new Date(updatedAt) : null;
+    if (timestamp && Number.isFinite(timestamp.getTime())
+      && (!latest || timestamp > latest)) latest = timestamp;
+  }
+  return latest?.toISOString() || null;
+}
+
 export function buildJsonDiscoveryLocations(data, at = new Date()) {
   const categories = data.serviceCategories || data.categories || [];
   const locations = [];
@@ -347,7 +364,8 @@ export function buildJsonDiscoveryLocations(data, at = new Date()) {
         verifiedReviewCount: branchReviews.length,
         isOpen: salonIsOpen(data, salon, branch, at),
         availableBarberCount: barbers.filter((barber) => barberIsAvailable(data, barber, branch, at)).length,
-        waitMinutes
+        waitMinutes,
+        waitEstimateUpdatedAt: latestVisitUpdate(data, salon.id, branchId)
       });
     }
   }
