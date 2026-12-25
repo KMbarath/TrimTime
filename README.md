@@ -62,6 +62,35 @@ Onboarding address search/reverse geocoding uses Geoapify only when `VITE_GEOAPI
 
 Migration 015 adds photo metadata and a pending-object-cleanup table. Do not roll it back while the application is serving photos. Before a rollback, preserve the photo metadata and inventory/delete or retain the R2 objects deliberately; the SQL down migration removes references and does not delete remote objects. Apply migrations only to an authorized isolated database during testing; hosted Neon is not changed by this work.
 
+### Location discovery and isolated demo salons
+
+Customer current-location discovery requests browser geolocation only after the user selects the location action. It stores the one-time point in client state, reports device accuracy, uses straight-line Haversine distances, and does not continuously track users. Geoapify supplies optional reverse-geocoded address labels; without `VITE_GEOAPIFY_KEY`, address lookup is unavailable but nearby coordinates, manual area/PIN search, and map-pin selection continue to work. Leaflet/OpenStreetMap remains the map provider. Public discovery radius is limited to 50 km; supported UI choices are 1, 3, 5, 10, 20, and 50 km. PostgreSQL uses parameterized Haversine filtering because this schema has numeric coordinates and no PostGIS geography columns/extension.
+
+Migration 017 adds demo markers to salons and synthetic barber users. Demo records are excluded from normal discovery and the API refuses to expose them unless `TRIMTIME_INCLUDE_DEMO_SALONS=true` is set with development/test mode and a loopback PostgreSQL database whose name contains `test`. The seed utility independently enforces the local disposable database guard. Do not copy demo database rows into a customer-serving database. Migration 017 down refuses to remove the markers while any demo records remain.
+
+After setting up the isolated PostgreSQL test database described above, set `GEOAPIFY_API_KEY` (or `VITE_GEOAPIFY_KEY`) for the server-side seed utility. It geocodes the requested areas using Geoapify, validates provider-returned Indian address data and coordinates, rejects duplicate points, and never substitutes guessed coordinates. Seeding performs one request per location with a one-second delay.
+
+```sh
+# Apply migrations only after DATABASE_URL points to your local *_test database.
+npm run db:migrate -w api
+
+# Seed the 20 requested Chennai / Tamil Nadu areas.
+node --env-file=.env api/seed-demo-salons.js --chennai
+
+# Seed a deterministic spread around an explicitly selected point (maximum 50 km).
+node --env-file=.env api/seed-demo-salons.js --nearby --latitude=13.0827 --longitude=80.2707 --count=20 --radius-km=10
+
+# Enable the demo-only discovery path for a local test API, then list seeded rows.
+export TRIMTIME_INCLUDE_DEMO_SALONS=true
+node --env-file=.env api/seed-demo-salons.js --list
+
+# Reset booking/visit data only for explicitly named demo salon UUIDs, then optionally remove those salons.
+node --env-file=.env api/seed-demo-salons.js --reset-bookings --ids=SALON_UUID
+node --env-file=.env api/seed-demo-salons.js --remove --ids=SALON_UUID
+```
+
+The app's location code can be exercised with mocked geolocation through `npm test -w api`. For real device checks, serve the frontend over HTTPS (or localhost), allow location for the site in Android Chrome/iOS Safari, select **Use current location**, and verify the displayed accuracy and that the blue marker and salon distances use that point. To test denial, revoke the site permission and use locality/PIN search or choose a map point. Device GPS behavior, browser screenshots, and real Geoapify responses have not been verified in this environment.
+
 The server requires an explicit `NODE_ENV`. The development script sets it locally; deployments must set `NODE_ENV=production`. Outside development and tests, configure:
 
 - `TRIMTIME_STORAGE=postgres` and `DATABASE_URL`

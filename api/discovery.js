@@ -1,5 +1,7 @@
 import { visitDuration } from "./scheduling.js";
 
+const EARTH_RADIUS_KM = 6371.0088;
+
 function invalid(message) {
   const error = new Error(message);
   error.status = 400;
@@ -39,7 +41,7 @@ export function normalizeDiscoveryFilters(query = {}) {
     invalid("minPrice cannot exceed maxPrice");
   }
   const minimumRating = optionalNumber(query.minRating, "minRating", { min: 1, max: 5 });
-  const radiusKm = optionalNumber(query.radiusKm, "radiusKm", { min: 0, max: 20000 });
+  const radiusKm = optionalNumber(query.radiusKm, "radiusKm", { min: 0, max: 50 });
   if (radiusKm !== null && !coordinates) invalid("latitude and longitude are required for radiusKm");
 
   let bounds = null;
@@ -96,7 +98,7 @@ export function distanceInKilometers(first, second) {
   const deltaLongitude = radians(lon2 - lon1);
   const haversine = Math.sin(deltaLatitude / 2) ** 2
     + Math.cos(radians(lat1)) * Math.cos(radians(lat2)) * Math.sin(deltaLongitude / 2) ** 2;
-  return 6371 * 2 * Math.atan2(Math.sqrt(haversine), Math.sqrt(1 - haversine));
+  return EARTH_RADIUS_KM * 2 * Math.atan2(Math.sqrt(haversine), Math.sqrt(1 - haversine));
 }
 
 function text(value) {

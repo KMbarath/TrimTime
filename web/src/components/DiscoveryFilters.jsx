@@ -23,7 +23,7 @@ const sortOptions = [
   ["price", "Lowest price"],
   ["wait", "Shortest wait"]
 ];
-const distanceOptions = ["", "1", "3", "5", "10"];
+const distanceOptions = ["", "1", "3", "5", "10", "20", "50"];
 function ChoiceChips({ label, options, value, onSelect, className = "", disabledValues = [], hint = "" }) {
   return (
     <fieldset className={`filter-choice-group ${className}`.trim()}>

@@ -27,6 +27,7 @@ export default function MapView({
   center = null,
   zoom = null,
   userLocation = null,
+  userLocationLabel = "Your location",
   onSelect,
   onBoundsChange,
   onViewportChange,
@@ -163,7 +164,7 @@ export default function MapView({
     const point = coordinates(userLocation);
     if (map.current && point) {
       const marker = L.marker(point, {
-        title: "Your location",
+        title: userLocationLabel,
         icon: L.divIcon({
           className: "trimtime-user-location",
           html: '<span aria-hidden="true"><i></i></span>',
@@ -172,10 +173,10 @@ export default function MapView({
         }),
         interactive: false,
         keyboard: false,
-      }).bindTooltip("Your location").addTo(map.current);
+      }).bindTooltip(userLocationLabel).addTo(map.current);
       return () => marker.remove();
     }
-  }, [userLocation?.latitude, userLocation?.longitude]);
+  }, [userLocation?.latitude, userLocation?.longitude, userLocationLabel]);
 
   return (
     <div className={`map-view-wrap ${className}`.trim()}>

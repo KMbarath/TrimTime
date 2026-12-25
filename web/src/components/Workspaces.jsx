@@ -19,6 +19,7 @@ import BottomSheet from "./BottomSheet.jsx";
 import useMapLocation from "./useMapLocation.js";
 import DiscoveryFilters, { emptyDiscoveryFilters } from "./DiscoveryFilters.jsx";
 import SalonDetailsSheet from "./SalonDetailsSheet.jsx";
+import { readDeviceLocation } from "./location.js";
 
 const MapView = lazy(() => import("./MapView.jsx"));
 const MapViewFallback = () => <div className="map-view map-view-loading" role="status">Loading interactive map…</div>;
@@ -549,8 +550,10 @@ function CustomerWorkspace({
   const [mapViewport, setMapViewport] = useState(null);
   const [searchedBounds, setSearchedBounds] = useState(null);
   const {
-    origin, selectingOrigin, promptOpen, highlight, guidance, announcement,
-    dismissPrompt, requestCurrentLocation, stopLocationRequest, toggleMapPick, chooseMapLocation
+    origin, originSource, locationLabel, locationAccuracy, searchingLocation,
+    selectingOrigin, promptOpen, highlight, guidance, announcement,
+    dismissPrompt, requestCurrentLocation, stopLocationRequest, clearOrigin, toggleMapPick,
+    chooseMapLocation, searchLocation
   } = useMapLocation({ userId: user.id, mapOpen: page === "explore" && viewMode === "map", setSort });
   const [selectedLocationId, setSelectedLocationId] = useState(null);
   const [detailLocationId, setDetailLocationId] = useState(null);
@@ -730,9 +733,10 @@ function CustomerWorkspace({
   const mapCenter = origin || selectedLocation
     || discovery.find((item) => item.latitude !== null && item.latitude !== undefined
       && item.longitude !== null && item.longitude !== undefined) || null;
-  const mapAreaLabel = locationQuery.trim() || (origin
-    ? "Selected location"
-    : [selectedLocation?.locality, selectedLocation?.city].filter(Boolean).join(", ") || "Choose a location");
+  const mapAreaLabel = origin
+    ? locationLabel || locationQuery.trim() || "Selected location"
+    : locationQuery.trim()
+      || [selectedLocation?.locality, selectedLocation?.city].filter(Boolean).join(", ") || "Choose a location";
   const selectedLocationImage = selectedLocation ? safeImageUrl(selectedLocation) : null;
 
   useLayoutEffect(() => {
@@ -745,6 +749,18 @@ function CustomerWorkspace({
   function changeDiscoveryView(nextMode) {
     if (viewMode === "list" && nextMode === "map") listScrollPosition.current = window.scrollY;
     setViewMode(nextMode);
+  }
+
+  function useCustomerCurrentLocation() {
+    setLocationQuery("");
+    setSearchedBounds(null);
+    requestCurrentLocation();
+  }
+
+  function chooseCustomerMapLocation(point) {
+    setLocationQuery("");
+    setSearchedBounds(null);
+    chooseMapLocation(point);
   }
 
   function chooseSalon(id, selectedBranchId = null, serviceIds = [], preferredBarberId = "") {
@@ -1075,8 +1091,9 @@ function CustomerWorkspace({
         && barber.active !== false
         && (!detailLocation.branchId || !barber.branchId || barber.branchId === detailLocation.branchId))
       : [];
-    const selectedLocationLabel = locationQuery.trim()
-      || (origin ? "Current location" : "Choose location");
+    const selectedLocationLabel = origin
+      ? locationLabel || "Selected location"
+      : locationQuery.trim() || "Choose location";
     return (
       <section className={`workspace customer-explore${viewMode === "map" ? " is-map-view" : ""}`}>
         <header className="customer-explore-header">
@@ -1192,6 +1209,10 @@ function CustomerWorkspace({
         <Feedback error={error || discoveryError} success={success} />
         <span className="sr-only" role="status">{announcement}</span>
         {guidance && <p className="map-location-guidance" role="status">{guidance}</p>}
+        {origin && viewMode !== "map" && <p className="inline-note">
+          Showing salons near {locationLabel || "your selected point"} using straight-line distances
+          {locationAccuracy !== null ? ` (device accuracy about ${Math.round(locationAccuracy)} m).` : "."}
+        </p>}
         {viewMode !== "map" && (
           <div className="customer-results-heading">
             <h2>{origin || locationQuery.trim() ? "Near you" : "Explore salons"}</h2>
@@ -1203,7 +1224,11 @@ function CustomerWorkspace({
             </div>
           </div>
         )}
-        {origin && viewMode === "map" && <p className="inline-note">Distances use straight-line coordinates. Travel time and turn-by-turn routing are provided by the directions service you open.</p>}
+        {origin && viewMode === "map" && <p className="inline-note">
+          Distances are straight-line, not road travel. {locationAccuracy !== null
+            ? `Device location accuracy is about ${Math.round(locationAccuracy)} m.`
+            : originSource === "search" ? "Location was selected by address search." : "Location was selected manually."}
+        </p>}
         {viewMode === "map" && (
           <section className={`discovery-map-panel ${selectingOrigin ? "selecting-location" : ""}`}>
             <Suspense fallback={<MapViewFallback />}>
@@ -1213,6 +1238,7 @@ function CustomerWorkspace({
                 center={origin || mapViewport?.center || mapCenter}
                 zoom={mapViewport?.zoom}
                 userLocation={origin}
+                userLocationLabel={originSource === "device" ? "Your location" : "Selected search location"}
                 clustered
                 zoomControlPosition="bottomright"
                 onSelect={(location) => setSelectedLocationId(locationKey(location))}
@@ -1224,7 +1250,7 @@ function CustomerWorkspace({
                   return viewport;
                 })}
                 selectable={selectingOrigin}
-                onPick={chooseMapLocation}
+                onPick={chooseCustomerMapLocation}
               />
             </Suspense>
             {!selectingOrigin && (
@@ -1232,7 +1258,7 @@ function CustomerWorkspace({
                 type="button"
                 className={`map-location-button${highlight ? " location-hint" : ""}`}
                 aria-label="Use current location"
-                onClick={() => requestCurrentLocation()}
+                onClick={useCustomerCurrentLocation}
               >
                 <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
                   <circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="2" /><path d="M12 2v3M22 12h-3M12 22v-3M2 12h3" />
@@ -1331,7 +1357,7 @@ function CustomerWorkspace({
                   return (
                     <Card className={`salon-card discovery-card ${selectedLocationId === key ? "selected-location" : ""}`} key={key} id={`location-${key}`}>
                       <div className={`customer-salon-image ${imageUrl ? "" : "without-photo"}`}>
-                        <button type="button" className="customer-salon-image-open" aria-label={`View ${location.name} details`} onClick={() => setDetailLocationId(key)}>
+                        <button type="button" className="customer-salon-image-open" aria-label={`View ${location.name} details`} onClick={() => { setSelectedLocationId(key); setDetailLocationId(key); }}>
                           {imageUrl
                             ? <Cover src={imageUrl} />
                             : <span aria-hidden="true">{(location.name || "T").trim().slice(0, 1).toUpperCase()}</span>}
@@ -1343,7 +1369,7 @@ function CustomerWorkspace({
                       <div className="salon-card-body">
                         <div className="salon-card-title">
                           <div>
-                            <button type="button" className="customer-salon-name-button" onClick={() => setDetailLocationId(key)}>{location.name}</button>
+                            <button type="button" className="customer-salon-name-button" onClick={() => { setSelectedLocationId(key); setDetailLocationId(key); }}>{location.name}</button>
                             {location.branchName && location.branchName !== location.name && <p className="customer-branch-name">{location.branchName}</p>}
                           </div>
                           <span className="customer-rating">
@@ -1412,7 +1438,7 @@ function CustomerWorkspace({
           <div className="map-permission-content">
             <p>Enable your location to discover nearby salons and view accurate distances.</p>
             <button type="button" className="button map-permission-primary" onClick={() => {
-              requestCurrentLocation();
+              useCustomerCurrentLocation();
               window.history.back();
             }}>
               <svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -1430,11 +1456,20 @@ function CustomerWorkspace({
               label="Search by locality, city or PIN code"
               type="search"
               value={locationQuery}
-              onChange={(event) => setLocationQuery(event.target.value)}
+              onChange={(event) => {
+                clearOrigin();
+                setLocationQuery(event.target.value);
+              }}
               placeholder="Enter an area or six-digit PIN"
             />
+            <button type="button" className="button" disabled={!locationQuery.trim() || searchingLocation} onClick={async () => {
+              if (await searchLocation(locationQuery)) setLocationPickerOpen(false);
+            }}>
+              {searchingLocation ? "Finding area…" : "Search this location"}
+            </button>
+            <p className="field-hint">If address lookup is unavailable, the text still filters salons; choose a map point to get coordinate-based distances.</p>
             <button type="button" className="button button-secondary" onClick={() => {
-              requestCurrentLocation();
+              useCustomerCurrentLocation();
               window.history.back();
             }}>
               Use current location
@@ -2716,6 +2751,7 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
   const [policy, setPolicy] = useState(null);
   const [policyError, setPolicyError] = useState("");
   const [salonPin, setSalonPin] = useState(null);
+  const [salonPinAccuracy, setSalonPinAccuracy] = useState(null);
   const [newSalonPin, setNewSalonPin] = useState(null);
   const [branches, setBranches] = useState([]);
   const [branchesLoading, setBranchesLoading] = useState(false);
@@ -2885,6 +2921,7 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
       && longitude !== null && longitude !== undefined
       ? { latitude: Number(latitude), longitude: Number(longitude) }
       : null);
+    setSalonPinAccuracy(null);
   }, [page, salonId, selectedBranch?.id, selectedBranch?.latitude, selectedBranch?.longitude,
     salon?.latitude, salon?.longitude, salon?.branchLatitude, salon?.branchLongitude]);
 
@@ -3069,6 +3106,28 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
           : branch));
       }
     }, "Salon map pin saved.");
+  }
+
+  async function useCurrentSalonLocation() {
+    setBusy(true);
+    setError("");
+    setSuccess("");
+    try {
+      const location = await readDeviceLocation(navigator.geolocation);
+      setSalonPin({ latitude: location.latitude, longitude: location.longitude });
+      setSalonPinAccuracy(location.accuracy);
+      setSuccess(`Current point selected${location.accuracy !== null ? ` (accuracy about ${Math.round(location.accuracy)} m)` : ""}. Review the map pin before saving.`);
+    } catch (locationError) {
+      setError(locationError?.code === 1
+        ? "Location permission was denied. Allow location access or select the salon pin on the map."
+        : locationError?.code === 3
+          ? "Location timed out. Try again or select the salon pin on the map."
+          : locationError?.code === 2
+            ? "Device location is unavailable. Select the salon pin on the map."
+            : "Could not read the device location. Select the salon pin on the map.");
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function createBranch(event) {
@@ -3707,12 +3766,13 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
         <div className="split-layout">
           <div className="visit-list">{dataLoading ? <div className="loading-inline" role="status">Loading salon memberships…</div> : salons.length === 0 ? <EmptyState title="No salons yet">Add a salon to start setting up your operation.</EmptyState> :
             salons.map((item) => <Card className="salon-row" key={item.id}><div><p className="eyebrow">{item.membershipRole || "Member"}</p><h2>{item.name}</h2><p className="muted">{item.branchAddress || item.address || "Address not provided"}</p></div><StatusPill status={item.status || "active"} /></Card>)}
-            {salon && <Card className="owner-map-picker"><div className="section-kicker">Branch map pin</div><h2>{selectedBranch?.name || salon.branchName || salon.name}</h2><p className="muted">Choose the actual branch location. Coordinates are saved only after confirmation.</p>
+            {salon && <Card className="owner-map-picker"><div className="section-kicker">Branch map pin</div><h2>{selectedBranch?.name || salon.branchName || salon.name}</h2><p className="muted">Use your current location or adjust the pin, then save to confirm the business address.</p>
+              <button type="button" className="button button-quiet" disabled={busy} onClick={useCurrentSalonLocation}>Use current location</button>
               <Suspense fallback={<MapViewFallback />}>
-                <MapView locations={locationRecord} center={salonPin || locationRecord[0]} userLocation={salonPin} selectable onPick={setSalonPin} />
+                <MapView locations={locationRecord} center={salonPin || locationRecord[0]} userLocation={salonPin} selectable onPick={(point) => { setSalonPin(point); setSalonPinAccuracy(null); }} />
               </Suspense>
-              <p className="map-coordinate-readout">{salonPin ? `${salonPin.latitude.toFixed(6)}, ${salonPin.longitude.toFixed(6)}` : "No coordinates saved"}</p>
-              <button type="button" className="button" disabled={busy || !salonPin} onClick={saveSalonPin}>Save branch pin</button>
+              <p className="map-coordinate-readout">{salonPin ? `Selected pin${salonPinAccuracy !== null ? ` · accuracy about ${Math.round(salonPinAccuracy)} m` : ""}` : "No coordinates saved"}</p>
+              <button type="button" className="button" disabled={busy || !salonPin} onClick={saveSalonPin}>{busy ? "Saving…" : "Confirm and save location"}</button>
             </Card>}
           </div>
           <Card>

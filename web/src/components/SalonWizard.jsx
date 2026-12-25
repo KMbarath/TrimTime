@@ -1,5 +1,6 @@
 import React, { lazy, Suspense, useEffect, useRef, useState } from "react";
 import BottomSheet from "./BottomSheet.jsx";
+import { readDeviceLocation } from "./location.js";
 const MapView = lazy(() => import("./MapView.jsx"));
 const key = import.meta.env.VITE_GEOAPIFY_KEY;
 const steps = ["Business", "Location", "Review"];
@@ -96,10 +97,12 @@ export default function SalonWizard({ application, user, submit, busy }) {
     }
     if(!navigator.geolocation)return failed();
     locate(true);
-    navigator.geolocation.getCurrentPosition(({coords})=>{
-      if(!signal.aborted) pick({latitude:coords.latitude,longitude:coords.longitude},
+    readDeviceLocation(navigator.geolocation).then((coords)=>{
+      if(signal.aborted)return;
+      locate(false);
+      pick({latitude:coords.latitude,longitude:coords.longitude},
         coords.accuracy>100?"Approximate location. Adjust the pin before confirming.":"");
-    },failed,{timeout:10000,maximumAge:0,enableHighAccuracy:true});
+    }).catch(failed);
   }
   async function find(){
     const signal=start(); locate(true);
@@ -129,8 +132,9 @@ export default function SalonWizard({ application, user, submit, busy }) {
         {field("salonName","Salon name",true)}
         <label className="field"><span>Business category *</span><select required value={data.category||""} onChange={e=>set({...data,category:e.target.value})}>
           <option value="">Choose category</option>{["Unisex salon","Men's salon","Women's salon","Barber shop"].map(c=><option key={c}>{c}</option>)}</select></label>
-        {field("address","Branch address",true)}
-        <button type="button" className="owner-onboarding-location-link" onClick={() => move(1)}>Set location on map</button>
+        {field("contactName","Contact person name",true)}
+        {field("businessPhone","Business phone",true,"tel")}
+        {field("businessEmail","Business email",false,"email")}
         <label className="field"><span>Hours</span><input value={data.hours || "9 AM – 9 PM"} maxLength={80} onChange={e=>set({...data,hours:e.target.value})} /></label>
         <p className="owner-onboarding-status-note">Application status: Draft. Operations unlock only after authorized approval.</p>
         <button type="button" className="owner-onboarding-draft-button" disabled={busy} onClick={saveDraft}>Save draft</button>

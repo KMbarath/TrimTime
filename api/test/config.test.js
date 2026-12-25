@@ -53,6 +53,28 @@ test("destructive integration tests reject remote or non-test databases", () => 
   assert.throws(() => assertDisposableTestDatabase("postgres://db.example/trimtime_test"), /restricted to local/);
 });
 
+test("demo salon visibility requires a local test-only PostgreSQL database", () => {
+  const localTest = {
+    NODE_ENV: "test",
+    TRIMTIME_STORAGE: "postgres",
+    DATABASE_URL: "postgres://127.0.0.1/trimtime_demo_test",
+    TRIMTIME_INCLUDE_DEMO_SALONS: "true",
+  };
+  assert.equal(validateRuntimeConfig(localTest).includeDemoSalons, true);
+  assert.equal(validateRuntimeConfig({
+    NODE_ENV: "test", TRIMTIME_STORAGE: "json"
+  }).includeDemoSalons, false);
+  for (const override of [
+    { NODE_ENV: "production" },
+    { DATABASE_URL: "postgres://db.example/trimtime_demo_test" },
+    { DATABASE_URL: "postgres://127.0.0.1/trimtime" },
+    { TRIMTIME_STORAGE: "json" },
+    { TRIMTIME_INCLUDE_DEMO_SALONS: "yes" },
+  ]) {
+    assert.throws(() => validateRuntimeConfig({ ...localTest, ...override }));
+  }
+});
+
 test("live migrations and JSON imports require explicit authorization", () => {
   assert.throws(() => requireProductionMigrationAuthorization(productionEnv), /TRIMTIME_ALLOW_PRODUCTION_MIGRATIONS=true/);
   assert.doesNotThrow(() => requireProductionMigrationAuthorization({

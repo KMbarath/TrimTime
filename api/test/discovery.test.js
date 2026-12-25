@@ -14,8 +14,31 @@ test("coordinates and discovery filters reject invalid or incomplete inputs", ()
   assert.throws(() => validateCoordinates("12.9", null), /provided together/);
   assert.throws(() => validateCoordinates("91", "77.6"), /latitude is invalid/);
   assert.throws(() => normalizeDiscoveryFilters({ radiusKm: "10" }), /required for radiusKm/);
+  for (const radiusKm of ["1", "3", "5", "10", "20", "50"]) {
+    assert.equal(normalizeDiscoveryFilters({ latitude: "13", longitude: "80", radiusKm }).radiusKm, Number(radiusKm));
+  }
+  assert.throws(() => normalizeDiscoveryFilters({ latitude: "13", longitude: "80", radiusKm: "50.1" }), /radiusKm is invalid/);
   assert.throws(() => normalizeDiscoveryFilters({ bounds: "1,2,3" }), /west,south,east,north/);
   assert.throws(() => normalizeDiscoveryFilters({ minPrice: "500", maxPrice: "200" }), /cannot exceed/);
+});
+
+test("radius discovery returns actual straight-line distances in nearest-first order", () => {
+  const locations = [
+    { id: "far", latitude: 0, longitude: 0.3, services: [] },
+    { id: "near", latitude: 0, longitude: 0.1, services: [] },
+    { id: "outside", latitude: 0, longitude: 0.6, services: [] }
+  ];
+  const filters = normalizeDiscoveryFilters({
+    latitude: "0", longitude: "0", radiusKm: "50", sort: "nearest"
+  });
+  const result = pageDiscoveryLocations(locations, filters);
+
+  assert.deepEqual(result.items.map((item) => item.id), ["near", "far"]);
+  assert.ok(Math.abs(result.items[0].distanceKm - 11.1195) < 0.01);
+  assert.ok(Math.abs(result.items[1].distanceKm - 33.3585) < 0.01);
+  assert.deepEqual(pageDiscoveryLocations(locations, normalizeDiscoveryFilters({
+    latitude: "0", longitude: "0", radiusKm: "1"
+  })).items, []);
 });
 
 test("discovery filters combine text, service, price, rating, availability and viewport", () => {

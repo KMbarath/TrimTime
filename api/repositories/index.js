@@ -266,7 +266,24 @@ export function createRepositories(databaseUrl, options = {}) {
       listBySalon: (salonId) => pool.query("SELECT * FROM salon_branches WHERE salon_id=$1 ORDER BY name", [salonId]),
     },
     discovery: {
-      list: () => pool.query(
+      list: ({ coordinates = null, radiusKm = null, includeDemo = false } = {}) => {
+        const parameters = [includeDemo];
+        let radiusPredicate = "";
+        let radiusOrder = "";
+        if (coordinates && radiusKm !== null) {
+          parameters.push(coordinates.latitude, coordinates.longitude, radiusKm);
+          const latitude = "COALESCE(b.latitude,s.latitude)::double precision";
+          const longitude = "COALESCE(b.longitude,s.longitude)::double precision";
+          const distance = `2*6371.0088*ASIN(SQRT(LEAST(1::double precision,
+            SIN(RADIANS(${latitude}-$2::double precision)/2)^2
+            + COS(RADIANS($2::double precision))*COS(RADIANS(${latitude}))
+              * SIN(RADIANS(${longitude}-$3::double precision)/2)^2
+          )))`;
+          radiusPredicate = `AND ${latitude} IS NOT NULL AND ${longitude} IS NOT NULL
+            AND ${distance} <= $4::double precision`;
+          radiusOrder = `${distance},`;
+        }
+        return pool.query(
         `SELECT s.id::text AS "salonId",
                 b.id::text AS "branchId",
                 s.name,
@@ -400,8 +417,12 @@ export function createRepositories(databaseUrl, options = {}) {
          FROM salons s
          LEFT JOIN salon_branches b ON b.salon_id=s.id
          WHERE s.status='active'
-         ORDER BY s.name,COALESCE(b.name,s.name)`,
-      ),
+           AND ($1::boolean OR s.demo_test_id IS NULL)
+           ${radiusPredicate}
+         ORDER BY ${radiusOrder}s.name,COALESCE(b.name,s.name)`,
+        parameters,
+        );
+      },
     },
     services: {
       listBySalon: (salonId) => pool.query("SELECT * FROM services WHERE salon_id=$1 ORDER BY name", [salonId]),

@@ -19,6 +19,22 @@ export function validateRuntimeConfig(env = process.env) {
   const developmentEnvironment = DEVELOPMENT_ENVIRONMENTS.has(env.NODE_ENV);
   const postgresMode = env.TRIMTIME_STORAGE === "postgres";
   const devAuth = env.TRIMTIME_DEV_AUTH === "true";
+  const demoFlag = env.TRIMTIME_INCLUDE_DEMO_SALONS ?? "false";
+  if (!["true", "false"].includes(demoFlag)) {
+    throw new Error("TRIMTIME_INCLUDE_DEMO_SALONS must be true or false");
+  }
+  const includeDemoSalons = demoFlag === "true";
+  if (includeDemoSalons) {
+    let url;
+    try { url = new URL(env.DATABASE_URL); }
+    catch { throw new Error("Demo salons require an isolated local test database"); }
+    const databaseName = url.pathname.split("/").filter(Boolean).at(-1) || "";
+    if (!developmentEnvironment || !postgresMode || env.RENDER || env.RENDER_SERVICE_ID
+      || !["localhost", "127.0.0.1", "::1", "[::1]"].includes(url.hostname)
+      || !/(?:^|[_-])test(?:$|[_-])/i.test(databaseName)) {
+      throw new Error("Demo salons are restricted to isolated local test databases");
+    }
+  }
 
   if (env.TRIMTIME_STORAGE && !["json", "postgres"].includes(env.TRIMTIME_STORAGE)) {
     throw new Error("TRIMTIME_STORAGE must be json or postgres");
@@ -93,6 +109,7 @@ export function validateRuntimeConfig(env = process.env) {
     postgresMode,
     devAuth,
     isolated,
+    includeDemoSalons,
     authSecret: isolated ? crypto.createHmac("sha256", env.TRIMTIME_TEST_SECRET).update("trimtime-test-only").digest("hex") : authSecret,
     allowedOrigins,
     dailyLimit,

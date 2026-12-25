@@ -37,7 +37,10 @@ const app = express();
 app.use(express.json({ limit: "1mb" }));
 
 const runtimeConfig = validateRuntimeConfig(process.env);
-const { postgresMode, developmentEnvironment, devAuth, databaseUrl, authSecret, allowedOrigins } = runtimeConfig;
+const {
+  postgresMode, developmentEnvironment, devAuth, includeDemoSalons,
+  databaseUrl, authSecret, allowedOrigins
+} = runtimeConfig;
 const secureCookies = !developmentEnvironment;
 
 function createPublicQueueToken(salonId, branchId = null) {
@@ -699,7 +702,11 @@ app.get("/api/discovery", get(async (req, res) => {
   let data;
   let locations;
   if (postgresMode) {
-    locations = apiRows((await pgRepositories.discovery.list()).rows);
+    locations = apiRows((await pgRepositories.discovery.list({
+      coordinates: filters.coordinates,
+      radiusKm: filters.radiusKm,
+      includeDemo: includeDemoSalons
+    })).rows);
   } else {
     data = await readData();
     locations = buildJsonDiscoveryLocations(data);

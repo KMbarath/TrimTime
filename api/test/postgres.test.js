@@ -41,11 +41,21 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
   const otherBranchBarberId = "10000000-0000-4000-8000-00000000000c";
   const foreignSalonBarberId = "10000000-0000-4000-8000-00000000000d";
   const paymentVisitId = "10000000-0000-4000-8000-000000000012";
+  const demoSalonId = "10000000-0000-4000-8000-000000000013";
+  const demoBranchId = "10000000-0000-4000-8000-000000000014";
   await pool.query(
     "INSERT INTO salons(id,name,status,latitude,longitude,locality,city,pin_code,image_url) VALUES ($1,'PG Salon','active',12.935,77.625,'Koramangala','Bengaluru','560034','https://images.pexels.com/salons/pg.jpg')",
     [salonId],
   );
   await pool.query("INSERT INTO salons(id,name,status) VALUES ($1,'Other Salon','active')", [otherSalonId]);
+  await pool.query(
+    "INSERT INTO salons(id,name,status,latitude,longitude,demo_test_id) VALUES($1,'Demo Salon — Testing Only','active',12.94,77.63,'test:discovery-fixture')",
+    [demoSalonId]
+  );
+  await pool.query(
+    "INSERT INTO salon_branches(id,salon_id,name,latitude,longitude) VALUES($1,$2,'Demo branch',12.94,77.63)",
+    [demoBranchId, demoSalonId]
+  );
   await pool.query(
     "INSERT INTO salon_branches(id,salon_id,name,latitude,longitude,locality,city,pin_code,image_url) VALUES($1,$2,'Branch A',12.936,77.626,'Koramangala','Bengaluru','560034','https://images.pexels.com/branches/branch-a.jpg')",
     [branchId,salonId],
@@ -70,6 +80,24 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
 
   const salonRows = await repositories.salons.find(salonId);
   assert.equal(salonRows.rows[0].name, "PG Salon");
+  const nearbyBranches = await repositories.discovery.list({
+    coordinates: { latitude: 12.935, longitude: 77.625 },
+    radiusKm: 1
+  });
+  assert.ok(nearbyBranches.rows.some((row) => row.branchId === branchId));
+  const tooFarForSmallRadius = await repositories.discovery.list({
+    coordinates: { latitude: 12.935, longitude: 77.625 },
+    radiusKm: 0.01
+  });
+  assert.equal(tooFarForSmallRadius.rows.some((row) => row.branchId === branchId), false);
+  const publicDiscovery = await repositories.discovery.list();
+  assert.equal(publicDiscovery.rows.some((row) => row.salonId === demoSalonId), false);
+  const isolatedDemoDiscovery = await repositories.discovery.list({
+    coordinates: { latitude: 12.935, longitude: 77.625 },
+    radiusKm: 5,
+    includeDemo: true
+  });
+  assert.ok(isolatedDemoDiscovery.rows.some((row) => row.branchId === demoBranchId));
   const serviceRows=await repositories.services.listBySalon(salonId);
   assert.equal(serviceRows.rowCount,2);
   const tenantVisits = await repositories.visits.listBySalon(salonId);
