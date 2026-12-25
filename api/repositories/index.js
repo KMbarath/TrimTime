@@ -417,7 +417,7 @@ export function createRepositories(databaseUrl, options = {}) {
          FROM salons s
          LEFT JOIN salon_branches b ON b.salon_id=s.id
          WHERE s.status='active'
-           AND ($1::boolean OR s.demo_test_id IS NULL)
+           AND ($1::boolean OR to_jsonb(s)->>'demo_test_id' IS NULL)
            ${radiusPredicate}
          ORDER BY ${radiusOrder}s.name,COALESCE(b.name,s.name)`,
         parameters,
