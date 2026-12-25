@@ -5,6 +5,7 @@ const MapView = lazy(() => import("./MapView.jsx"));
 const key = import.meta.env.VITE_GEOAPIFY_KEY;
 const steps = ["Business", "Location", "Review"];
 const addressFields = ["address", "locality", "city", "district", "state", "pinCode", "country"];
+const ownerTermsVersion = "owner-2026-12-25";
 
 async function geocode(path, params, signal) {
   const query = new URLSearchParams({ ...params, apiKey:key, format:"json", limit:"1" });
@@ -35,10 +36,22 @@ export default function SalonWizard({ application, user, submit, busy }) {
   const [note, notify] = useState("");
   const [search, query] = useState("");
   const [locating, locate] = useState(false);
+  const [ownerTermsAgreed, ownerTermsAgree] = useState(false);
+  const [ownerTermsOpen, ownerTermsOpenSheet] = useState(false);
+  const [ownerTermsReachedEnd, ownerTermsReachedEndSet] = useState(false);
   const asked = useRef(Boolean(application)), job = useRef(), heading = useRef();
+  const ownerTermsContentRef = useRef(null);
   function cancel() { job.current?.abort(); locate(false); }
   useEffect(()=>()=>job.current?.abort(),[]);
   useEffect(()=>{ heading.current?.focus(); },[step]);
+  useEffect(() => {
+    if (!ownerTermsOpen) return;
+    const frame = window.requestAnimationFrame(() => {
+      const element = ownerTermsContentRef.current;
+      if (element && element.scrollHeight <= element.clientHeight) ownerTermsReachedEndSet(true);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [ownerTermsOpen]);
   useEffect(() => {
     try { localStorage.setItem(draftKey, JSON.stringify({ ...data, ...pin })); } catch {}
   }, [data, pin]);
@@ -118,7 +131,15 @@ export default function SalonWizard({ application, user, submit, busy }) {
     if(step===0)return move(1);
     if(!valid || !confirmed){notify("Check the address, city and six-digit PIN, then confirm the map point.");return;}
     if(step===1)return move(2);
-    if(!busy)submit({...data,...pin,address:[data.address,data.district,data.state,data.country].filter(Boolean).join(", ")});
+    if(step===2 && !ownerTermsAgreed){notify("Read and accept the Barber Shop Owner Terms & Conditions before submission.");return;}
+    if(!busy)submit({
+      ...data,
+      ...pin,
+      address:[data.address,data.district,data.state,data.country].filter(Boolean).join(", "),
+      ownerTermsAccepted:true,
+      ownerTermsAcceptedAt:new Date().toISOString(),
+      ownerTermsVersion,
+    });
   }
   const map = <Suspense fallback={<p>Loading map…</p>}><MapView locations={[]} center={pin} userLocation={pin}
     selectable={step===1} onPick={point=>pick(point)} className="owner-onboarding-map"/></Suspense>;
@@ -162,16 +183,101 @@ export default function SalonWizard({ application, user, submit, busy }) {
         <h3>Selected location</h3>{map}<p>{full}</p>
         <button type="button" disabled={busy} className="button button-quiet" onClick={()=>move(1)}>Edit Location</button>
         <p>Your salon application will be reviewed by a Super Admin before your owner account is activated.</p>
+        <div className="owner-terms-agreement">
+          <label>
+            <input type="checkbox" checked={ownerTermsAgreed} readOnly aria-label="Owner Terms accepted" />
+            <span>I have read and agree to the Barber Shop Owner Terms &amp; Conditions.</span>
+          </label>
+          <button type="button" onClick={()=>{ownerTermsReachedEndSet(false);ownerTermsOpenSheet(true);}}>Read owner terms</button>
+        </div>
       </>}
       {note && <p role="status">{note}</p>}
       {step>0 && <button type="button" disabled={busy} className="button button-quiet" onClick={()=>move(step-1)}>Back to {steps[step-1]}</button>}
-      <button key={step} type="submit" disabled={busy || (step===1&&!confirmed)} className="button owner-onboarding-submit">
+      <button key={step} type="submit" disabled={busy || (step===1&&!confirmed) || (step===2&&!ownerTermsAgreed)} className="button owner-onboarding-submit">
         {busy?"Submitting…":["Continue to Location","Continue to Review","Submit for verification"][step]}</button>
     </section>
     {prompt && <BottomSheet title="Use your current location?" onClose={()=>ask(false)}>
       <div className="stack-form"><p>If you are currently at your salon, use your device location to automatically find its address.</p>
       <button type="button" className="button" onClick={current}>Use my current location</button>
       <button type="button" className="button button-quiet" onClick={()=>{ask(false);edit(true);}}>Enter location manually</button></div>
+    </BottomSheet>}
+    {ownerTermsOpen && <BottomSheet title="Barber Shop Owner Terms & Conditions" className="owner-terms-sheet" onClose={()=>ownerTermsOpenSheet(false)}>
+      <article className="owner-terms-content" ref={ownerTermsContentRef} onScroll={(event) => {
+        const element = event.currentTarget;
+        if (element.scrollHeight - element.scrollTop - element.clientHeight < 24) ownerTermsReachedEndSet(true);
+      }}>
+        <p><strong>Welcome to TrimTime for Business!</strong></p>
+        <p>TrimTime provides barber shop owners with a digital platform to register businesses, manage services, staff schedules, appointments and bookings.</p>
+        <p>By registering or using TrimTime business services, you agree to the following Terms &amp; Conditions.</p>
+
+        <h3>1. Acceptance of Terms</h3>
+        <p>You confirm that you are authorized to register and manage the barber shop, the submitted information is accurate, and you agree to applicable Indian laws and regulations.</p>
+
+        <h3>2. Shop Registration and Verification</h3>
+        <ul><li>Provide accurate business name, address, contact, location, hours and services.</li><li>TrimTime may request verification information.</li><li>Do not register businesses you do not own or are not authorized to manage.</li><li>TrimTime may reject, suspend or remove misleading or fraudulent listings.</li></ul>
+
+        <h3>3. Shop Profile and Information</h3>
+        <p>Maintain accurate business details, prices, durations, staff, availability, images and promotional content. TrimTime is not responsible for incorrect owner-submitted information.</p>
+
+        <h3>4. Services and Pricing</h3>
+        <ul><li>Display accurate prices and estimated durations.</li><li>Communicate additional charges before service.</li><li>Honor confirmed bookings unless there is a legitimate operational reason.</li><li>Update service changes promptly.</li></ul>
+
+        <h3>5. Staff Management</h3>
+        <p>Add and manage authorized staff, working schedules and access. Obtain staff permission before submitting personal information and remove access promptly when employees leave.</p>
+
+        <h3>6. Appointment and Booking Management</h3>
+        <ul><li>Maintain accurate appointment availability.</li><li>Honor appointments reasonably, update cancellations and rescheduling promptly.</li><li>Coordinate walk-ins with online bookings.</li><li>Do not manipulate availability or mislead customers.</li></ul>
+
+        <h3>7. Walk-in Customers</h3>
+        <p>Record walk-ins accurately, update staff availability and avoid online/walk-in conflicts.</p>
+
+        <h3>8. Subscription Plans and Payments</h3>
+        <p>TrimTime may offer Free, Starter, Growth, Business or other plans. Review plan features and price before purchase. Applicable taxes and billing terms apply. Failure to complete payment may restrict paid features.</p>
+
+        <h3>9. Free Trial and Promotional Offers</h3>
+        <p>Trials, discounts and promotional offers are subject to eligibility and disclosed conditions and must not be misused or transferred.</p>
+
+        <h3>10. Customer Data and Privacy</h3>
+        <ul><li>Use customer data only for legitimate booking and service purposes.</li><li>Keep it confidential and do not sell or misuse it.</li><li>Do not use contact details for unsolicited marketing without consent.</li><li>Report suspected breaches promptly and delete or stop using data when no longer legally or operationally required.</li></ul>
+
+        <h3>11. Business Responsibilities</h3>
+        <p>Owners are responsible for registrations, licences, hygiene, safety, qualified staff, legal service delivery, complaints, records and taxes. TrimTime does not own or directly supervise registered shops.</p>
+
+        <h3>12. Prohibited Activities</h3>
+        <ul><li>Do not register fake businesses or upload misleading information.</li><li>Do not create fake bookings or reviews or manipulate ratings.</li><li>Do not misuse customer information or bypass restrictions.</li><li>Do not conduct unlawful activities or interfere with platform security.</li></ul>
+
+        <h3>13. Reviews and Ratings</h3>
+        <p>Do not manipulate or threaten customers to remove reviews. TrimTime may remove reviews that violate policy or law.</p>
+
+        <h3>14. Account Suspension and Termination</h3>
+        <p>TrimTime may suspend, restrict or terminate accounts for violations, fraud, misuse, unpaid subscriptions after notices, security compromise or illegal activity. Outstanding obligations and retention duties may remain.</p>
+
+        <h3>15. Platform Availability and Maintenance</h3>
+        <p>Availability may be interrupted by maintenance or third-party failures. TrimTime does not guarantee uninterrupted access or a specific number of customer bookings.</p>
+
+        <h3>16. Intellectual Property</h3>
+        <p>TrimTime retains its software, branding and interface rights. Owners retain original business content subject to display rights needed for platform operations. Do not copy or reverse engineer the platform.</p>
+
+        <h3>17. Limitation of Liability</h3>
+        <p>To the extent permitted by law, TrimTime is not liable for cancellations, inaccurate owner information, disputes, employee issues or indirect losses. Mandatory liability cannot be excluded.</p>
+
+        <h3>18. Indemnification</h3>
+        <p>Shop owners are responsible for claims, losses or liabilities arising from unlawful conduct, term breaches, customer-information misuse or failure to fulfill business obligations.</p>
+
+        <h3>19. Changes to Terms</h3>
+        <p>TrimTime may update these terms. Material changes will be communicated and required acceptance will be requested before affected services continue.</p>
+
+        <h3>20. Governing Law and Jurisdiction</h3>
+        <p>These terms are governed by Indian law. Subject to mandatory requirements, disputes are subject to competent courts in Tamil Nadu, India.</p>
+
+        <h3>21. Contact Information</h3>
+        <p>Platform: TrimTime<br />Email: [Insert Official Business Email]<br />Website: [Insert Official Website]<br />Address: [Insert Business Address]</p>
+
+        <p className="owner-terms-confirmation">By selecting “I Agree”, you confirm that you are authorized to register the business and have read and accepted these Barber Shop Owner Terms &amp; Conditions.</p>
+        {ownerTermsReachedEnd && <button type="button" className="owner-terms-agree" onClick={()=>{ownerTermsAgree(true);ownerTermsReachedEndSet(false);ownerTermsOpenSheet(false);}}>
+          <span>I Agree</span><span aria-hidden="true">✓</span>
+        </button>}
+      </article>
     </BottomSheet>}
   </form>;
 }

@@ -1363,6 +1363,64 @@ body:has(.customer-tracker-overlay[open]) { overflow: hidden; }
   font-size: .78rem;
   text-align: center;
 }
+.auth-terms-agreement {
+  display: grid;
+  gap: 5px;
+  margin: 14px 0 2px;
+  color: #68647b;
+  font-size: .78rem;
+  line-height: 1.4;
+}
+.auth-terms-agreement label {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  cursor: default;
+}
+.auth-terms-agreement input {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  margin-top: 1px;
+  accent-color: #7425d8;
+}
+.auth-terms-agreement input:disabled { opacity: 1; }
+.auth-terms-agreement button {
+  justify-self: start;
+  min-height: 44px;
+  border: 0;
+  background: transparent;
+  color: #7425d8;
+  font: inherit;
+  font-size: .78rem;
+  font-weight: 850;
+  text-decoration: underline;
+}
+.customer-terms-sheet {
+  max-height: 82dvh;
+  border-radius: 28px 28px 0 0;
+}
+.customer-terms-content {
+  max-height: calc(82dvh - 86px);
+  overflow-y: auto;
+  padding: 4px 20px max(16px, env(safe-area-inset-bottom));
+  color: #4f4c61;
+  font-size: .78rem;
+  line-height: 1.55;
+}
+.customer-terms-content h3 {
+  margin: 16px 0 5px;
+  color: #1b1b3a;
+  font-size: .88rem;
+}
+.customer-terms-content ul { margin: 5px 0 0; padding-left: 18px; }
+.customer-terms-confirmation { margin-top: 16px; color: #1b1b3a; font-weight: 800; }
+.customer-terms-agree {
+  display: flex;
+  width: 100%;
+  justify-content: space-between;
+  margin-top: 10px;
+}
 .auth-card h2 { margin-bottom: 7px; font-size: 1.6rem; }
 .auth-card > .muted { margin-bottom: 24px; font-size: .82rem; }
 .form-divider { display: flex; align-items: center; gap: 10px; margin: 17px 0; color: #9aa59f; font-size: .68rem; text-transform: uppercase; }
@@ -3529,6 +3587,16 @@ button.profile-setting-row:active { transform: scale(.99); }
   .owner-onboarding-form .field input,
   .owner-onboarding-form .field select { min-height: 48px; border: 1px solid #e1deea; border-radius: 17px; background: #fff; box-shadow: 0 7px 18px rgba(27,27,58,.06); }
   .owner-onboarding-location-link { display: block; margin: -3px auto 16px; border: 0; background: transparent; color: #7425d8; font-weight: 850; }
+  .owner-terms-agreement { display: grid; gap: 5px; margin: 12px 0; color: #68647b; font-size: .78rem; line-height: 1.4; }
+  .owner-terms-agreement label { display: flex; align-items: flex-start; gap: 9px; }
+  .owner-terms-agreement input { width: 18px; height: 18px; flex: 0 0 auto; accent-color: #7425d8; }
+  .owner-terms-agreement button { justify-self: start; min-height: 44px; border: 0; background: transparent; color: #7425d8; font: inherit; font-size: .78rem; font-weight: 850; text-decoration: underline; }
+  .owner-terms-sheet { max-height: 82dvh; border-radius: 28px 28px 0 0; }
+  .owner-terms-content { max-height: calc(82dvh - 86px); overflow-y: auto; padding: 4px 20px max(16px, env(safe-area-inset-bottom)); color: #4f4c61; font-size: .78rem; line-height: 1.55; }
+  .owner-terms-content h3 { margin: 16px 0 5px; color: #1b1b3a; font-size: .88rem; }
+  .owner-terms-content ul { margin: 5px 0 0; padding-left: 18px; }
+  .owner-terms-confirmation { margin-top: 16px; color: #1b1b3a; font-weight: 800; }
+  .owner-terms-agree { display: flex; width: 100%; min-height: 54px; align-items: center; justify-content: space-between; margin-top: 10px; border: 0; border-radius: 999px; background: #ffdd00; color: #1b1b3a; padding: 0 18px; font: inherit; font-weight: 900; }
   .owner-onboarding-status-note { margin: 2px 0 0; padding: 13px 14px; border-radius: 17px; background: #fff4bf; color: #1b1b3a; font-size: .78rem; line-height: 1.4; }
   .owner-onboarding-draft-button { position: fixed; z-index: 101; right: 24px; bottom: calc(78px + env(safe-area-inset-bottom)); display: block; margin: 0; border: 0; background: transparent; color: #7425d8; font-size: .78rem; font-weight: 850; }
   .owner-onboarding-submit { position: fixed; z-index: 100; right: 24px; bottom: calc(18px + env(safe-area-inset-bottom)); left: 24px; width: auto; min-height: 54px; }

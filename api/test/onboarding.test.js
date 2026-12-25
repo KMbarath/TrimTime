@@ -66,7 +66,13 @@ test("owner application is customer-submitted and only super-admin approval crea
     latitude: 12.97,
     longitude: 77.59,
     photoUrls: ["https://example.test/salon.jpg"],
+    ownerTermsAccepted: true,
+    ownerTermsAcceptedAt: "2026-12-25T17:24:00.000Z",
+    ownerTermsVersion: "owner-2026-12-25",
   };
+  const missingOwnerTerms = await api("POST", "/api/onboarding/applications",
+    { ...application, ownerTermsAccepted: false }, customer.body.token);
+  assert.equal(missingOwnerTerms.status, 400);
   const missingBusinessPhone = await api("POST", "/api/onboarding/applications",
     { ...application, businessPhone: "" }, customer.body.token);
   assert.equal(missingBusinessPhone.status, 400);

@@ -2,6 +2,7 @@ import { openWidget } from "../widget.js";
 import React, { useEffect, useRef, useState } from "react";
 import { request, startSession } from "../api.js";
 import { Feedback } from "./ui.jsx";
+import BottomSheet from "./BottomSheet.jsx";
 
 export default function SignIn({ onSignedIn, onMobileVerified }) {
   const [mode, setMode] = useState("signin");
@@ -27,6 +28,10 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
   const [busy, setBusy] = useState(false);
   const [sending, setSending] = useState(false);
   const [resendSeconds, setResendSeconds] = useState(0);
+  const [customerTermsAgreed, setCustomerTermsAgreed] = useState(false);
+  const [customerTermsOpen, setCustomerTermsOpen] = useState(false);
+  const [customerTermsReachedEnd, setCustomerTermsReachedEnd] = useState(false);
+  const customerTermsContentRef = useRef(null);
   const locale = (() => {
     try { return localStorage.getItem("trimtime.locale") === "ta" ? "ta" : "en"; }
     catch { return "en"; }
@@ -35,6 +40,15 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
   const widget = useRef(null);
   const sdkSession = useRef(null);
   useEffect(() => () => sdkSession.current?.close(), []);
+  useEffect(() => {
+    if (!customerTermsOpen) return;
+    setCustomerTermsReachedEnd(false);
+    const frame = window.requestAnimationFrame(() => {
+      const element = customerTermsContentRef.current;
+      if (element && element.scrollHeight <= element.clientHeight) setCustomerTermsReachedEnd(true);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [customerTermsOpen]);
 
   const lastRequest = useRef(null);
   const identifier = byEmail ? loginEmail.trim().toLowerCase() : "+91" + phone;
@@ -80,12 +94,19 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
     setError("");
     setDevelopmentCode("");
     setResendSeconds(0);
+    setCustomerTermsAgreed(false);
+    setCustomerTermsOpen(false);
+    setCustomerTermsReachedEnd(false);
     lastRequest.current = null;
   }
 
   async function requestCode(event) {
     event?.preventDefault();
     if (submitting.current || resendSeconds || !validPhone) return;
+    if (mode === "signup" && !customerTermsAgreed) {
+      setError("Please read and accept the Customer Terms & Conditions to create your account.");
+      return;
+    }
     submitting.current = true;
     const number = identifier;
     if (lastRequest.current?.phone !== number) {
@@ -151,7 +172,14 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
         : { ...widget.current, code: code.trim() };
       const result = await request(linking ? "/api/auth/verify-mobile" : "/api/auth/verify-otp", {
         method: "POST",
-        body: JSON.stringify({ ...(byEmail ? { identifier } : { phone: identifier }), ...proof, mode, displayName: name.trim() })
+        body: JSON.stringify({
+          ...(byEmail ? { identifier } : { phone: identifier }),
+          ...proof,
+          mode,
+          displayName: name.trim(),
+          termsAccepted: mode === "signup" ? customerTermsAgreed : undefined,
+          termsAcceptedAt: mode === "signup" ? new Date().toISOString() : undefined,
+        })
       });
       if (linking) {
         onMobileVerified(result.phone);
@@ -288,7 +316,16 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
               </label>
             )}
             {!byEmail && phone.length >= 10 && !validPhone && <span role="alert">Enter a valid 10-digit Indian mobile number.</span>}
-            <button type="submit" className="auth-primary-button" disabled={busy || resendSeconds > 0 || !validPhone || (mode === "signup" && !name.trim())}>
+            {mode === "signup" && (
+              <div className="auth-terms-agreement">
+                <label>
+                  <input type="checkbox" checked={customerTermsAgreed} disabled aria-label="Customer Terms accepted" />
+                  <span>I have read and agree to the Customer Terms &amp; Conditions.</span>
+                </label>
+                <button type="button" onClick={() => { setCustomerTermsReachedEnd(false); setCustomerTermsOpen(true); }}>Read full terms</button>
+              </div>
+            )}
+            <button type="submit" className="auth-primary-button" disabled={busy || resendSeconds > 0 || !validPhone || (mode === "signup" && (!name.trim() || !customerTermsAgreed))}>
               <span className="auth-button-label">
                 {busy ? "Sending code…" : resendSeconds ? `Retry in ${resendSeconds}s` : mode === "signup" ? "Create account" : "Continue"}
               </span>
@@ -377,6 +414,68 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
               ? "தொடர்வதன் மூலம் விதிமுறைகள் மற்றும் தனியுரிமைக் கொள்கையை ஏற்கிறீர்கள்."
               : "By continuing, you agree to our Terms of Service and Privacy Policy."}
         </p>
+        {customerTermsOpen && (
+          <BottomSheet title="TrimTime Customer Terms & Conditions" className="customer-terms-sheet" onClose={() => setCustomerTermsOpen(false)}>
+            <article className="customer-terms-content" ref={customerTermsContentRef} onScroll={(event) => {
+              const element = event.currentTarget;
+              if (element.scrollHeight - element.scrollTop - element.clientHeight < 24) setCustomerTermsReachedEnd(true);
+            }}>
+              <p><strong>Welcome to TrimTime!</strong></p>
+              <p>TrimTime is an online platform that allows customers to discover nearby barber shops, explore services, check availability, book appointments and manage bookings.</p>
+              <p>By creating an account or using TrimTime, you agree to the following Terms &amp; Conditions.</p>
+
+              <h3>1. Acceptance of Terms</h3>
+              <p>By registering or using TrimTime, you confirm that you have read and understood these terms, agree to comply with applicable policies, are legally capable of entering an agreement, and will provide accurate information.</p>
+
+              <h3>2. Account Registration</h3>
+              <ul><li>Provide accurate registration information.</li><li>Protect login credentials and report suspected unauthorized access.</li><li>Do not create accounts using another person's identity without authorization.</li><li>TrimTime may suspend misuse or false-account activity.</li></ul>
+
+              <h3>3. Booking Appointments</h3>
+              <p>Availability depends on schedules supplied by registered barber shops. Confirmation is displayed or communicated through TrimTime. Review service, price, barber and appointment details before confirming.</p>
+
+              <h3>4. Cancellation and Rescheduling</h3>
+              <p>Cancellation and rescheduling follow the applicable shop policy. Repeated no-shows or misuse may lead to booking restrictions. Refund eligibility depends on the disclosed payment and cancellation policy.</p>
+
+              <h3>5. Payments and Refunds</h3>
+              <p>Pay at the shop or through supported online methods. Advance payments and deposits must be disclosed before payment. Refund processing time depends on providers and banks.</p>
+
+              <h3>6. Barber Shop Services</h3>
+              <p>Registered shops independently provide services. TrimTime connects customers and shops but does not guarantee service quality or outcomes.</p>
+
+              <h3>7. Customer Responsibilities</h3>
+              <ul><li>Do not provide false information or make fraudulent bookings.</li><li>Do not misuse offers, threaten staff or customers, access another account, damage systems or use the platform unlawfully.</li></ul>
+
+              <h3>8. Location Services</h3>
+              <p>Location permission helps identify nearby shops and directions. You may disable it and search manually.</p>
+
+              <h3>9. Notifications and Communication</h3>
+              <p>TrimTime may send confirmations, reminders, cancellations and account notices. Promotional messages follow applicable consent and preference settings.</p>
+
+              <h3>10. Account Suspension and Termination</h3>
+              <p>TrimTime may suspend or terminate an account for violations, fraud, abuse, unlawful use or security threats. Account deletion requests may be submitted through settings or support.</p>
+
+              <h3>11. Limitation of Liability</h3>
+              <p>To the extent permitted by law, TrimTime is not responsible for service disputes, shop cancellations, service quality, inaccurate shop information or technical interruptions. Mandatory liability cannot be excluded.</p>
+
+              <h3>12. Privacy and Personal Information</h3>
+              <p>Customer information is handled according to the TrimTime Privacy Policy and applicable Indian data protection laws.</p>
+
+              <h3>13. Changes to These Terms</h3>
+              <p>TrimTime may update these terms and communicate important changes through the app or registered channels. Continued use is subject to applicable law and required acceptance.</p>
+
+              <h3>14. Governing Law and Jurisdiction</h3>
+              <p>These terms are governed by Indian law. Subject to mandatory consumer and jurisdictional requirements, disputes are subject to competent courts in Tamil Nadu, India.</p>
+
+              <h3>15. Contact Information</h3>
+              <p>Platform: TrimTime. Questions or complaints may be sent through TrimTime support.</p>
+
+              <p className="customer-terms-confirmation">By selecting “I Agree”, you confirm that you have read and accepted these Customer Terms &amp; Conditions.</p>
+              {customerTermsReachedEnd && <button type="button" className="auth-primary-button customer-terms-agree" onClick={() => { setCustomerTermsAgreed(true); setCustomerTermsReachedEnd(false); setCustomerTermsOpen(false); }}>
+                <span>I Agree</span><span aria-hidden="true">✓</span>
+              </button>}
+            </article>
+          </BottomSheet>
+        )}
       </section>
     </main>
   );

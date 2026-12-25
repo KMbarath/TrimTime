@@ -290,6 +290,15 @@ function normalizeOwnerApplication(input) {
     assert(["https:"].includes(url.protocol), "Photo URLs must use HTTPS", 400);
     return url.href;
   });
+  assert(input.ownerTermsAccepted === true,
+    "Accept the Barber Shop Owner Terms & Conditions to submit an application", 400);
+  const ownerTermsAcceptedAt = typeof input.ownerTermsAcceptedAt === "string"
+    ? input.ownerTermsAcceptedAt
+    : new Date().toISOString();
+  const ownerTermsVersion = typeof input.ownerTermsVersion === "string"
+    && input.ownerTermsVersion.trim()
+    ? input.ownerTermsVersion.trim()
+    : "owner-2026-12-25";
   return {
     salonName,
     category,
@@ -303,6 +312,9 @@ function normalizeOwnerApplication(input) {
     latitude: coordinates.latitude,
     longitude: coordinates.longitude,
     photoUrls: safePhotoUrls,
+    ownerTermsAccepted: true,
+    ownerTermsAcceptedAt,
+    ownerTermsVersion,
   };
 }
 
@@ -1073,22 +1085,25 @@ app.post("/api/onboarding/applications", get(async (req, res) => {
              salon_name=$2,category=$3,address=$4,locality=$5,city=$6,pin_code=$7,
              business_phone=$8,business_email=$9,contact_name=$10,latitude=$11,longitude=$12,
              photo_urls=$13,status='pending',review_notes=NULL,reviewed_by=NULL,reviewed_at=NULL,
-             salon_id=NULL,updated_at=now()
+             salon_id=NULL,owner_terms_accepted_at=$14,owner_terms_version=$15,updated_at=now()
            WHERE id=$1 RETURNING *`,
           [existing.rows[0].id, application.salonName, application.category, application.address,
             application.locality, application.city, application.pinCode, application.businessPhone,
             application.businessEmail, application.contactName, application.latitude,
-            application.longitude, JSON.stringify(application.photoUrls)],
+            application.longitude, JSON.stringify(application.photoUrls),
+            application.ownerTermsAcceptedAt, application.ownerTermsVersion],
         )
         : await client.query(
           `INSERT INTO owner_applications(
              id,applicant_user_id,salon_name,category,address,locality,city,pin_code,
              business_phone,business_email,contact_name,latitude,longitude,photo_urls,status,created_at
-           ) VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'pending',now()) RETURNING *`,
+             ,owner_terms_accepted_at,owner_terms_version
+           ) VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'pending',now(),$14,$15) RETURNING *`,
           [req.auth.id, application.salonName, application.category, application.address,
             application.locality, application.city, application.pinCode, application.businessPhone,
             application.businessEmail, application.contactName, application.latitude,
-            application.longitude, JSON.stringify(application.photoUrls)],
+            application.longitude, JSON.stringify(application.photoUrls),
+            application.ownerTermsAcceptedAt, application.ownerTermsVersion],
         );
       await client.query(
         "INSERT INTO audit_logs(id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,'owner_application_submitted','owner_application',$2,'{}')",

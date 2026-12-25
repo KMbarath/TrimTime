@@ -41,6 +41,26 @@ test("Indian formats share one identifier, malformed and overseas numbers fail",
   }
 });
 
+test("customer signup requires Customer Terms acceptance", async () => {
+  const { auth } = fixture();
+  await assert.rejects(
+    auth.verifyOtp(number(88), "123456", {
+      mode: "signup",
+      displayName: "Terms Customer",
+      termsAccepted: false,
+    }),
+    status(400),
+  );
+  await assert.rejects(
+    auth.verifyOtp(number(88), "123456", {
+      mode: "signup",
+      displayName: "Terms Customer",
+      termsAccepted: true,
+    }),
+    status(401),
+  );
+});
+
 test("MSG91 fails closed for ambiguous sends, provider errors, redirects and timeouts", async () => {
   for (const response of [
     () => Response.json({ type: "error", message: "private" }),

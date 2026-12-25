@@ -300,6 +300,9 @@ export function createAuthService({
     const { phone, email } = challengeIdentity(rawPhone, actor);
     const name = registration.mode === "signup" && typeof registration.displayName === "string" ? registration.displayName.trim() : null;
     if (registration.mode === "signup" && (!name || name.length > 80)) throw new AuthError("Enter your full name.", 400);
+    if (registration.mode === "signup" && registration.termsAccepted !== true) {
+      throw new AuthError("Accept the Customer Terms & Conditions to create an account.", 400);
+    }
     const code = typeof rawCode === "string" || typeof rawCode === "number" ? String(rawCode) : "";
     const intent = purpose(registration.mode, actor);
     let proof, proofExpires;
@@ -413,7 +416,23 @@ export function createAuthService({
               if (!created) result = await client.query("SELECT * FROM users WHERE phone=$1", [phone]);
               else {
                 await client.query("INSERT INTO customer_profiles(user_id,phone) VALUES($1,$2)", [result.rows[0].id, phone]);
-                if (name) await client.query("INSERT INTO user_profiles(user_id,display_name) VALUES($1,$2)", [result.rows[0].id, name]);
+                if (name) {
+                  await client.query(
+                    "INSERT INTO user_profiles(user_id,display_name,metadata) VALUES($1,$2,$3)",
+                    [result.rows[0].id, name, JSON.stringify({
+                      termsAcceptedAt: registration.termsAcceptedAt || null,
+                      termsVersion: "customer-2026-12-25",
+                    })],
+                  );
+                } else if (registration.mode === "signup") {
+                  await client.query(
+                    "INSERT INTO user_profiles(user_id,metadata) VALUES($1,$2)",
+                    [result.rows[0].id, JSON.stringify({
+                      termsAcceptedAt: registration.termsAcceptedAt || null,
+                      termsVersion: "customer-2026-12-25",
+                    })],
+                  );
+                }
               }
             }
             const user = result.rows[0];
@@ -462,7 +481,27 @@ export function createAuthService({
         if (!user && registration.mode !== "signin") {
           user = { id: uuid(), phone, role: "customer", status: "active", createdAt: new Date().toISOString() };
           data.users.push(user);
-          if (name) (data.userProfiles ||= []).push({ userId: user.id, displayName: name });
+          if (name) {
+            (data.userProfiles ||= []).push({
+              userId: user.id,
+              displayName: name,
+              locale: "en",
+              metadata: {
+                termsAcceptedAt: registration.termsAcceptedAt || null,
+                termsVersion: "customer-2026-12-25",
+              },
+            });
+          } else if (registration.mode === "signup") {
+            (data.userProfiles ||= []).push({
+              userId: user.id,
+              displayName: null,
+              locale: "en",
+              metadata: {
+                termsAcceptedAt: registration.termsAcceptedAt || null,
+                termsVersion: "customer-2026-12-25",
+              },
+            });
+          }
         }
         if (!user) outcome = { error: new AuthError("Number verified. Please sign up first.", 409) };
         else if (matches.length > 1) outcome = { error: new AuthError("Please contact support to verify your account.", 409) };
