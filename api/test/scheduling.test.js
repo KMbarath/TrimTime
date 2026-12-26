@@ -66,7 +66,7 @@ test("01 empty database health", async () => {
 
 test("setup salon, services and barbers", async () => {
   const salon = await api("POST", "/api/salons", {
-    id: "SALON", name: "Test Salon", latitude: 12.935, longitude: 77.625,
+    id: "SALON", name: "Test Salon", status:"active", latitude: 12.935, longitude: 77.625,
     locality: "Koramangala", city: "Bengaluru", pinCode: "560034"
   });
   assert.equal(salon.status, 201);
@@ -639,10 +639,19 @@ test("21 simultaneous queue status updates are serialized", async () => {
   const visit = await api("POST", "/api/engine/visits", { customer: "Q", salonId: "SALON", channel: "walk_in", serviceId: "CUT" });
   const results = await Promise.all(["completed", "cancelled", "paused"].map((status) =>
     api("PATCH", `/api/engine/visits/${visit.body.id}/status`, { status }, staff)));
-  assert.ok(results.every((result) => result.status === 200));
+  assert.deepEqual(results.map(r=>r.status).sort(),[200,409,409]);
   const data = JSON.parse(await fs.readFile(dataFile, "utf8"));
   const saved = data.visits.find((item) => item.id === visit.body.id);
-  assert.ok(["completed", "cancelled", "paused"].includes(saved.status));
+  assert.ok(["completed", "cancelled"].includes(saved.status));
+});
+
+test("arrival and terminal status cannot regress",async()=>{
+  const {body}=await api("POST","/api/engine/visits",{customer:"Counter",salonId:"SALON",channel:"walk_in",serviceId:"CUT"});
+  const path="/api/engine/visits/"+body.id;
+  assert.equal((await api("POST",path+"/on-the-way",{},staff)).status,409);
+  assert.equal((await api("PATCH",path+"/status",{status:"cancelled"},staff)).status,200);
+  assert.equal((await api("PATCH",path+"/status",{status:"checked_in"},staff)).status,409);
+  assert.equal((await api("POST",path+"/services",{serviceIds:["CUT"]},staff)).status,409);
 });
 
 test("22 concurrent booking window requests do not overbook the same barber", async () => {
@@ -675,4 +684,24 @@ test("24 late appointment arrival respects configured grace and late thresholds"
 test("25 waiting estimates are recalculated from active visits and barber capacity", async () => {
   const queue = await api("GET", "/api/engine/salons/SALON/queue", undefined, staff);
   assert.ok(queue.body.every((visit) => Number.isFinite(visit.estimatedWaitMinutes)));
+});
+
+test("public database limits ignore spoofed forwarding headers and exclude health",async t=>{
+  const previous=process.env.PUBLIC_READS_PER_MINUTE;
+  process.env.PUBLIC_READS_PER_MINUTE="2";
+  try {
+    const {app:limited}=await import("../server.js?public-budget");
+    const listener=limited.listen(0,"127.0.0.1");
+    await new Promise(resolve=>listener.once("listening",resolve));
+    t.after(()=>listener.close());
+    const call=(path,ip)=>fetch("http://127.0.0.1:"+listener.address().port+"/api/"+path,
+      {headers:{"x-forwarded-for":ip,"cf-connecting-ip":ip}});
+    assert.equal((await call("salons","192.0.2.1")).status,200);
+    assert.equal((await call("services","192.0.2.2")).status,200);
+    assert.equal((await call("discovery","192.0.2.3")).status,429);
+    assert.equal((await call("health","192.0.2.4")).status,200);
+  } finally {
+    if(previous===undefined) delete process.env.PUBLIC_READS_PER_MINUTE;
+    else process.env.PUBLIC_READS_PER_MINUTE=previous;
+  }
 });

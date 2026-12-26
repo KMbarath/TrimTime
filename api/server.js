@@ -1,3 +1,4 @@
+import {validateTransition,validateAssignment} from "./scheduling.js";
 import express from "express";
 import { isIP } from "node:net";
 import cors from "cors";
@@ -440,6 +441,22 @@ app.use("/api/auth", (req, res, next) => {
   next();
 });
 
+// Only trust explicitly configured ingress networks, never arbitrary forwarded headers.
+if (process.env.PUBLIC_PROXY_CIDRS) app.set("trust proxy",process.env.PUBLIC_PROXY_CIDRS.split(",").map(x=>x.trim()));
+function publicBudget(limit=Number(process.env.PUBLIC_READS_PER_MINUTE ?? 240)) {
+  if (!Number.isSafeInteger(limit) || limit<1) throw Error("Invalid PUBLIC_READS_PER_MINUTE");
+  const counts=new Map();
+  let reset=Date.now()+60000;
+  return ip=>{
+    if(Date.now()>=reset){counts.clear();reset=Date.now()+60000;}
+    if(!counts.has(ip) && counts.size>=50000)return false;
+    const count=(counts.get(ip)||0)+1;
+    counts.set(ip,count);
+    return count<=limit;
+  };
+}
+const publicReads=publicBudget();
+
 function isPublicRequest(req) {
   const routePath = req.originalUrl.split("?")[0];
   if (req.method === "GET" && /^\/api\/photos\/[a-f0-9-]{36}$/i.test(routePath)) return true;
@@ -460,7 +477,12 @@ app.use("/api", async (req, res, next) => {
       req.headers["x-forwarded-for"] || (req.method !== "GET" && !allowedOrigins.includes(req.get("origin"))))) {
     return res.sendStatus(403);
   }
-  if (isPublicRequest(req)) return next();
+  if (isPublicRequest(req)) {
+    if ((req.method==="GET" && req.path!=="/health") || req.path==="/public/branch-preview") {
+      if (!publicReads(req.ip)) return res.set("Retry-After","60").status(429).json({error:"Too many requests. Try again shortly."});
+    }
+    if (!["/salons","/services","/barbers"].includes(req.path) || !req.get("authorization")) return next();
+  }
   const authorization = req.get("authorization") || "";
   const match = /^Bearer ([A-Za-z0-9._~-]+)$/.exec(authorization);
   if (!match) return res.status(401).json({ error: "Authentication required" });
@@ -1517,7 +1539,21 @@ app.post("/api/payments", get(async (_req, res) => {
 
 if (!postgresMode) {
   for (const collection of ["salons", "services", "barbers"]) {
-    app.get(`/api/${collection}`, get(async (_req, res) => res.json((await readData())[collection].map((item) => publicRecord(collection, item)))));
+    app.get(`/api/${collection}`, get(async (req,res)=>{
+      const data=await readData();
+      const visible=data[collection].filter(item=>{
+        const id=collection==="salons"?item.id:item.salonId;
+        if(req.query.salonId && id!==req.query.salonId)return false;
+        const salon=data.salons.find(s=>s.id===id);
+        const branch=item.branchId && data.branches?.find(b=>b.id===item.branchId && b.salonId===id);
+        if(!salon || (item.branchId && !branch))return false;
+        return req.auth?.role==="super_admin" || !!req.auth && data.salonMembers?.some(m=>m.userId===req.auth?.id && m.salonId===id &&
+          ["owner","staff"].includes(m.role) && (!m.branchId || m.branchId===item.branchId)) ||
+          (salon.status==="active" && (includeDemoSalons || !salon.demoTestId) && item.active!==false &&
+            (!branch || (branch.active!==false && (!branch.status || branch.status==="active"))));
+      });
+      res.set("Cache-Control","private, no-store").json(visible.map(item=>publicRecord(collection,item)));
+    }));
   }
   for (const collection of ["visits", "appointments", "notifications", "payments", "subscriptions", "reviews", "complaints", "auditLogs"]) {
     app.get(`/api/${collection}`, get(async (req, res) => res.json(await listJsonResource(req, collection))));
@@ -1527,7 +1563,8 @@ if (!postgresMode) {
     const ownerId = req.auth.role === "owner" ? req.auth.id : req.body.ownerId;
     const coordinates = validateCoordinates(req.body.latitude, req.body.longitude);
     const data = await readData();
-    const item = { id: id(), createdAt: now(), ...req.body, ...(coordinates || {}), ownerId };
+    const item = { id: id(), createdAt: now(), ...req.body, ...(coordinates || {}), ownerId,
+      status: req.auth.role==="owner" ? "pending" : req.body.status || "active" };
     data.salons.push(item);
     if (ownerId && req.auth.role === "owner") {
       data.salonMembers.push({ salonId: item.id, userId: ownerId, role: "owner" });
@@ -1590,7 +1627,24 @@ if (!postgresMode) {
     }));
   }
 } else {
-  app.get("/api/salons", get(async (_req,res) => res.json(apiRows((await pgRepositories.salons.list()).rows).map((row)=>publicRecord("salons",row)))));
+  for (const collection of ["salons","services","barbers"]) {
+    const salon=collection==="salons";
+    const columns=collection==="barbers"?"r.id,r.salon_id,r.branch_id,r.name,r.active,r.created_at,r.updated_at":"r.*";
+    const source=salon?"salons r JOIN salons s ON s.id=r.id":
+      `${collection} r JOIN salons s ON s.id=r.salon_id LEFT JOIN salon_branches b ON b.id=r.branch_id AND b.salon_id=s.id`;
+    app.get("/api/"+collection,get(async(req,res)=>{
+      const result=await pgRepositories.pool.query(
+        `SELECT ${columns} FROM ${source}
+         WHERE ($1::text IS NULL OR s.id::text=$1)
+         ${salon?"":"AND (r.branch_id IS NULL OR b.id IS NOT NULL)"}
+         AND (($2::boolean OR EXISTS (SELECT 1 FROM salon_members m WHERE m.salon_id=s.id AND m.user_id=$3
+                AND m.role IN ('owner','staff') ${salon?"":"AND (m.branch_id IS NULL OR m.branch_id=r.branch_id)"}))
+            OR (s.status='active' AND ($4 OR to_jsonb(s)->>'demo_test_id' IS NULL)
+                ${salon?"":"AND r.active AND COALESCE(to_jsonb(b)->>'status','active')='active' AND COALESCE(to_jsonb(b)->>'active','true')='true'"}))
+         ORDER BY r.name`,[req.query.salonId||null,req.auth?.role==="super_admin",req.auth?.id||null,!!includeDemoSalons]);
+      res.set("Cache-Control","private, no-store").json(apiRows(result.rows).map(row=>publicRecord(collection,row)));
+    }));
+  }
   app.post("/api/salons", get(async (req,res) => {
     assert(["owner", "super_admin"].includes(req.auth.role), "Forbidden", 403);
     const coordinates = validateCoordinates(req.body.latitude, req.body.longitude);
@@ -1602,7 +1656,7 @@ if (!postgresMode) {
         `INSERT INTO salons(id,name,address,timezone,status,latitude,longitude,locality,city,pin_code,created_at)
          VALUES(COALESCE(NULLIF($1,'')::uuid,gen_random_uuid()),$2,$3,$4,$5,$6,$7,$8,$9,$10,COALESCE($11,now())) RETURNING *`,
         [req.body.id || "", req.body.name, req.body.address || null, req.body.timezone || "Asia/Kolkata",
-          req.body.status || "pending", coordinates?.latitude ?? null, coordinates?.longitude ?? null,
+          req.auth.role==="owner" ? "pending" : req.body.status || "pending", coordinates?.latitude ?? null, coordinates?.longitude ?? null,
           req.body.locality || null, req.body.city || null, req.body.pinCode || null, req.body.createdAt || null],
       );
       if (req.auth.role === "owner") {
@@ -1619,7 +1673,6 @@ if (!postgresMode) {
     if (!result.rowCount) return res.status(409).json({error:"Duplicate salon"});
     res.status(201).json(apiRow(result.rows[0]));
   }));
-  app.get("/api/services", get(async (req,res) => res.json(apiRows(req.query.salonId ? (await pgRepositories.services.listBySalon(req.query.salonId)).rows : (await pgRepositories.pool.query("SELECT * FROM services ORDER BY name")).rows))));
   app.post("/api/services", get(async (req,res) => {
     await authorizeSalon(req, req.body.salonId, ["owner", "staff"], req.body.branchId || null);
     const result=await pgRepositories.services.create(req.body);
@@ -1633,12 +1686,6 @@ if (!postgresMode) {
     await authorizeSalon(req,found.rows[0].salon_id,["owner","staff"],found.rows[0].branch_id||null);
     const updated=await pgRepositories.services.update(req.params.id,normalizeServiceUpdate(req.body),req.auth.id);
     res.json(apiRow(updated.rows[0]));
-  }));
-  app.get("/api/barbers", get(async (req,res) => {
-    const result=req.query.salonId
-      ? await pgRepositories.pool.query("SELECT id,salon_id,branch_id,name,active,created_at,updated_at FROM barbers WHERE salon_id=$1 ORDER BY name",[req.query.salonId])
-      : await pgRepositories.pool.query("SELECT id,salon_id,branch_id,name,active,created_at,updated_at FROM barbers ORDER BY name");
-    res.json(apiRows(result.rows));
   }));
   app.post("/api/barbers", get(async (req,res) => {
     await authorizeSalon(req, req.body.salonId, ["owner", "staff"], req.body.branchId || null);
@@ -1843,7 +1890,9 @@ app.patch("/api/visits/:id/status", get(async (req, res) => {
     const currentData=await readData();
     const current=currentData.visits.find((item)=>item.id===req.params.id);
     assert(current,"Visit not found",404);
+    validateTransition(current,req.body.status);
     current.status=req.body.status;
+    if (current.status==="serving") current.startedAt ||= now();
     if (req.body.status==="checked_in") {
       current.physicalCheckedIn=true;
       current.checkedInAt=now();
@@ -1982,10 +2031,12 @@ app.patch("/api/appointments/:id/status", get(async (req, res) => {
     const currentData=await readData();
     const current=currentData.appointments.find((item)=>item.id===req.params.id);
     assert(current,"Appointment not found",404);
+    assert(!TERMINAL_VISIT_STATUSES.includes(current.status),"Appointment is terminal",409);
     current.status=req.body.status;
     current.updatedAt=now();
     if (["cancelled","no_show","completed"].includes(req.body.status)) {
       for (const visit of (currentData.visits||[]).filter((item)=>item.appointmentId===current.id)) {
+        assert(!TERMINAL_VISIT_STATUSES.includes(visit.status),"Visit is terminal",409);
         visit.status=req.body.status;
         visit.updatedAt=now();
       }
@@ -2239,7 +2290,7 @@ if (postgresMode) {
     const visit=await pgRepositories.visits.find(req.params.id);
     if (!visit.rowCount) return res.status(404).json({error:"Visit not found"});
     await authorizeSalon(req,visit.rows[0].salon_id,["owner","staff"]);
-    res.json(apiRow(await pgScheduling.assignBarber(req.params.id,req.body.barberId,req.auth.id,req.body.at)));
+    res.json(apiRow(await pgScheduling.assignBarber(req.params.id,req.body.barberId,req.auth.id,developmentEnvironment ? req.body.at : null)));
   }));
   app.post("/api/engine/visits/:id/on-the-way", get(async (req,res) => {
     const visit=await pgRepositories.visits.find(req.params.id);
@@ -2475,6 +2526,7 @@ app.post("/api/engine/visits", get(async (req, res) => {
       assert(barber, "Invalid barber", 400);
       assert(!barber.branchId||!visit.branchId||barber.branchId===visit.branchId,"Barber is assigned to another branch",409);
       visit.branchId=visit.branchId||barber.branchId||null;
+      assert(barber.active !== false && (!barber.branchId || barber.branchId===visit.branchId),"Barber unavailable",409);
       assert(visit.serviceIds.every((serviceId) => hasSkill(barber, serviceId)), "Barber lacks requested skill", 409);
     }
     data.visits.push(visit);
@@ -2491,7 +2543,7 @@ app.post("/api/engine/visits/:id/on-the-way", get(async (req, res) => {
     const visit = data.visits.find((item) => item.id === req.params.id);
     assert(visit, "Visit not found", 404);
     await authorizeVisit(req, visit, { customerActions: true, barberRoles: ["owner", "staff"] });
-    assert(["requested", "checked_in"].includes(visit.status), "Invalid lifecycle transition", 409);
+    validateTransition(visit,"on_the_way");
     visit.status = "on_the_way";
     visit.physicalCheckedIn = false;
     visit.updatedAt = now();
@@ -2509,6 +2561,7 @@ app.post("/api/engine/visits/:id/check-in", get(async (req, res) => {
     assert(visit, "Visit not found", 404);
     await authorizeVisit(req, visit, { customerActions: true, barberRoles: ["owner", "staff", "barber"] });
     assert(!TERMINAL_VISIT_STATUSES.includes(visit.status), "Visit is terminal", 409);
+    assert(["requested","on_the_way","checked_in","waiting"].includes(visit.status),"Invalid check-in",409);
     if (visit.appointmentAt) {
       const policy = normalizePolicy((data.salonPolicies || []).find((policy) => policy.salonId === visit.salonId)?.policy);
       const minutesFromAppointment = (new Date(req.body.at || now()).getTime() - new Date(visit.appointmentAt).getTime()) / 60000;
@@ -2536,6 +2589,8 @@ app.post("/api/engine/visits/:id/assign", get(async (req, res) => {
     await authorizeSalon(req, visit.salonId, ["owner", "staff"]);
     const barber = data.barbers.find((item) => item.id === req.body.barberId && item.salonId === visit.salonId);
     assert(barber, "Barber not found", 404);
+    validateAssignment(visit);
+    assert(barber.active !== false && (!barber.branchId || barber.branchId===visit.branchId),"Barber unavailable",409);
     assert(visit.serviceIds.every((serviceId) => hasSkill(barber, serviceId)), "Barber lacks requested skill", 409);
     assert(!barberIsUnavailable(barber, req.body.at || now()), "Barber is unavailable", 409);
     assert(!barberHasConflict(data, barber.id, req.body.at || now(), new Date(new Date(req.body.at || now()).getTime() + visitDuration(data, visit) * 60000).toISOString()), "Barber is already assigned", 409);
@@ -2547,7 +2602,9 @@ app.post("/api/engine/visits/:id/assign", get(async (req, res) => {
       item.channel === "appointment" && item.appointmentAt &&
       ["requested", "checked_in", "on_the_way", "waiting", "assigned"].includes(item.status) &&
       (item.assignedBarberId ? item.assignedBarberId === barber.id : true) &&
-      Math.abs(requestedAt - new Date(item.appointmentAt).getTime()) <= policy.appointmentProtectedMinutes * 60000);
+      (!item.branchId || !visit.branchId || item.branchId===visit.branchId) &&
+      Date.parse(item.appointmentAt) < requestedAt + (visitDuration(data,visit)+policy.appointmentProtectedMinutes)*60000 &&
+      Date.parse(item.appointmentAt)+Math.max(visitDuration(data,item),policy.appointmentProtectedMinutes)*60000 > requestedAt);
     assert(!protectedAppointment || visit.channel === "appointment", "Time window is protected for a confirmed appointment", 409);
     visit.assignedBarberId = barber.id;
     visit.status = "assigned";
@@ -2566,6 +2623,7 @@ app.post("/api/engine/visits/:id/extend", get(async (req, res) => {
     const visit = data.visits.find((item) => item.id === req.params.id);
     assert(visit, "Visit not found", 404);
     await authorizeVisit(req, visit, { barberRoles: ["owner", "staff", "barber"] });
+    assert(!TERMINAL_VISIT_STATUSES.includes(visit.status),"Visit is terminal",409);
     const minutes = Number(req.body.minutes);
     assert(Number.isFinite(minutes) && minutes >= 0, "minutes must be non-negative", 400);
     visit.durationExtensionMinutes = (visit.durationExtensionMinutes || 0) + minutes;
@@ -2585,7 +2643,11 @@ app.post("/api/engine/visits/:id/services", get(async (req, res) => {
     await authorizeVisit(req, visit, { barberRoles: ["owner", "staff", "barber"] });
     const serviceIds = Array.isArray(req.body.serviceIds) ? req.body.serviceIds : [];
     assert(serviceIds.length, "serviceIds are required", 400);
-    assert(serviceIds.every((serviceId) => data.services.some((service) => service.id === serviceId && service.salonId === visit.salonId)), "Invalid service", 400);
+    assert(!TERMINAL_VISIT_STATUSES.includes(visit.status),"Visit is terminal",409);
+    const assigned = data.barbers.find(b=>b.id===visit.assignedBarberId && b.salonId===visit.salonId && b.active!==false && (!b.branchId || b.branchId===visit.branchId));
+    assert(serviceIds.every(id=>data.services.some(service=>service.id===id && service.salonId===visit.salonId &&
+      service.active!==false && (!service.branchId || service.branchId===visit.branchId)) &&
+      (!visit.assignedBarberId || (assigned && hasSkill(assigned,id)))), "Invalid service",400);
     visit.serviceIds = [...new Set([...(visit.serviceIds || []), ...serviceIds])];
     visit.updatedAt = now();
     audit(data, actor(req).id, "services_added", "visit", visit.id, { serviceIds });
@@ -2607,7 +2669,9 @@ app.patch("/api/engine/visits/:id/status", get(async (req, res) => {
     }
     const allowed = [...ACTIVE_VISIT_STATUSES, ...TERMINAL_VISIT_STATUSES];
     assert(allowed.includes(req.body.status), "Invalid status", 400);
+    validateTransition(visit,req.body.status);
     visit.status = req.body.status;
+    if (visit.status==="serving") visit.startedAt ||= now();
     if (req.body.status==="checked_in") {
       visit.physicalCheckedIn=true;
       visit.checkedInAt=now();

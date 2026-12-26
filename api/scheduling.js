@@ -101,3 +101,27 @@ export function audit(data, actor, action, resourceType, resourceId, details = {
     details,
   });
 }
+
+const nextStates = {
+  requested: ["on_the_way","checked_in","cancelled","no_show"],
+  on_the_way: ["checked_in","cancelled","no_show"],
+  checked_in: ["waiting","serving","completed","cancelled","no_show"],
+  waiting: ["checked_in","serving","completed","cancelled","no_show"],
+  assigned: ["serving","completed","cancelled","no_show"],
+  serving: ["paused","completed","cancelled"],
+  paused: ["serving","completed","cancelled"],
+};
+
+export function validateTransition(visit, next) {
+  if (next === "on_the_way") {
+    assert(["requested","on_the_way"].includes(visit.status) &&
+      !(visit.physicalCheckedIn || visit.physical_checked_in || visit.checkedInAt || visit.checked_in_at ||
+        visit.startedAt || visit.started_at), "Visit already arrived or closed");
+    return;
+  }
+  assert(nextStates[visit.status]?.includes(next), "Invalid lifecycle transition");
+}
+
+export function validateAssignment(visit) {
+  assert(["checked_in","waiting"].includes(visit.status), "Check in before assignment");
+}

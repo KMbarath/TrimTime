@@ -136,12 +136,23 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
       return (await response.json()).token;
     }
     const ownerToken=await devLogin("+19990000011","owner",salonId);
+    const hidden=crypto.randomUUID();
+    await pool.query("INSERT INTO salons(id,name,status) VALUES($1,'Pending fixture','pending')",[hidden]);
+    const publicSalons=await fetch(base+"/api/salons").then(r=>r.json());
+    assert.ok(!publicSalons.some(s=>s.id===hidden || s.id===demoSalonId));
+    await pool.query("UPDATE services SET active=false WHERE id=$1",[serviceId]);
+    assert.ok(!(await fetch(base+"/api/services").then(r=>r.json())).some(s=>s.id===serviceId));
+    assert.ok((await fetch(base+"/api/services",{headers:{authorization:"Bearer "+ownerToken}}).then(r=>r.json())).some(s=>s.id===serviceId));
+    await assert.rejects(repositories.visits.addServices(visitA,[serviceId]),{status:400});
+    await pool.query("UPDATE services SET active=true WHERE id=$1",[serviceId]);
+    await pool.query("DELETE FROM salons WHERE id=$1",[hidden]);
     const customerToken=await devLogin("+19990000012","customer");
     const applicantToken=await devLogin("+19990000812","customer");
     const applicationAdminToken=await devLogin("+19990000813","super_admin");
-    const submitApplication=()=>fetch(`${base}/api/onboarding/applications`,{
+    const submitApplication=(ownerTermsAccepted)=>fetch(`${base}/api/onboarding/applications`,{
       method:"POST",headers:{"content-type":"application/json",authorization:`Bearer ${applicantToken}`},
       body:JSON.stringify({
+        ownerTermsAccepted,
         salonName:"PG Applicant Salon",
         category:"Unisex salon",
         address:"QA Applicant Street",
@@ -156,7 +167,12 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
         photoUrls:["https://example.test/salon.jpg"],
       }),
     });
-    const submissions = await Promise.all([submitApplication(), submitApplication()]);
+    for (const acceptance of [undefined, false]) {
+      const denied = await submitApplication(acceptance);
+      assert.equal(denied.status, 400);
+      assert.match(JSON.stringify(await denied.json()), /Barber Shop Owner Terms/);
+    }
+    const submissions = await Promise.all([submitApplication(true), submitApplication(true)]);
     assert.deepEqual(submissions.map(response => response.status).sort(), [201, 409]);
     const applicationResponse = submissions.find(response => response.status === 201);
     const application=await applicationResponse.json();
@@ -672,6 +688,31 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
   });
 
   const assignmentAt = "2030-01-02T10:00:00Z";
+  await t.test("assignment protects the full walk-in and configured lead time",async()=>{
+    const booking=await repositories.appointments.create({salonId,barberId,customer:"Reserved",serviceId,startAt:"2030-01-02T10:45:00Z"});
+    const walk=await scheduling.createVisit({salonId,customer:"Counter guest",serviceIds:[serviceId]});
+    await pool.query("INSERT INTO salon_policies(salon_id,policy) VALUES($1,$2) ON CONFLICT(salon_id) DO UPDATE SET policy=excluded.policy",[salonId,{appointmentProtectedMinutes:20}]);
+    await assert.rejects(scheduling.assignBarber(walk.id,barberId,null,assignmentAt),/protected/);
+    await assert.rejects(scheduling.assignBarber(walk.id,barberId,null,"2030-01-02T10:20:00Z"),/protected/);
+    const alternate=crypto.randomUUID();
+    await pool.query("INSERT INTO barbers(id,salon_id,branch_id,name) VALUES($1,$2,$3,'Alternate')",[alternate,salonId,branchId]);
+    await pool.query("INSERT INTO barber_schedules(barber_id,weekday,starts_at,ends_at) SELECT $1,weekday,starts_at,ends_at FROM barber_schedules WHERE barber_id=$2",[alternate,barberId]);
+    const guest=await scheduling.createVisit({salonId,customer:"Walk-in without phone",serviceIds:[serviceId]});
+    await scheduling.assignBarber(guest.id,alternate,null,assignmentAt);
+    await scheduling.extendVisit(guest.id,45);
+    await assert.rejects(scheduling.assignBarber(walk.id,alternate,null,"2030-01-02T11:00:00Z"),/active assignment/);
+    await scheduling.setVisitStatus(guest.id,"completed");
+    await scheduling.assignBarber(walk.id,barberId,null,"2030-01-02T09:50:00Z");
+    const unsupported=crypto.randomUUID();
+    await pool.query("INSERT INTO services(id,salon_id,branch_id,name,duration_minutes,price_inr) VALUES($1,$2,$3,'Unsupported',15,120)",[unsupported,salonId,branchId]);
+    await assert.rejects(repositories.visits.addServices(walk.id,[unsupported]),{status:400});
+    await assert.rejects(scheduling.markOnTheWay(walk.id),{status:409});
+    await scheduling.setVisitStatus(walk.id,"completed");
+    const linked=await pool.query("SELECT id FROM visits WHERE appointment_id=$1",[booking.id]);
+    const late=await scheduling.checkIn(linked.rows[0].id,null,"2030-01-02T11:15:00Z");
+    assert.equal(late.arrival_classification,"late");
+    await repositories.appointments.setStatus(booking.id,"cancelled");
+  });
   const first = await scheduling.assignBarber(visitA, barberId, null, assignmentAt);
   await assert.rejects(scheduling.assignBarber(visitB, barberId, null, assignmentAt), /active assignment/);
   assert.equal(first.assigned_barber_id, barberId);
@@ -716,6 +757,8 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     const checkedIn=await scheduling.checkIn(visit.id,null,"2030-01-05T09:30:00Z");
     assert.equal(checkedIn.physical_checked_in,true);
     assert.equal(checkedIn.arrival_classification,"early");
+    await assert.rejects(scheduling.markOnTheWay(visit.id),{status:409});
+    await assert.rejects(repositories.visits.addServices(visit.id,[otherBranchServiceId]),{status:400});
   });
 
   await t.test("concurrent appointment requests for same barber/time have one winner",async()=>{
@@ -734,6 +777,8 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     assert.equal((await pool.query("SELECT 1 FROM queue_entries WHERE visit_id=$1",[visit.id])).rowCount,1);
     await assert.rejects(scheduling.createVisit({salonId,customer:"Queue Customer",channel:"walk_in",serviceIds:[serviceId]}),/active visit/);
     await scheduling.setVisitStatus(visit.id,"completed");
+    await assert.rejects(scheduling.setVisitStatus(visit.id,"waiting"),{status:409});
+    await assert.rejects(repositories.visits.addServices(visit.id,[serviceId]),{status:409});
     assert.equal((await pool.query("SELECT 1 FROM queue_entries WHERE visit_id=$1",[visit.id])).rowCount,0);
   });
 

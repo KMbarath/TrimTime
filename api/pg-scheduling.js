@@ -1,3 +1,4 @@
+import {validateTransition,validateAssignment,normalizePolicy} from "./scheduling.js";
 import pg from "pg";
 import { databasePoolOptions } from "./config.js";
 
@@ -80,7 +81,8 @@ export function createPgScheduling(databaseUrl) {
       const before=await client.query("SELECT * FROM visits WHERE id=$1 FOR UPDATE",[visitId]);
       if (!before.rowCount) { const error=new Error("Visit not found"); error.status=404; throw error; }
       const visit=before.rows[0];
-      const result=await client.query("UPDATE visits SET status=$2,physical_checked_in=CASE WHEN $3 THEN true ELSE physical_checked_in END,checked_in_at=CASE WHEN $3 THEN now() ELSE checked_in_at END,updated_at=now() WHERE id=$1 RETURNING *",[visitId,status,status==="checked_in"]);
+      validateTransition(visit,status);
+      const result=await client.query("UPDATE visits SET status=$2::varchar,started_at=CASE WHEN $2::varchar='serving' THEN COALESCE(started_at,now()) ELSE started_at END,physical_checked_in=CASE WHEN $3 THEN true ELSE physical_checked_in END,checked_in_at=CASE WHEN $3 THEN now() ELSE checked_in_at END,updated_at=now() WHERE id=$1 RETURNING *",[visitId,status,status==="checked_in"]);
       if (["completed","cancelled","no_show"].includes(status)) await client.query("DELETE FROM queue_entries WHERE visit_id=$1",[visitId]);
       else if (status==="checked_in") await client.query(
         `INSERT INTO queue_entries(visit_id,salon_id,position)
@@ -98,8 +100,11 @@ export function createPgScheduling(databaseUrl) {
       return result.rows[0];
     }),
     markOnTheWay: (visitId,actorId=null) => withTransaction(`visit:${visitId}:status`, async (client) => {
+      const current=await client.query("SELECT * FROM visits WHERE id=$1 FOR UPDATE",[visitId]);
+      if (!current.rowCount) throw Object.assign(new Error("Visit not found"),{status:404});
+      validateTransition(current.rows[0],"on_the_way");
       const result=await client.query(
-        `UPDATE visits SET status='on_the_way',physical_checked_in=false,updated_at=now()
+        `UPDATE visits SET status='on_the_way' ,physical_checked_in=false,updated_at=now()
          WHERE id=$1 AND status NOT IN ('completed','cancelled','no_show') RETURNING *`,[visitId]);
       if (!result.rowCount) { const error=new Error("Visit not found or terminal"); error.status=404; throw error; }
       await client.query("INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'on_the_way','visit',$3,'{}')",[result.rows[0].salon_id,actorId,visitId]);
@@ -140,7 +145,7 @@ export function createPgScheduling(databaseUrl) {
       return result.rows[0];
     }),
     extendVisit: (visitId,minutes,actorId=null) => withTransaction(`visit:${visitId}:services`, async (client) => {
-      const result=await client.query("UPDATE visits SET duration_extension_minutes=duration_extension_minutes+$1,updated_at=now() WHERE id=$2 RETURNING *",[minutes,visitId]);
+      const result=await client.query("UPDATE visits SET duration_extension_minutes=duration_extension_minutes+$1,updated_at=now() WHERE id=$2 AND status NOT IN ('completed','cancelled','no_show') RETURNING *",[minutes,visitId]);
       if (!result.rowCount) { const error=new Error("Visit not found"); error.status=404; throw error; }
       await client.query("INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'duration_extended','visit',$3,$4)",[result.rows[0].salon_id,actorId,visitId,{minutes}]);
       return result.rows[0];
@@ -149,6 +154,7 @@ export function createPgScheduling(databaseUrl) {
       const visitResult=await client.query("SELECT * FROM visits WHERE id=$1 FOR UPDATE", [visitId]);
       if (!visitResult.rowCount) { const error=new Error("Visit not found"); error.status=404; throw error; }
       const visit=visitResult.rows[0];
+      validateAssignment(visit);
       await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`salon:${visit.salon_id}:queue`]);
       const barber=await client.query("SELECT id,salon_id,branch_id FROM barbers WHERE id=$1 AND salon_id=$2 AND active=true FOR UPDATE",[barberId,visit.salon_id]);
       if (!barber.rowCount) { const error=new Error("Barber not found in salon"); error.status=404; throw error; }
@@ -200,12 +206,26 @@ export function createPgScheduling(databaseUrl) {
         error.status = 409;
         throw error;
       }
+      const policy=await client.query("SELECT policy FROM salon_policies WHERE salon_id=$1",[visit.salon_id]);
+      const windowMinutes=normalizePolicy(policy.rows[0]?.policy).appointmentProtectedMinutes;
       const protectedSlot=await client.query(
-        `SELECT id FROM visits WHERE salon_id=$1 AND id<>$2 AND channel='appointment'
-         AND status NOT IN ('cancelled','completed','no_show') AND appointment_at IS NOT NULL
-         AND abs(extract(epoch FROM (appointment_at - now()))/60) <= 15
-         AND (assigned_barber_id=$3 OR assigned_barber_id IS NULL) LIMIT 1`,
-        [visit.salon_id,visitId,barberId]);
+        `WITH slot AS (SELECT $4::timestamptz AS start_time, $5::int * interval '1 minute' AS duration,
+                               $6::int * interval '1 minute' AS guard)
+         SELECT 1 FROM appointments a CROSS JOIN slot
+         WHERE a.salon_id=$1 AND a.barber_id=$3 AND a.status NOT IN ('cancelled','completed','no_show')
+           AND a.starts_at < start_time + duration + guard
+           AND greatest(coalesce(a.ends_at,a.starts_at+interval '30 minutes'),a.starts_at+guard)>start_time
+         UNION ALL
+         SELECT 1 FROM visits v CROSS JOIN slot
+         WHERE v.salon_id=$1 AND v.id<>$2 AND v.channel='appointment' AND v.appointment_id IS NULL
+           AND v.status NOT IN ('cancelled','completed','no_show')
+           AND (v.branch_id IS NULL OR $7::uuid IS NULL OR v.branch_id=$7)
+           AND (v.assigned_barber_id=$3 OR v.assigned_barber_id IS NULL)
+           AND v.appointment_at < start_time + duration + guard
+           AND v.appointment_at + greatest(guard, interval '1 minute' * (v.duration_extension_minutes +
+             coalesce((SELECT sum(s.duration_minutes) FROM visit_services vs JOIN services s ON s.id=vs.service_id WHERE vs.visit_id=v.id),30))) > start_time
+         LIMIT 1`,
+        [visit.salon_id,visitId,barberId,assignmentAt,duration.rows[0].minutes,windowMinutes,visit.branch_id || barber.rows[0].branch_id]);
       if (protectedSlot.rowCount && visit.channel!=="appointment") { const error=new Error("Time window is protected for a confirmed appointment"); error.status=409; throw error; }
       const result = await client.query(
         `UPDATE visits SET assigned_barber_id=$1,status='assigned',started_at=COALESCE(started_at,now()),updated_at=now()

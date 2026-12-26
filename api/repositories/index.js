@@ -1,3 +1,4 @@
+import {validateTransition} from "../scheduling.js";
 import pg from "pg";
 import { databasePoolOptions } from "../config.js";
 
@@ -790,7 +791,10 @@ export function createRepositories(databaseUrl, options = {}) {
         return updated.rows[0];
       }),
       setStatus: (id,status,actorId = null) => transaction(async (client) => {
-        await client.query("SELECT id FROM appointments WHERE id=$1 FOR UPDATE",[id]);
+        const current=await client.query("SELECT status FROM appointments WHERE id=$1 FOR UPDATE",[id]);
+        if (["completed","cancelled","no_show"].includes(current.rows[0]?.status)) {
+          throw Object.assign(new Error("Appointment is terminal"),{status:409});
+        }
         const result=await client.query("UPDATE appointments SET status=$2,updated_at=now() WHERE id=$1 RETURNING *",[id,status]);
         if (!result.rowCount) { const error=new Error("Appointment not found"); error.status=404; throw error; }
         if (["completed","cancelled","no_show"].includes(status)) {
@@ -832,7 +836,8 @@ export function createRepositories(databaseUrl, options = {}) {
         return result.rows[0];
       }),
       setStatus: (id,status) => transaction(async (client) => {
-        await client.query("SELECT id FROM visits WHERE id=$1 FOR UPDATE",[id]);
+        const locked=await client.query("SELECT * FROM visits WHERE id=$1 FOR UPDATE",[id]);
+        if(locked.rowCount) validateTransition(locked.rows[0],status);
         const result=await client.query("UPDATE visits SET status=$1,updated_at=now() WHERE id=$2 RETURNING *",[status,id]);
         if (!result.rowCount) { const error=new Error("Visit not found"); error.status=404; throw error; }
         if (["completed","cancelled","no_show"].includes(status)) await client.query("DELETE FROM queue_entries WHERE visit_id=$1",[id]);
@@ -840,15 +845,22 @@ export function createRepositories(databaseUrl, options = {}) {
         return result.rows[0];
       }),
       addServices: (id,serviceIds,actorId = null) => transaction(async (client) => {
-        await client.query("SELECT id FROM visits WHERE id=$1 FOR UPDATE",[id]);
-        const visit=await client.query("SELECT * FROM visits WHERE id=$1",[id]);
-        if (!visit.rowCount) { const error=new Error("Visit not found"); error.status=404; throw error; }
-        for (const serviceId of serviceIds) {
-          const insertion=await client.query("INSERT INTO visit_services(visit_id,service_id) SELECT $1,$2 WHERE EXISTS (SELECT 1 FROM services WHERE id=$2 AND salon_id=$3) ON CONFLICT DO NOTHING",[id,serviceId,visit.rows[0].salon_id]);
-          const valid=await client.query("SELECT 1 FROM services WHERE id=$1 AND salon_id=$2",[serviceId,visit.rows[0].salon_id]);
-          if (!valid.rowCount) { const error=new Error("Service not found in salon"); error.status=400; throw error; }
-          void insertion;
-        }
+        const visit=await client.query("SELECT * FROM visits WHERE id=$1 FOR UPDATE",[id]);
+        if (!visit.rowCount) throw Object.assign(new Error("Visit not found"),{status:404});
+        const row=visit.rows[0];
+        if (["completed","cancelled","no_show"].includes(row.status)) throw Object.assign(new Error("Visit is terminal"),{status:409});
+        const ids=[...new Set(serviceIds)];
+        const valid=await client.query(
+          `SELECT id FROM services s WHERE id=ANY($1::uuid[]) AND salon_id=$2 AND active
+           AND (branch_id IS NULL OR branch_id=$3)
+           AND ($4::uuid IS NULL OR EXISTS (
+             SELECT 1 FROM barbers b WHERE b.id=$4 AND b.active AND b.salon_id=$2
+             AND (b.branch_id IS NULL OR b.branch_id=$3)
+             AND (NOT EXISTS(SELECT 1 FROM barber_services WHERE barber_id=b.id)
+                  OR EXISTS(SELECT 1 FROM barber_services WHERE barber_id=b.id AND service_id=s.id))))
+           FOR SHARE`,[ids,row.salon_id,row.branch_id,row.assigned_barber_id]);
+        if (valid.rowCount!==ids.length) throw Object.assign(new Error("Service unavailable for this visit"),{status:400});
+        await client.query("INSERT INTO visit_services(visit_id,service_id) SELECT $1,unnest($2::uuid[]) ON CONFLICT DO NOTHING",[id,ids]);
         await client.query("INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'services_added','visit',$3,$4)",[visit.rows[0].salon_id,actorId,id,{serviceIds}]);
         return (await client.query("SELECT * FROM visits WHERE id=$1",[id])).rows[0];
       }),

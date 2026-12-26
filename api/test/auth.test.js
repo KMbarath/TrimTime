@@ -41,6 +41,14 @@ test("Indian formats share one identifier, malformed and overseas numbers fail",
   }
 });
 
+test("customer signup rejects missing terms acceptance", async () => {
+  const { auth } = fixture();
+  await assert.rejects(
+    auth.verifyOtp(number(88), "123456", { mode: "signup", displayName: "Terms Customer" }),
+    status(400),
+  );
+});
+
 test("customer signup requires Customer Terms acceptance", async () => {
   const { auth } = fixture();
   await assert.rejects(
@@ -151,7 +159,7 @@ test("PostgreSQL handles two SMS recipients, duplicate formats, registration and
     t.after(() => pool.end());
     const { auth, messages } = fixture({ pool });
     const phones = [number(1), number(2)];
-    const signup = { mode: "signup", displayName: "Test", role: "super_admin" };
+    const signup = { mode: "signup", termsAccepted: true, displayName: "Test", role: "super_admin" };
     const attempts = await Promise.allSettled([auth.requestOtp(phones[0], "a"), auth.requestOtp("60000 00001", "b")]);
     assert.equal(attempts.filter(x => x.status === "fulfilled").length, 1);
     assert.equal(attempts.find(x => x.status === "rejected").reason.status, 429);
@@ -241,7 +249,7 @@ test("Widget verifies identity server-side, consumes once and preserves accounts
     const pool = new pg.Pool({ connectionString: url });
     t.after(() => pool.end());
     const phone = number(81);
-    const signup = { mode: "signup", displayName: "Widget test", role: "super_admin" };
+    const signup = { mode: "signup", termsAccepted: true, displayName: "Widget test", role: "super_admin" };
     let identity = number(82).slice(1);
     let calls = 0;
     const { auth } = widgetFixture(pool, async (endpoint, options) => {
@@ -288,7 +296,7 @@ test("Email signup, verified-only sign-in, customer-only linking and replay prev
     const { auth } = widgetFixture(pool, async () =>
       Response.json({ type: "success", message: identity }));
     const email = "recipient@example.invalid";
-    const signup = { mode: "signup", displayName: "Email user", role: "owner" };
+    const signup = { mode: "signup", termsAccepted: true, displayName: "Email user", role: "owner" };
     const proof = async (contact, actor) => ({
       challengeId: (await auth.requestOtp(contact, "email-test", undefined, actor)).challengeId,
     });
@@ -334,7 +342,7 @@ test("Profile emails cannot grant access and occupied phones never merge account
     let identity = "admin@example.invalid";
     const { auth } = widgetFixture(pool, async () =>
       Response.json({ type: "success", message: identity }));
-    const signup = { mode: "signup", displayName: "Test" };
+    const signup = { mode: "signup", termsAccepted: true, displayName: "Test" };
     const occupied = number(87);
     await pool.query("INSERT INTO users(id,phone,email,role) VALUES($1,$2,$3,'super_admin')",
       [crypto.randomUUID(), occupied.slice(3), identity.toUpperCase()]);
@@ -364,7 +372,7 @@ test("Widget challenge expires after five minutes independently of provider acce
       await expire(current); // Simulate expiry while the provider request is in flight.
       return Response.json({ type: "success", message: phone.slice(1) });
     });
-    const proof = { mode: "signup", displayName: "Expiry test" };
+    const proof = { mode: "signup", termsAccepted: true, displayName: "Expiry test" };
     current = (await auth.requestOtp(phone, "expiry")).challengeId;
     const { rows: [record] } = await pool.query(
       "SELECT extract(epoch from expires_at-created_at) AS seconds FROM otp_verifications WHERE id=$1", [current]);
@@ -395,7 +403,7 @@ test("Fresh reservation rejects unused old code, injected reqId and previously u
     issued.set(oldId, "123456");
     await pool.query("UPDATE otp_verifications SET created_at=now()-interval '6 minutes',expires_at=now()-interval '1 minute' WHERE id=$1", [first.challengeId]);
     const next = await auth.requestOtp(phone, "freshness");
-    const signup = { ...next, mode: "signup", displayName: "Verification" };
+    const signup = { ...next, mode: "signup", termsAccepted: true, displayName: "Verification" };
     for (const extra of [{ widgetToken: "mock.unused.signature" }, { reqId: oldId }, {}, { tokenAuth: "other" }]) {
       await assert.rejects(auth.verifyOtp(phone, "123456", { ...signup, ...extra }), status(401));
     }
@@ -424,7 +432,7 @@ test("Widget rejects missing CAPTCHA, repeated provider IDs and repeated server-
     await assert.rejects(request({ tokenAuth: widgetClient.tokenAuth }), status(400));
     assert.equal(sends, 0);
     const verify = challenge => auth.verifyOtp(phone, testCode, {
-      mode: "signup", displayName: "Test", tokenAuth: widgetClient.tokenAuth, challengeId: challenge.challengeId,
+      mode: "signup", termsAccepted: true, displayName: "Test", tokenAuth: widgetClient.tokenAuth, challengeId: challenge.challengeId,
     });
     const age = () => pool.query("UPDATE otp_verifications SET created_at=now()-interval '1 minute' WHERE phone=$1", [phone]);
     const first = await verify(await request(widgetClient));
@@ -490,7 +498,7 @@ test("Browser exchange requires verified identity, expiry and atomic proof redem
       const token = claims => "test." + Buffer.from(JSON.stringify(claims)).toString("base64url") + "." + crypto.randomUUID();
       const widgetToken = token({}); // actual MSG91 tokens can omit exp and iat
       const verify = extra => auth.verifyOtp(contact, null, { ...challenge,
-        widgetToken, role: "owner", mode, displayName: "Test", ...extra });
+        widgetToken, role: "owner", mode, termsAccepted: mode === "signup", displayName: "Test", ...extra });
       await assert.rejects(verify({ reqId: "supplied" }), status(401));
       await assert.rejects(verify({ exchangeKey: "0".repeat(64) }), status(401));
       assert.equal(calls, 0);
@@ -550,7 +558,7 @@ test("isolated OTP enforces account intent and requires fresh challenges", {skip
       challenge=await auth.requestOtp(contact,"local",undefined,undefined,{mode});
       challengeIds.add(challenge.challengeId);
     }
-    const finish=(mode,code="123456")=>auth.verifyOtp(contact,code,{...challenge,displayName:"Fixture",mode,role:"super_admin"});
+    const finish=(mode,code="123456")=>auth.verifyOtp(contact,code,{...challenge,displayName:"Fixture",mode,termsAccepted:mode==="signup",role:"super_admin"});
     await start("signin");
     await assert.rejects(finish("signup"),status(401));
     await assert.rejects(finish("signin"),status(409));
