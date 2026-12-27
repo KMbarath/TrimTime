@@ -163,6 +163,7 @@ test("self-service salon setup persists owner access, preserves pending applicat
   assert.equal(application.status, 201);
 
   const setup = {
+    ownerTermsAccepted: true, ownerTermsVersion: "owner-2026-12-25",
     name: "[QA] Self Service Salon",
     address: "12 New Street, New Locality, QA City, 600002",
     locality: "New Locality",
@@ -171,6 +172,11 @@ test("self-service salon setup persists owner access, preserves pending applicat
     latitude: 12.98,
     longitude: 77.60,
   };
+  for (const invalid of [{ ownerTermsAccepted: undefined }, { ownerTermsAccepted: false },
+    { ownerTermsAccepted: "true" }, { ownerTermsVersion: "old" }]) {
+    const rejected = await api("POST", "/api/me/salons", { ...setup, ...invalid }, customer.body.token);
+    assert.equal(rejected.status, 400);
+  }
   const [first, concurrent] = await Promise.all([
     api("POST", "/api/me/salons", setup, customer.body.token),
     api("POST", "/api/me/salons", setup, customer.body.token),
@@ -215,6 +221,10 @@ test("self-service salon setup persists owner access, preserves pending applicat
     name: "Cut", duration: 30, price: 300,
   }, customer.body.token, { "X-TrimTime-Workspace": "owner" });
   assert.equal(service.status, 201);
+  const duplicateService=await api("POST","/api/services",{
+    salonId:created.salon.id,branchId:created.branch.id,name:"  cUT ",duration:15,price:25,
+  },customer.body.token,{"X-TrimTime-Workspace":"owner"});
+  assert.equal(duplicateService.status,409);
   const barber = await api("POST", "/api/barbers", {
     salonId: created.salon.id, branchId: created.branch.id, name: "QA Barber",
   }, customer.body.token, { "X-TrimTime-Workspace": "owner" });
@@ -238,6 +248,25 @@ test("self-service salon setup persists owner access, preserves pending applicat
   });
   assert.equal(adminIdentity.body.role, "super_admin");
 
+  const ownerApi=(method,path,body)=>api(method,path,body,customer.body.token,{"X-TrimTime-Workspace":"owner"});
+  const alerts=await ownerApi("GET","/api/notifications");
+  const createdAlerts=alerts.body.filter(n=>n.type==="salon_created"&&n.salonId===created.salon.id);
+  assert.equal(createdAlerts.length,1);
+  const readPath="/api/notifications/"+createdAlerts[0].id+"/read";
+  assert.equal((await api("PATCH",readPath,{},admin.body.token)).status,404);
+  assert.ok((await ownerApi("PATCH",readPath,{})).body.readAt);
+  const support="/api/me/salons/"+created.salon.id+"/support";
+  assert.equal((await api("GET",support,undefined,customer.body.token)).status,403);
+  assert.equal((await ownerApi("POST",support,{subject:"   ",details:"short"})).status,400);
+  const ticket=await ownerApi("POST",support,{subject:"Queue",details:"Check the token display"});
+  assert.equal(ticket.status,201);
+  for (const notify of [false,true]){
+    const reply=await api("POST","/api/admin/complaints/"+ticket.body.id+"/actions",
+      {action:"reply",notify,reason:notify?"Display checked":"Internal note"},admin.body.token);
+    assert.equal(reply.status,200);
+  }
+  const cases=await ownerApi("GET",support);
+  assert.deepEqual(cases.body.find(c=>c.id===ticket.body.id).replies,["Display checked"]);
   const loggedOut = await api("POST", "/api/auth/logout", {}, customer.body.token);
   assert.equal(loggedOut.status, 204);
   const reLogin = await api("POST", "/api/auth/dev-login", {

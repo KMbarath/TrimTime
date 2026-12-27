@@ -75,7 +75,7 @@ const customerPageIds = new Set([
 const customerPrimaryPage = (page) => page === "book" || page === "qr" ? "explore"
   : page === "notifications" || page === "reviews" || page === "onboarding" ? "profile"
     : page;
-const ownerPrimaryPage = (page) => ownerNavigation.some((item) => item.id === page)
+const ownerPrimaryPage = (page) => page === "owner-setup" ? "owner-home" : ownerNavigation.some((item) => item.id === page)
   ? page
   : "owner-more";
 
@@ -85,7 +85,11 @@ function NavigationIcon({ id }) {
     bookings: <><rect x="4" y="5" width="16" height="15" rx="3" /><path d="M8 3v4M16 3v4M4 10h16M8 14h3M8 17h6" /></>,
     saved: <path d="M20.8 8.6c0 5.3-9.8 11-9.8 11S1.2 13.9 1.2 8.6A4.6 4.6 0 0 1 10 6.4a4.6 4.6 0 0 1 10.8 2.2Z" />,
     history: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2M4 5 2 7" /></>,
-    profile: <><circle cx="12" cy="8" r="3.5" /><path d="M5 20c.7-3.2 3.2-5 7-5s6.3 1.8 7 5" /></>
+    profile: <><circle cx="12" cy="8" r="3.5" /><path d="M5 20c.7-3.2 3.2-5 7-5s6.3 1.8 7 5" /></>,
+    "owner-home": <><path d="M3.5 10.5 12 3l8.5 7.5" /><path d="M5.5 9.5V21h13V9.5M9 21v-6h6v6" /></>,
+    "owner-queue": <><circle cx="9" cy="7" r="3" /><circle cx="17" cy="9" r="2.5" /><path d="M3 21v-2a6 6 0 0 1 12 0v2M14 15a5 5 0 0 1 7 4.6V21" /></>,
+    "owner-appointments": <><rect x="3" y="5" width="18" height="16" rx="3" /><path d="M8 3v4M16 3v4M3 10h18M8 14h3M13 14h3M8 17h3" /></>,
+    "owner-more": <><circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" /><circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none" /></>
   };
   return <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">{paths[id]}</svg>;
 }
@@ -99,10 +103,13 @@ const ownerNavigation = [
 
 const ownerPageIds = new Set([
   ...ownerNavigation.map((item) => item.id),
+  "owner-setup",
   "owner-account",
   "owner-team",
   "owner-time-away",
   "owner-policy",
+  "owner-alerts", "owner-branches", "owner-help",
+  "owner-photos",
   "owner-salons",
   "owner-reports",
   "owner-schedules",
@@ -238,7 +245,7 @@ function App() {
         refreshAgain.current = false;
         try {
           if (workspaceMode === "owner" && ["customer", "owner"].includes(user.role)) {
-            const [salons, services, barbers, visits, appointments, payments, reviews, subscriptions, serviceCategories] = await Promise.all([
+            const [salons, services, barbers, visits, appointments, payments, reviews, notifications, subscriptions, serviceCategories] = await Promise.all([
               request("/api/me/salons"),
               request("/api/services"),
               request("/api/barbers"),
@@ -246,11 +253,12 @@ function App() {
               request("/api/appointments"),
               request("/api/payments"),
               request("/api/reviews"),
+              request("/api/notifications"),
               request("/api/subscriptions"),
               request("/api/service-categories"),
             ]);
             if (scope !== workspaceScope.current) return;
-            setData({ ...emptyData, salons, ownerSalons: salons, services, barbers, visits, appointments, payments, reviews, subscriptions, serviceCategories });
+            setData({ ...emptyData, salons, ownerSalons: salons, services, barbers, visits, appointments, payments, reviews, notifications, subscriptions, serviceCategories });
           } else if (["customer", "owner"].includes(user.role)) {
             const [salons, services, barbers, visits, appointments, reviews, payments, notifications, savedSalons, complaints, ownerSalons] = await Promise.all([
               request("/api/salons"),
@@ -526,12 +534,13 @@ function App() {
     navigatePage(mode === "owner" ? ownerNavigation[0].id : customerNavigation[0].id);
   }
 
-  function enterOwnerWorkspaceAfterCreation() {
+  function enterOwnerWorkspaceAfterCreation(destination, ownerSalons) {
+    setData(current => ({ ...current, ownerSalons }));
     workspaceScope.current = user.id + "/owner";
     setApiWorkspaceMode("owner");
     setWorkspaceModeState("owner");
     try { localStorage.setItem(`trimtime.workspace-mode.${user.id}`, "owner"); } catch {}
-    navigatePage(ownerNavigation[0].id);
+    navigatePage(["owner-team", "owner-setup"].includes(destination) ? destination : ownerNavigation[0].id);
   }
 
   if (loading) {
@@ -613,7 +622,7 @@ function App() {
               aria-current={activeNavigationPage === item.id ? "page" : undefined}
             >
               <span className="nav-index">{activeRole === "customer" ? <NavigationIcon id={item.id} /> : String(index + 1).padStart(2, "0")}</span>
-              <span>{activeRole === "customer" ? translate(customerLocale, item.label) : item.label}</span>
+              <span>{activeRole === "customer" ? translate(customerLocale, item.label) : ["owner-setup", "owner-home", "owner-queue", "owner-appointments","owner-team","owner-schedules","owner-photos","owner-salons","owner-qr","owner-reports","owner-more","owner-alerts","owner-branches","owner-help"].includes(currentPage) && item.id === "owner-home" ? "Home" : item.label}</span>
             </button>
           ))}
         </nav>
@@ -622,7 +631,7 @@ function App() {
         </div>
       </aside>
       <div className="main-column">
-        {activeRole === "customer" && currentPage !== "explore" && (
+        {activeRole === "customer" && !["explore","onboarding"].includes(currentPage) && (
           <header className="customer-floating-header" aria-label="Customer page navigation">
             <button type="button" className="customer-floating-back" onClick={goBackFromCustomerPage} aria-label={`Back from ${customerHeaderTitle}`}>
               <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -633,7 +642,7 @@ function App() {
             <span className="customer-floating-mark" aria-hidden="true">T</span>
           </header>
         )}
-        <header className="topbar">
+        {!["owner","staff"].includes(activeRole) && <header className="topbar">
           <div className="mobile-brand"><span className="brand-mark">T</span><strong>TrimTime</strong></div>
           <div className="topbar-context"><span className="status-dot" /> Connected workspace</div>
           <div className="topbar-actions">
@@ -642,7 +651,7 @@ function App() {
             </button>}
             <span>{roleLabel(activeRole)}</span>
           </div>
-        </header>
+        </header>}
         <Feedback error={error} onDismiss={() => setError("")} />
         <main className="main-content">
           {workspace}
@@ -655,7 +664,7 @@ function App() {
               onClick={() => navigatePage(item.id)}
               aria-current={activeNavigationPage === item.id ? "page" : undefined}
             >
-              <span>{activeRole === "customer" ? <NavigationIcon id={item.id} /> : String(index + 1).padStart(2, "0")}</span>{activeRole === "customer" ? translate(customerLocale, item.label) : item.label}
+              <span>{["customer", "owner", "staff"].includes(activeRole) ? <NavigationIcon id={item.id} /> : String(index + 1).padStart(2, "0")}</span>{activeRole === "customer" ? translate(customerLocale, item.label) : ["owner-setup", "owner-home", "owner-queue", "owner-appointments","owner-team","owner-schedules","owner-photos","owner-salons","owner-qr","owner-reports","owner-more","owner-alerts","owner-branches","owner-help"].includes(currentPage) && item.id === "owner-home" ? "Home" : item.label}
             </button>
           ))}
         </nav>

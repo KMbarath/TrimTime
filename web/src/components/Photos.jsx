@@ -23,7 +23,7 @@ export function PhotoStrip({location,imageUrl}){
   </div>;
 }
 
-export function PhotoManager({salonId}){
+export function PhotoManager({salonId,done}){
   const path="/api/salons/"+salonId+"/photos";
   const [config,configure]=useState(null), [items,set]=useState([]), [category,choose]=useState("Other");
   const [error,report]=useState(""),[progress,show]=useState("");
@@ -61,14 +61,17 @@ export function PhotoManager({salonId}){
     });
   }
   const picker=(text,id,camera=false)=><label className="button button-quiet">{text}
-    <input type="file" disabled={!!progress} multiple={!id&&!camera} accept="image/jpeg,image/png,image/webp"
+    <input type="file" disabled={!config||!!progress} multiple={!id&&!camera} accept="image/jpeg,image/png,image/webp"
       capture={camera?"environment":undefined} onChange={e=>upload(e,id)}/></label>;
-  return <section className="card photo-manager stack-form">
-    <h2>Salon photos</h2>
+  return <section className="photo-manager owner-gallery">
+    {!items.length && <div className="cover-slot">{picker(<><b>+</b>Add cover photo<small>Front of salon or interior</small></>)}</div>}
+    <div className="op-title"><h2>Gallery</h2>{picker("Add photos")}</div>
+    {items.length<2 && <div className="gallery-slots">{[0,1].map(i=><React.Fragment key={i}>{picker(<><b>+</b>Upload photo</>)}</React.Fragment>)}</div>}
+    <small>Use clear, real photos. You can change them anytime.</small>
     {config && <>
       <label className="field">Category<select value={category} onChange={e=>choose(e.target.value)}>{config.categories.map(c=><option key={c}>{c}</option>)}</select></label>
       <small>{items.length} / {config.limit} · JPEG, PNG or WebP · {config.bytes/1048576} MB each</small>
-      <div>{picker("Upload photos")}{picker("Camera",null,true)}</div>
+      {picker("Camera",null,true)}
       {previews.map(src=><img key={src} src={src} alt="Uploading"/>)}
       {progress && <p role="status">{progress}</p>}
       {items.map(({id,category},i)=>{
@@ -85,5 +88,6 @@ export function PhotoManager({salonId}){
       })}
     </>}
     {error&&<><p role="alert">{error}</p><button className="button" onClick={load}>Reload photos</button></>}
+    <button className="op-primary" disabled={!!progress} onClick={done}>Done</button>
   </section>;
 }

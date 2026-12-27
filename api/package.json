@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "cross-env NODE_ENV=development node --env-file-if-exists=../.env --env-file-if-exists=.env.development.local --watch server.js",
+    "dev": "cross-env NODE_ENV=development TRIMTIME_DEV_PORT=3917 node --env-file-if-exists=../.env --env-file-if-exists=.env.development.local --watch server.js",
     "start": "node server.js",
     "test": "cross-env NODE_ENV=test node --test --test-concurrency=1 test/*.test.js",
     "db:migrate": "node --env-file=../.env migrate.js",

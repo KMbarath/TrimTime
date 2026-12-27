@@ -98,6 +98,8 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     includeDemo: true
   });
   assert.ok(isolatedDemoDiscovery.rows.some((row) => row.branchId === demoBranchId));
+  const duplicate=await repositories.services.create({salonId,branchId,name:"  CUT ",duration:15,price:50});
+  assert.equal(duplicate.rowCount,0);
   const serviceRows=await repositories.services.listBySalon(salonId);
   assert.equal(serviceRows.rowCount,2);
   const tenantVisits = await repositories.visits.listBySalon(salonId);
@@ -228,6 +230,7 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     assert.ok(approvedOwnerSalons.some((salon)=>salon.id===approvedApplication.salonId));
     const selfOwnerToken=await devLogin("+19990000814","customer");
     const selfSetup={
+      ownerTermsAccepted:true,ownerTermsVersion:"owner-2026-12-25",
       name:"PG Self Service Salon",
       address:"14 Self Service Road",
       locality:"QA Locality",
@@ -826,27 +829,28 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
 
   const assignmentAt = "2030-01-02T10:00:00Z";
   await t.test("assignment protects the full walk-in and configured lead time",async()=>{
-    const booking=await repositories.appointments.create({salonId,barberId,customer:"Reserved",serviceId,startAt:"2030-01-02T10:45:00Z"});
+    const walkStart = "2030-01-02T10:15:00Z"; // 45 minutes before the next reserved slot.
+    const booking=await repositories.appointments.create({salonId,barberId,customer:"Reserved",serviceId,startAt:"2030-01-02T11:00:00Z"});
     const walk=await scheduling.createVisit({salonId,customer:"Counter guest",serviceIds:[serviceId]});
     await pool.query("INSERT INTO salon_policies(salon_id,policy) VALUES($1,$2) ON CONFLICT(salon_id) DO UPDATE SET policy=excluded.policy",[salonId,{appointmentProtectedMinutes:20}]);
-    await assert.rejects(scheduling.assignBarber(walk.id,barberId,null,assignmentAt),/protected/);
-    await assert.rejects(scheduling.assignBarber(walk.id,barberId,null,"2030-01-02T10:20:00Z"),/protected/);
+    await assert.rejects(scheduling.assignBarber(walk.id,barberId,null,walkStart),/protected/);
+    await assert.rejects(scheduling.assignBarber(walk.id,barberId,null,"2030-01-02T10:35:00Z"),/protected/);
     const alternate=crypto.randomUUID();
     await pool.query("INSERT INTO barbers(id,salon_id,branch_id,name) VALUES($1,$2,$3,'Alternate')",[alternate,salonId,branchId]);
     await pool.query("INSERT INTO barber_schedules(barber_id,weekday,starts_at,ends_at) SELECT $1,weekday,starts_at,ends_at FROM barber_schedules WHERE barber_id=$2",[alternate,barberId]);
     const guest=await scheduling.createVisit({salonId,customer:"Walk-in without phone",serviceIds:[serviceId]});
-    await scheduling.assignBarber(guest.id,alternate,null,assignmentAt);
+    await scheduling.assignBarber(guest.id,alternate,null,walkStart);
     await scheduling.extendVisit(guest.id,45);
-    await assert.rejects(scheduling.assignBarber(walk.id,alternate,null,"2030-01-02T11:00:00Z"),/active assignment/);
+    await assert.rejects(scheduling.assignBarber(walk.id,alternate,null,"2030-01-02T11:15:00Z"),/active assignment/);
     await scheduling.setVisitStatus(guest.id,"completed");
-    await scheduling.assignBarber(walk.id,barberId,null,"2030-01-02T09:50:00Z");
+    await scheduling.assignBarber(walk.id,barberId,null,"2030-01-02T10:05:00Z");
     const unsupported=crypto.randomUUID();
     await pool.query("INSERT INTO services(id,salon_id,branch_id,name,duration_minutes,price_inr) VALUES($1,$2,$3,'Unsupported',15,120)",[unsupported,salonId,branchId]);
     await assert.rejects(repositories.visits.addServices(walk.id,[unsupported]),{status:400});
     await assert.rejects(scheduling.markOnTheWay(walk.id),{status:409});
     await scheduling.setVisitStatus(walk.id,"completed");
     const linked=await pool.query("SELECT id FROM visits WHERE appointment_id=$1",[booking.id]);
-    const late=await scheduling.checkIn(linked.rows[0].id,null,"2030-01-02T11:15:00Z");
+    const late=await scheduling.checkIn(linked.rows[0].id,null,"2030-01-02T11:30:00Z");
     assert.equal(late.arrival_classification,"late");
     await repositories.appointments.setStatus(booking.id,"cancelled");
   });

@@ -1326,6 +1326,10 @@ app.post("/api/me/salons", get(async (req, res) => {
   assert(["customer", "owner"].includes(req.auth.role), "Forbidden", 403);
   assert(req.auth.phone, "Verify a mobile number before creating a salon", 403);
   const setup = normalizeSelfSalonSetup(req.body);
+  const ownerTermsVersion = "owner-2026-12-25";
+  assert(req.body.ownerTermsAccepted === true && req.body.ownerTermsVersion === ownerTermsVersion,
+    "Read and accept the current owner terms before creating your salon", 400);
+  const consent = { ownerTermsVersion, ownerTermsAcceptedAt: now() };
   if (postgresMode) {
     const client = await pgRepositories.pool.connect();
     let result;
@@ -1398,8 +1402,11 @@ app.post("/api/me/salons", get(async (req, res) => {
         await client.query(
           `INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details)
            VALUES(gen_random_uuid(),$1,$2,'salon_self_created','salon',$1::uuid::text,$3)`,
-          [salon.rows[0].id, req.auth.id, { branchId: branch.rows[0].id }],
+          [salon.rows[0].id, req.auth.id, { branchId: branch.rows[0].id, ...consent }],
         );
+        await client.query(
+          "INSERT INTO notifications(id,user_id,salon_id,type,payload) VALUES(gen_random_uuid(),$1,$2,'salon_created',$3)",
+          [req.auth.id,salon.rows[0].id,{title:"Salon created",message:"Your salon is ready to set up.",branchId:branch.rows[0].id}]);
         result = {
           created: true,
           salon: apiRow(salon.rows[0]),
@@ -1451,7 +1458,9 @@ app.post("/api/me/salons", get(async (req, res) => {
     data.salonMembers.push({
       salonId: salon.id, userId: req.auth.id, role: "owner", branchId: null,
     });
-    audit(data, req.auth.id, "salon_self_created", "salon", salon.id, { branchId: branch.id });
+    audit(data, req.auth.id, "salon_self_created", "salon", salon.id, { branchId: branch.id, ...consent });
+    data.notifications.push({id:id(),userId:req.auth.id,salonId:salon.id,type:"salon_created",createdAt:now(),
+      payload:{title:"Salon created",message:"Your salon is ready to set up.",branchId:branch.id}});
     await writeData(data);
     return { created: true, salon, branch };
   });
@@ -1468,7 +1477,7 @@ app.get("/api/me/salons", get(async (req, res) => {
     const branchIds = (memberships || []).map((item) => item.branch_id).filter(Boolean);
     const branches = branchIds.length
       ? (await pgRepositories.pool.query(
-        "SELECT id,name,address,latitude,longitude FROM salon_branches WHERE id=ANY($1::uuid[])",
+        "SELECT id,name,address,locality,city,pin_code,latitude,longitude FROM salon_branches WHERE id=ANY($1::uuid[])",
         [branchIds],
       )).rows
       : [];
@@ -1482,6 +1491,9 @@ app.get("/api/me/salons", get(async (req, res) => {
         membershipRole: membership?.role || "super_admin",
         branchName: branch?.name || null,
         branchAddress: branch?.address || null,
+        branchLocality: branch?.locality || null,
+        branchCity: branch?.city || null,
+        branchPinCode: branch?.pin_code || null,
         branchLatitude: branch?.latitude ?? null,
         branchLongitude: branch?.longitude ?? null,
       };
@@ -1501,6 +1513,9 @@ app.get("/api/me/salons", get(async (req, res) => {
       membershipRole: membership?.role || "super_admin",
       branchName: branch?.name || null,
       branchAddress: branch?.address || null,
+      branchLocality: branch?.locality || null,
+      branchCity: branch?.city || null,
+      branchPinCode: branch?.pinCode || null,
       branchLatitude: branch?.latitude ?? null,
       branchLongitude: branch?.longitude ?? null,
     };
@@ -2412,6 +2427,32 @@ if (!postgresMode) {
       if (collection === "barbers" && req.body.userId) {
         return res.status(400).json({error:"Barber accounts must be provisioned and linked through the trusted onboarding process"});
       }
+      if (collection === "services") {
+        const {name}=normalizeServiceUpdate(req.body);
+        assert(name,"Service name is required",400);
+        const {salonId,branchId}=req.body;
+        return mutate(async()=>{
+          const data=await readData();
+          assert(!branchId || data.branches.some(b=>b.id===branchId && b.salonId===salonId),"Invalid branch",400);
+          const key=value=>value.trim().replace(/\s+/g," ").toLowerCase();
+          assert(!data.services.some(item=>item.salonId===salonId && (!branchId||!item.branchId||item.branchId===branchId)
+            && key(item.name)===key(name)),"Service already exists. Check inactive services too.",409);
+          return create(collection,req,res,{name});
+        });
+      }
+      if (collection === "barbers") {
+        const {name, salonId, branchId, serviceIds = []} = req.body;
+        assert(typeof name === "string" && name.trim() && Array.isArray(serviceIds), "Valid name and skills required",400);
+        return mutate(async () => {
+          const data = await readData();
+          assert(!branchId || data.branches.some(b=>b.id===branchId && b.salonId===salonId),"Invalid branch",400);
+          assert(!data.barbers.some(b=>b.salonId===salonId && (b.branchId||null)===(branchId||null)
+            && b.name.trim().toLowerCase()===name.trim().toLowerCase()),"Duplicate barber",409);
+          assert(serviceIds.every(id=>data.services.some(item=>item.id===id && item.salonId===salonId && item.active!==false
+            && (!item.branchId || item.branchId===branchId))),"Invalid service for barber",400);
+          return create(collection,req,res,{name:name.trim()});
+        });
+      }
       await create(collection, req, res);
     }));
   }
@@ -2450,7 +2491,9 @@ if (!postgresMode) {
   }));
   for (const collection of ["notifications", "subscriptions", "complaints"]) {
     app.post(`/api/${collection}`, get(async (req, res) => {
+      if(collection==="notifications") assert(!["support_case_update","salon_created"].includes(req.body.type),"Reserved notification",403);
       if (collection === "complaints") {
+        assert(req.body.type!=="owner_support","Use owner support",403);
         assert(req.auth.role === "customer", "Forbidden", 403);
         req.body.customerId = req.auth.id;
       } else {
@@ -2463,7 +2506,7 @@ if (!postgresMode) {
 } else {
   for (const collection of ["salons","services","barbers"]) {
     const salon=collection==="salons";
-    const columns=collection==="barbers"?"r.id,r.salon_id,r.branch_id,r.name,r.active,r.created_at,r.updated_at":"r.*";
+    const columns=collection==="barbers"?"r.id,r.salon_id,r.branch_id,r.name,r.active,r.created_at,r.updated_at,ARRAY(SELECT bs.service_id FROM barber_services bs WHERE bs.barber_id=r.id) AS service_ids":"r.*";
     const source=salon?"salons r JOIN salons s ON s.id=r.id":
       `${collection} r JOIN salons s ON s.id=r.salon_id LEFT JOIN salon_branches b ON b.id=r.branch_id AND b.salon_id=s.id`;
     app.get("/api/"+collection,get(async(req,res)=>{
@@ -2509,7 +2552,9 @@ if (!postgresMode) {
   }));
   app.post("/api/services", get(async (req,res) => {
     await authorizeSalon(req, req.body.salonId, ["owner", "staff"], req.body.branchId || null);
-    const result=await pgRepositories.services.create(req.body);
+    const {name}=normalizeServiceUpdate(req.body);
+    assert(name,"Service name is required",400);
+    const result=await pgRepositories.services.create({...req.body,name});
     if (!result.rowCount) return res.status(409).json({error:"Duplicate service"});
     await pgRepositories.pool.query("INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'admin_service_created','service',$3,'{}')",[req.body.salonId,req.auth.id,result.rows[0].id]);
     await refreshPgSalonReadiness(req.body.salonId);
@@ -2526,7 +2571,8 @@ if (!postgresMode) {
   app.post("/api/barbers", get(async (req,res) => {
     await authorizeSalon(req, req.body.salonId, ["owner", "staff"], req.body.branchId || null);
     if (req.body.userId) return res.status(400).json({error:"Barber accounts must be provisioned and linked through the trusted onboarding process"});
-    const result=await pgRepositories.barbers.create(req.body);
+    assert(typeof req.body.name==="string" && req.body.name.trim() && Array.isArray(req.body.serviceIds ?? []),"Valid name and skills required",400);
+    const result=await pgRepositories.barbers.create({...req.body,name:req.body.name.trim()});
     if (!result.rowCount) return res.status(409).json({error:"Duplicate barber"});
     await pgRepositories.pool.query("INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'admin_barber_created','barber',$3,'{}')",[req.body.salonId,req.auth.id,result.rows[0].id]);
     await refreshPgSalonReadiness(req.body.salonId);
@@ -2607,7 +2653,9 @@ if (!postgresMode) {
   for (const [collection,table] of [["notifications","notifications"],["subscriptions","subscriptions"],["complaints","complaints"]]) {
     app.get(`/api/${collection}`, get(async (req,res) => res.json(apiRows(await listPgResource(req, collection)))));
     app.post(`/api/${collection}`, get(async (req,res) => {
+      if(collection==="notifications") assert(!["support_case_update","salon_created"].includes(req.body.type),"Reserved notification",403);
       if (collection === "complaints") {
+        assert(req.body.type!=="owner_support","Use owner support",403);
         assert(req.auth.role === "customer", "Forbidden", 403);
         req.body.customerId = req.auth.id;
       } else {
@@ -3011,12 +3059,13 @@ async function listJsonResource(req, collection) {
     if (collection === "notifications") return rows.filter((item) => (item.userId || item.user_id) === req.auth.id);
     return [];
   }
-  if (req.auth.role === "barber" && collection === "notifications") {
+  if (["owner","staff","barber"].includes(req.auth.role) && collection === "notifications") {
     return rows.filter((item) => (item.userId || item.user_id) === req.auth.id);
   }
   if (req.auth.role === "barber" && !["visits", "appointments"].includes(collection)) return [];
   const memberships = await listAccessibleMemberships(req);
   return rows.filter((item) => {
+    if(collection==="complaints" && item.type==="owner_support" && item.customerId!==req.auth.id)return false;
     const salonId = item.salonId || item.salon_id;
     const membership = memberships.find((entry) => entry.salon_id === salonId);
     if (!membership) return false;
@@ -3102,7 +3151,7 @@ async function listPgResource(req, collection) {
     }
     return [];
   }
-  if (req.auth.role === "barber" && collection === "notifications") {
+  if (["owner","staff","barber"].includes(req.auth.role) && collection === "notifications") {
     return (await pgRepositories.pool.query("SELECT * FROM notifications WHERE user_id=$1 ORDER BY created_at DESC", [req.auth.id])).rows;
   }
   if (req.auth.role === "barber" && !["visits", "appointments"].includes(collection)) return [];
@@ -3120,6 +3169,7 @@ async function listPgResource(req, collection) {
     if (collection === "appointments") return rows.filter((row) => barberIds.includes(row.barber_id));
   }
   return rows.filter((row) => {
+    if(collection==="complaints" && row.source_json?.type==="owner_support" && row.customer_id!==req.auth.id)return false;
     const membership = memberships.find((item) => item.salon_id === row.salon_id);
     return membership && (!membership.branch_id || membership.branch_id === row.branch_id);
   });
@@ -3191,7 +3241,8 @@ if (postgresMode) {
     const barber=await pgRepositories.pool.query("SELECT salon_id,branch_id,user_id FROM barbers WHERE id=$1",[req.params.barberId]);
     if (!barber.rowCount) return res.status(404).json({error:"Barber not found"});
     await authorizeBarberSelf(req,barber.rows[0]);
-    if (!req.body.start || !req.body.end || new Date(req.body.start)>=new Date(req.body.end)) return res.status(400).json({error:"Valid start and end required"});
+    if (req.body.action==="resume") return res.json(await pgRepositories.schedules.resumeBreak(req.params.barberId,req.auth.id));
+    if (!(Date.parse(req.body.start)<Date.parse(req.body.end))) return res.status(400).json({error:"Valid start and end required"});
     const result=await pgRepositories.schedules.addLeave(req.params.barberId,req.body,req.auth.id);
     res.status(201).json(apiRow(result.rows[0]));
   }));
@@ -3256,6 +3307,50 @@ if (postgresMode) {
     res.json(apiRows(rows));
   }));
 }
+
+app.get("/api/engine/barbers/:barberId/availability-now", get(async (req,res) => {
+  if (postgresMode) {
+    const barber=await pgRepositories.pool.query("SELECT salon_id,branch_id,user_id FROM barbers WHERE id=$1",[req.params.barberId]);
+    if (!barber.rowCount) return res.status(404).json({error:"Barber not found"});
+    await authorizeBarberSelf(req,barber.rows[0]);
+    const [breakRow,leaveRow,busyRow] = await Promise.all([
+      pgRepositories.pool.query(
+        "SELECT id FROM barber_breaks WHERE barber_id=$1 AND starts_at<=now() AND ends_at>now() LIMIT 1",
+        [req.params.barberId],
+      ),
+      pgRepositories.pool.query(
+        "SELECT id FROM barber_leaves WHERE barber_id=$1 AND starts_at<=now() AND ends_at>now() LIMIT 1",
+        [req.params.barberId],
+      ),
+      pgRepositories.pool.query(
+        "SELECT id FROM visits WHERE assigned_barber_id=$1 AND status IN ('assigned','serving','paused') LIMIT 1",
+        [req.params.barberId],
+      ),
+    ]);
+    const status=breakRow.rowCount?"break":leaveRow.rowCount?"break":busyRow.rowCount?"busy":"free";
+    if (req.query.periods==="1") {
+      const periods=await pgRepositories.pool.query("SELECT starts_at AS start_time,ends_at AS end_time,reason='Break' AS is_break FROM barber_leaves WHERE barber_id=$1 AND ends_at>now() UNION ALL SELECT starts_at,ends_at,false FROM barber_breaks WHERE barber_id=$1 AND ends_at>now() ORDER BY 1",[req.params.barberId]);
+      return res.json({barberId:req.params.barberId,status,periods:apiRows(periods.rows)});
+    }
+    return res.json({ barberId:req.params.barberId,status });
+  }
+  const data=await readData();
+  const barber=(data.barbers||[]).find((item)=>item.id===req.params.barberId);
+  if (!barber) return res.status(404).json({error:"Barber not found"});
+  await authorizeBarberSelf(req,barber);
+  const now=Date.now();
+  const activePeriod=(periods=[])=>periods.some((period)=>{
+    const start=new Date(period.start||period.startsAt||period.starts_at).getTime();
+    const end=new Date(period.end||period.endsAt||period.ends_at).getTime();
+    return Number.isFinite(start)&&Number.isFinite(end)&&start<=now&&end>now;
+  });
+  const busy=(data.visits||[]).some((visit)=>["assigned","serving","paused"].includes(visit.status)
+    && (visit.assignedBarberId||visit.assigned_barber_id)===barber.id);
+  const status=activePeriod(barber.breaks)||activePeriod(barber.unavailability)
+    ?"break":busy?"busy":"free";
+  if (req.query.periods==="1") return res.json({barberId:barber.id,status,periods:[...(barber.unavailability||[]),...(barber.breaks||[])].filter(row=>Date.parse(row.end||row.endsAt)>now).map(row=>({startTime:row.start||row.startsAt,endTime:row.end||row.endsAt,isBreak:row.reason==="Break"}))});
+  return res.json({barberId:barber.id,status});
+}));
 
 app.get("/api/engine/barbers/:barberId/schedule", get(async (req,res) => {
   if (postgresMode) {
@@ -3568,9 +3663,21 @@ app.post("/api/engine/barbers/:barberId/unavailability", get(async (req, res) =>
     const barber = data.barbers.find((item) => item.id === req.params.barberId);
     assert(barber, "Barber not found", 404);
     await authorizeBarberSelf(req, barber);
+    if (req.body.action==="resume") {
+      const active = (barber.unavailability || []).find(item=>item.reason==="Break" && Date.parse(item.start)<Date.now() && Date.parse(item.end)>Date.now());
+      assert(active,"No active break",409);
+      active.end=now();
+      audit(data,actor(req).id,"barber_resumed","barber",barber.id,{});
+      await writeData(data);
+      return {resumed:true};
+    }
     const period = { start: req.body.start, end: req.body.end, reason: req.body.reason || "unavailable" };
     assert(period.start && period.end && new Date(period.start) < new Date(period.end), "Valid start and end required", 400);
     barber.unavailability ||= [];
+    const overlaps = item=>Date.parse(item.start || item.startsAt || item.startAt)<Date.parse(period.end)
+      && Date.parse(item.end || item.endsAt)>Date.parse(period.start);
+    assert(![...barber.unavailability,...(barber.breaks||[])].some(overlaps),"Already unavailable during this time",409);
+    assert(!data.appointments.some(a=>a.barberId===barber.id && !["completed","cancelled","no_show"].includes(a.status) && overlaps(a)),"Conflicts with an existing appointment",409);
     barber.unavailability.push(period);
     audit(data, actor(req).id, "barber_unavailable", "barber", barber.id, period);
     await writeData(data);
@@ -4057,6 +4164,66 @@ app.patch("/api/admin/complaints/:id/status", get(async (req, res) => {
   res.json(result);
 }));
 
+app.patch("/api/notifications/:id/read", get(async (req,res) => {
+  if (postgresMode) {
+    const result=await pgRepositories.pool.query(
+      "UPDATE notifications SET read_at=COALESCE(read_at,now()) WHERE id=$1 AND user_id=$2 RETURNING id,read_at",
+      [req.params.id,req.auth.id]);
+    assert(result.rowCount,"Notification not found",404);
+    return res.json(apiRow(result.rows[0]));
+  }
+  const result=await mutate(async()=>{
+    const data=await readData();
+    const item=data.notifications.find(n=>n.id===req.params.id && (n.userId||n.user_id)===req.auth.id);
+    assert(item,"Notification not found",404);
+    item.readAt ||= now();
+    await writeData(data);
+    return {id:item.id,readAt:item.readAt};
+  });
+  res.json(result);
+}));
+
+async function ownerSupportScope(req) {
+  assert(req.auth.role==="owner","Forbidden",403);
+  await authorizeSalon(req,req.params.salonId,["owner"],req.query.branchId||null);
+}
+
+app.get("/api/me/salons/:salonId/support",get(async(req,res)=>{
+  await ownerSupportScope(req);
+  const salonId=req.params.salonId;
+  if(postgresMode){
+    const rows=await pgRepositories.pool.query(
+      `SELECT c.id,c.details,c.created_at,c.status,
+       ARRAY(SELECT n.payload->>'message' FROM notifications n WHERE n.user_id=c.customer_id
+         AND n.salon_id=c.salon_id AND n.type='support_case_update'
+         AND n.payload->>'complaintId'=c.id::text AND n.payload->>'action' IN ('reply','resolve') ORDER BY n.created_at) AS replies
+       FROM complaints c WHERE c.salon_id=$1 AND c.customer_id=$2 AND c.source_json->>'type'='owner_support'
+       ORDER BY c.created_at DESC`,[salonId,req.auth.id]);
+    return res.json(apiRows(rows.rows));
+  }
+  const data=await readData();
+  res.json(data.complaints.filter(c=>c.type==="owner_support"&&c.salonId===salonId&&c.customerId===req.auth.id)
+    .reverse().map(({id,status,details,createdAt})=>({id,status,details,createdAt,
+      replies:data.notifications.filter(n=>n.userId===req.auth.id&&n.salonId===salonId&&n.type==="support_case_update"&&
+        n.payload?.complaintId===id&&["reply","resolve"].includes(n.payload.action)).map(n=>n.payload.message)})));
+}));
+
+app.post("/api/me/salons/:salonId/support",get(async(req,res)=>{
+  await ownerSupportScope(req);
+  const {subject,details}=req.body||{};
+  assert(typeof subject==="string"&&subject.trim().length>=3&&subject.length<=100&&
+    typeof details==="string"&&details.trim().length>=5&&details.length<=1800,"Check subject and description",400);
+  const item={id:id(),salonId:req.params.salonId,customerId:req.auth.id,type:"owner_support",
+    details:subject.trim()+"\n"+details.trim(),status:"open",createdAt:now()};
+  if(postgresMode) await pgRepositories.complaints.create(item);
+  else await mutate(async()=>{
+    const data=await readData();
+    data.complaints.push(item);
+    await writeData(data);
+  });
+  res.status(201).json({id:item.id,status:item.status});
+}));
+
 app.get("/api/admin/complaints/:id/case", get(async (req, res) => {
   assert(req.auth.role === "super_admin", "Forbidden", 403);
   if (postgresMode) {
@@ -4239,7 +4406,7 @@ export { app };
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const port = process.env.PORT || 3001;
+  const port = process.env.PORT || (developmentEnvironment && process.env.TRIMTIME_DEV_PORT) || 3001;
   const bindAddress = runtimeConfig.isolated || (developmentEnvironment && devAuth) ? "127.0.0.1" : undefined;
   app.listen(port, bindAddress, () => console.log(`TrimTime API listening on ${port}`));
 }
