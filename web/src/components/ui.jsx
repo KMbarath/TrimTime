@@ -1,4 +1,87 @@
 import React from "react";
+import { createPortal } from "react-dom";
+
+const FeedbackContext = React.createContext(null);
+
+export function FeedbackProvider({ children }) {
+  const [toast, setToast] = React.useState(null);
+  const toastRef = React.useRef(null);
+  const timer = React.useRef(null);
+  const nextId = React.useRef(0);
+  const suppressUntil = React.useRef(0);
+
+  const dismiss = React.useCallback(() => {
+    const currentToast = toastRef.current;
+    window.clearTimeout(timer.current);
+    toastRef.current = null;
+    timer.current = null;
+    setToast(null);
+    currentToast?.onDismiss?.();
+  }, []);
+
+  const notify = React.useCallback((message, type, onDismiss, action) => {
+    if (!message || Date.now() < suppressUntil.current) return;
+    const currentToast = toastRef.current;
+    if (currentToast?.message === message && currentToast.type === type) {
+      if (onDismiss) currentToast.onDismiss = onDismiss;
+      currentToast.action = action;
+      return;
+    }
+
+    window.clearTimeout(timer.current);
+    const nextToast = { id: ++nextId.current, message, type, onDismiss, action };
+    toastRef.current = nextToast;
+    setToast(nextToast);
+    timer.current = window.setTimeout(() => {
+      if (toastRef.current?.id !== nextToast.id) return;
+      toastRef.current = null;
+      timer.current = null;
+      setToast(null);
+      nextToast.onDismiss?.();
+    }, 7000);
+  }, []);
+
+  React.useEffect(() => () => window.clearTimeout(timer.current), []);
+  React.useEffect(() => {
+    const handlePageChange = () => {
+      suppressUntil.current = Date.now() + 300;
+      const currentToast = toastRef.current;
+      window.clearTimeout(timer.current);
+      toastRef.current = null;
+      timer.current = null;
+      setToast(null);
+      currentToast?.onDismiss?.();
+    };
+    window.addEventListener("trimtime:page-changed", handlePageChange);
+    return () => window.removeEventListener("trimtime:page-changed", handlePageChange);
+  }, []);
+  const portalTarget = typeof document === "undefined"
+    ? null
+    : document.querySelector("dialog[open]") || document.body;
+
+  return (
+    <FeedbackContext.Provider value={notify}>
+      {children}
+      {toast && portalTarget && createPortal(
+        <div className={`feedback-toast feedback-toast-${toast.type}`} role={toast.type === "error" ? "alert" : "status"}>
+          <span className="feedback-toast-icon" aria-hidden="true">{toast.type === "error" ? "!" : "✓"}</span>
+          <p>{toast.message}</p>
+          {toast.action && <button
+            type="button"
+            className="feedback-toast-action"
+            onClick={() => {
+              const action = toast.action;
+              dismiss();
+              action.onClick();
+            }}
+          >{toast.action.label}</button>}
+          <button type="button" aria-label="Dismiss notification" onClick={dismiss}>×</button>
+        </div>,
+        portalTarget,
+      )}
+    </FeedbackContext.Provider>
+  );
+}
 
 export function Field({ label, hint, children, ...props }) {
   const generatedId = React.useId();
@@ -42,13 +125,24 @@ export function StatusPill({ status }) {
   return <span className={`status-pill status-${value}`}>{String(status || "Unknown").replaceAll("_", " ")}</span>;
 }
 
-export function Feedback({ error, success }) {
-  if (!error && !success) return null;
-  return (
-    <p className={`feedback ${error ? "feedback-error" : "feedback-success"}`} role={error ? "alert" : "status"}>
-      {error || success}
-    </p>
-  );
+export function Feedback({ error, success, onDismiss, action }) {
+  const notify = React.useContext(FeedbackContext);
+  const message = error || success;
+  const type = error ? "error" : "success";
+  const onDismissRef = React.useRef(onDismiss);
+  onDismissRef.current = onDismiss;
+  const actionRef = React.useRef(action);
+  actionRef.current = action;
+
+  React.useEffect(() => {
+    if (message && notify) {
+      notify(message, type, () => onDismissRef.current?.(), action
+        ? { label: action.label, onClick: () => actionRef.current?.onClick?.() }
+        : null);
+    }
+  }, [message, notify, type]);
+
+  return null;
 }
 
 export function triggerHaptic() {

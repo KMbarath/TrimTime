@@ -121,6 +121,9 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     assert.ok(services.some((service)=>service.duration===30));
     const availability=await fetch(`${base}/api/availability?salonId=${salonId}&branchId=${branchId}&serviceIds=${serviceId}&date=2030-01-02`).then((r)=>r.json());
     assert.ok(availability.slots.some((slot)=>slot.startAt==="2030-01-02T10:00:00.000Z"&&slot.barberId===barberId));
+    const starts=availability.slots.map((slot)=>new Date(slot.startAt).getTime()).sort((a,b)=>a-b);
+    assert.ok(starts.length>1);
+    assert.ok(starts.slice(1).every((start,index)=>start-starts[index]===30*60_000));
     const discovery=await fetch(`${base}/api/discovery?q=koramangala&service=cut`).then((r)=>r.json());
     const branchLocation=discovery.items.find((item)=>item.branchId===branchId);
     assert.ok(branchLocation);

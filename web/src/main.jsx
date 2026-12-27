@@ -9,7 +9,7 @@ import {
   CustomerWorkspace,
   OwnerWorkspace
 } from "./components/Workspaces.jsx";
-import { Feedback } from "./components/ui.jsx";
+import { Feedback, FeedbackProvider } from "./components/ui.jsx";
 import { CustomerLanguage, translate } from "./locale.js";
 import "./styles.css";
 
@@ -37,6 +37,31 @@ const customerNavigation = [
   { id: "history", label: "History" },
   { id: "profile", label: "Profile" }
 ];
+
+const customerPageTitles = {
+  explore: "Explore",
+  book: "Book an appointment",
+  qr: "Scan salon QR",
+  bookings: "Bookings",
+  saved: "Saved salons",
+  history: "Visit history",
+  profile: "Profile",
+  notifications: "Notifications",
+  reviews: "Your reviews",
+  onboarding: "Salon setup"
+};
+const customerBackTargets = {
+  explore: "bookings",
+  book: "explore",
+  qr: "explore",
+  bookings: "explore",
+  saved: "explore",
+  history: "bookings",
+  profile: "explore",
+  notifications: "profile",
+  reviews: "profile",
+  onboarding: "profile"
+};
 
 const customerPageIds = new Set([
   ...customerNavigation.map((item) => item.id),
@@ -151,6 +176,7 @@ function App() {
   const [page, setPage] = useState("discover");
   const [qrLaunchCode, setQrLaunchCode] = useState("");
   const restoreScroll = useRef(0);
+  const previousCustomerPage = useRef(null);
   useLayoutEffect(() => {
     window.scrollTo(0, restoreScroll.current);
     restoreScroll.current = 0;
@@ -168,16 +194,33 @@ function App() {
   useEffect(() => {
     const root = document.documentElement;
     let idleTimer;
+    let customerIdleTimer;
+    let previousScrollY = window.scrollY;
     const handleScroll = () => {
-      root.classList.add("trimtime-is-scrolling");
+      const currentScrollY = window.scrollY;
+      window.clearTimeout(customerIdleTimer);
+      if (currentScrollY > 8) {
+        root.classList.add("trimtime-customer-header-active", "trimtime-customer-scrolling");
+        customerIdleTimer = window.setTimeout(() => root.classList.remove("trimtime-customer-scrolling"), 240);
+      } else {
+        root.classList.remove("trimtime-customer-header-active", "trimtime-customer-scrolling");
+      }
+      if (currentScrollY <= 8 || currentScrollY < previousScrollY) {
+        root.classList.remove("trimtime-is-scrolling");
+      } else if (currentScrollY > previousScrollY) {
+        root.classList.add("trimtime-is-scrolling");
+      }
+      previousScrollY = currentScrollY;
       window.clearTimeout(idleTimer);
-      idleTimer = window.setTimeout(() => root.classList.remove("trimtime-is-scrolling"), 280);
+      idleTimer = window.setTimeout(() => root.classList.remove("trimtime-is-scrolling"), 160);
     };
     document.addEventListener("scroll", handleScroll, { capture: true, passive: true });
     return () => {
       document.removeEventListener("scroll", handleScroll, true);
       window.clearTimeout(idleTimer);
+      window.clearTimeout(customerIdleTimer);
       root.classList.remove("trimtime-is-scrolling");
+      root.classList.remove("trimtime-customer-header-active", "trimtime-customer-scrolling");
     };
   }, []);
 
@@ -284,6 +327,7 @@ function App() {
       setError("");
       setRestoreError("");
       setLoading(false);
+      window.dispatchEvent(new Event("trimtime:page-changed"));
       setPage("signin");
       window.history.replaceState({ trimtimeSignedOut: true }, "", `${window.location.pathname}#/signin`);
     }
@@ -328,6 +372,7 @@ function App() {
     const syncQrRoute = () => {
       if (["customer", "owner"].includes(user.role) && workspaceMode === "customer"
           && routePageFromHash() === "qr") {
+        window.dispatchEvent(new Event("trimtime:page-changed"));
         setPage("qr");
         setQrLaunchCode(qrCodeFromHash());
       }
@@ -342,7 +387,10 @@ function App() {
     const handlePopState = (event) => {
       restoreScroll.current = event.state?.scrollY || 0;
       const nextPage = event.state?.trimtimePage || routePageFromHash();
-      if (typeof nextPage === "string") setPage(nextPage);
+      if (typeof nextPage === "string") {
+        window.dispatchEvent(new Event("trimtime:page-changed"));
+        setPage(nextPage);
+      }
     };
     window.addEventListener("popstate", handlePopState);
     return () => {
@@ -439,19 +487,26 @@ function App() {
     setQrLaunchCode(qrCode);
     const nextPage = qrLaunchRequested ? "qr" : navigation[0]?.id || "account";
     window.history.replaceState({ trimtimePage: nextPage }, "", `#/${encodeURIComponent(nextPage)}`);
+    window.dispatchEvent(new Event("trimtime:page-changed"));
     setPage(nextPage);
     setUser(nextUser);
   }
 
-  function navigatePage(nextPage) {
+  function navigatePage(nextPage, { recordPrevious = true } = {}) {
     if (!nextPage) return;
     if (routePageFromHash() === nextPage) {
       setPage(nextPage);
       return;
     }
+    if (recordPrevious && user
+        && (user.role === "customer" || (user.role === "owner" && workspaceMode === "customer"))
+        && customerPageIds.has(page) && customerPageIds.has(nextPage) && page !== nextPage) {
+      previousCustomerPage.current = page;
+    }
     restoreScroll.current = 0;
     window.history.replaceState({ ...window.history.state, scrollY: window.scrollY }, "");
     window.history.pushState({ trimtimePage: nextPage }, "", `#/${encodeURIComponent(nextPage)}`);
+    window.dispatchEvent(new Event("trimtime:page-changed"));
     setPage(nextPage);
   }
 
@@ -494,7 +549,7 @@ function App() {
       <div className="splash-lockup">
         <strong>Trim<span>Time</span></strong>
       </div>
-      <p role="alert">{restoreError}</p>
+      <Feedback error={restoreError} />
       <button type="button" className="button" onClick={() => setRestoreAttempt(value => value + 1)}>Try again</button>
     </main>;
   }
@@ -516,6 +571,15 @@ function App() {
   const activeNavigationPage = activeRole === "customer"
     ? customerPrimaryPage(currentPage)
     : activeRole === "owner" ? ownerPrimaryPage(currentPage) : currentPage;
+  const customerHeaderTitle = translate(customerLocale, customerPageTitles[currentPage] || "Explore");
+  function goBackFromCustomerPage() {
+    const previousPage = previousCustomerPage.current;
+    previousCustomerPage.current = null;
+    const targetPage = previousPage && previousPage !== currentPage
+      ? previousPage
+      : customerBackTargets[currentPage] || "explore";
+    navigatePage(targetPage, { recordPrevious: false });
+  }
   const initial = (user.displayName || user.name || "T").trim().slice(0, 1).toUpperCase();
   let workspace;
   const workspaceUser = { ...user, role: activeRole };
@@ -534,7 +598,7 @@ function App() {
 
   return (
     <CustomerLanguage.Provider value={customerLocale}>
-    <div className={`app-shell${activeRole === "customer" && ["explore", "book", "qr"].includes(currentPage) ? " customer-explore-shell" : ""}${activeRole === "customer" && currentPage === "book" ? " customer-booking-shell" : ""}${activeRole === "customer" && currentPage === "bookings" ? " customer-bookings-shell" : ""}${activeRole === "customer" && currentPage === "saved" ? " customer-saved-shell" : ""}${activeRole === "customer" && currentPage === "history" ? " customer-history-shell" : ""}${activeRole === "customer" && currentPage === "profile" ? " customer-profile-shell" : ""}${activeRole === "customer" && currentPage === "onboarding" ? " customer-onboarding-shell" : ""}${["owner","staff"].includes(activeRole) ? " owner-shell" : ""}`}>
+    <div className={`app-shell${activeRole === "customer" ? " customer-client-shell" : ""}${activeRole === "customer" && ["explore", "book", "qr"].includes(currentPage) ? " customer-explore-shell" : ""}${activeRole === "customer" && currentPage === "book" ? " customer-booking-shell" : ""}${activeRole === "customer" && currentPage === "bookings" ? " customer-bookings-shell" : ""}${activeRole === "customer" && currentPage === "saved" ? " customer-saved-shell" : ""}${activeRole === "customer" && currentPage === "history" ? " customer-history-shell" : ""}${activeRole === "customer" && currentPage === "profile" ? " customer-profile-shell" : ""}${activeRole === "customer" && currentPage === "onboarding" ? " customer-onboarding-shell" : ""}${["owner","staff"].includes(activeRole) ? " owner-shell" : ""}`}>
       <aside className="sidebar">
         <button className="brand-lockup brand-button" onClick={() => navigatePage(navigation[0]?.id || "profile")} aria-label="TrimTime home">
           <span className="brand-mark">T</span><span>TrimTime</span>
@@ -558,6 +622,17 @@ function App() {
         </div>
       </aside>
       <div className="main-column">
+        {activeRole === "customer" && currentPage !== "explore" && (
+          <header className="customer-floating-header" aria-label="Customer page navigation">
+            <button type="button" className="customer-floating-back" onClick={goBackFromCustomerPage} aria-label={`Back from ${customerHeaderTitle}`}>
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M19 12H5m7 7-7-7 7-7" />
+              </svg>
+            </button>
+            <h1>{customerHeaderTitle}</h1>
+            <span className="customer-floating-mark" aria-hidden="true">T</span>
+          </header>
+        )}
         <header className="topbar">
           <div className="mobile-brand"><span className="brand-mark">T</span><strong>TrimTime</strong></div>
           <div className="topbar-context"><span className="status-dot" /> Connected workspace</div>
@@ -568,7 +643,7 @@ function App() {
             <span>{roleLabel(activeRole)}</span>
           </div>
         </header>
-        {error && <div className="global-error" role="alert"><Feedback error={error} /><button onClick={() => setError("")} aria-label="Dismiss error">×</button></div>}
+        <Feedback error={error} onDismiss={() => setError("")} />
         <main className="main-content">
           {workspace}
         </main>
@@ -590,4 +665,8 @@ function App() {
   );
 }
 
-createRoot(document.getElementById("root")).render(<App />);
+createRoot(document.getElementById("root")).render(
+  <FeedbackProvider>
+    <App />
+  </FeedbackProvider>
+);

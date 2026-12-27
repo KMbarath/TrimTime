@@ -1,6 +1,10 @@
-import { defineConfig } from "vite";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { defineConfig, loadEnv } from "vite";
 
-const port = Number(process.env.TRIMTIME_API_PORT || 3917);
+const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const rootEnv = loadEnv("development", projectRoot, "");
+const port = Number(process.env.TRIMTIME_API_PORT || process.env.PORT || rootEnv.PORT || 3001);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid TRIMTIME_API_PORT");
 
 // Keep the browser Origin and Host intact for the API's CSRF and test-mode checks.

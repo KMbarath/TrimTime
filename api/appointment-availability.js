@@ -1,4 +1,9 @@
-import { ACTIVE_VISIT_STATUSES, hasSkill, visitDuration } from "./scheduling.js";
+import {
+  ACTIVE_VISIT_STATUSES,
+  APPOINTMENT_SLOT_INTERVAL_MINUTES,
+  hasSkill,
+  visitDuration,
+} from "./scheduling.js";
 
 function fail(message, status = 400) {
   const error = new Error(message);
@@ -112,7 +117,7 @@ export function buildJsonAppointmentAvailability(data, options) {
     && (!effectiveBranchId || !barber.branchId || barber.branchId === effectiveBranchId)
     && (!barberId || barber.id === barberId)
     && serviceIds.every((id) => hasSkill(barber, id)));
-  const intervalMinutes = 15;
+  const intervalMinutes = APPOINTMENT_SLOT_INTERVAL_MINUTES;
   const now = Date.now();
   const slots = [];
 

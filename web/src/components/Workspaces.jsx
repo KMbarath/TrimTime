@@ -843,8 +843,8 @@ function CustomerWorkspace({
       } else {
         setRemovedSavedSalon(null);
       }
-      setSuccess(isSaved ? "Salon removed from Saved." : "Salon added to Saved.");
       await refresh();
+      setSuccess(isSaved ? "Salon removed from Saved." : "Salon added to Saved.");
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -1150,17 +1150,21 @@ function CustomerWorkspace({
       }
       await refresh();
       setStartAt("");
-      if (bookingChannel === "qr" && createdVisit?.id) {
+      if (mode === "appointment") {
+        setPage("bookings");
+      } else if (bookingChannel === "qr" && createdVisit?.id) {
         setPage("bookings");
         openTracker(createdVisit.id);
       }
     } catch (requestError) {
-      if (requestError.status === 409 && mode === "appointment") {
+      const activeVisitConflict = requestError.status === 409 && /active visit/i.test(requestError.message);
+      if (requestError.status === 409 && mode === "appointment" && !activeVisitConflict) {
         setStartAt("");
         setAvailabilitySlots([]);
         setAvailabilityRefreshToken((token) => token + 1);
       }
-      setError(requestError.message);
+      if (activeVisitConflict) setError("You already have an active visit. Finish or cancel it before booking again.");
+      else setError(requestError.message);
     } finally {
       if (!checkoutOpen) setBusy(false);
     }
@@ -1316,37 +1320,25 @@ function CustomerWorkspace({
             </button>
           </div>
         </header>
-        <div className={`customer-explore-intro${viewMode === "map" ? " map-mode-intro" : ""}`}>
-          {viewMode === "map" ? (
-            <>
-              <h1>Explore map</h1>
-              <button type="button" className="customer-map-area-picker" aria-label={`Choose search location. Current: ${mapAreaLabel}`} onClick={() => { stopLocationRequest(); setLocationPickerOpen(true); }}>
-                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z" /><circle cx="12" cy="10" r="2.5" /></svg>
-                <span>{mapAreaLabel}</span>
-                {selectedLocation?.isOpen === true && <span className="open">Open</span>}
-                {selectedLocation?.isOpen === false && <span className="closed">Closed</span>}
-                <svg className="customer-map-area-chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m7 10 5 5 5-5" /></svg>
-              </button>
-            </>
-          ) : (
-            <>
-              <div className="customer-premium-pill">
-                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="m3 8 4 3 5-7 5 7 4-3-2 12H5L3 8Z" /><path d="M5 16h14" />
-                </svg>
-                <span>Premium</span>
-              </div>
-              <h1>Your next cut, sorted.</h1>
-            </>
-          )}
-        </div>
+        {viewMode === "map" && (
+          <div className="customer-explore-intro map-mode-intro">
+            <h1>Explore map</h1>
+            <button type="button" className="customer-map-area-picker" aria-label={`Choose search location. Current: ${mapAreaLabel}`} onClick={() => { stopLocationRequest(); setLocationPickerOpen(true); }}>
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z" /><circle cx="12" cy="10" r="2.5" /></svg>
+              <span>{mapAreaLabel}</span>
+              {selectedLocation?.isOpen === true && <span className="open">Open</span>}
+              {selectedLocation?.isOpen === false && <span className="closed">Closed</span>}
+              <svg className="customer-map-area-chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m7 10 5 5 5-5" /></svg>
+            </button>
+          </div>
+        )}
         <div className="customer-discovery-search">
           <label className="customer-search-field">
             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><circle cx="10.8" cy="10.8" r="6.8" /><path d="m16 16 4.5 4.5" /></svg>
             <input
               type="search"
               aria-label="Search salons, services, locality, city or PIN code"
-              placeholder="Salon, service, area or 6-digit PIN"
+              placeholder="Salon, service, area or PIN"
               value={query}
               onChange={(event) => setQuery(event.target.value)}
             />
@@ -1705,17 +1697,18 @@ function CustomerWorkspace({
         <div className="page-intro compact-intro">
           <div><h1>Saved salons</h1><p>Your favorite places</p></div>
         </div>
-        <Feedback error={error} success={success} />
-        <div className="owner-team-tabs" role="tablist" aria-label="Team status">
-          <button type="button" role="tab" aria-selected="true" className="selected">All staff</button>
-          <button type="button" role="tab" aria-selected="false">Ready</button>
-          <button type="button" role="tab" aria-selected="false">Busy</button>
-          <button type="button" role="tab" aria-selected="false">Break</button>
-        </div>
-        {removedSavedSalon && <div className="saved-undo-banner" role="status">
-          <span>{removedSavedSalon.name} removed</span>
-          <button type="button" disabled={busy} onClick={() => toggleSavedSalon(removedSavedSalon.id)}>Undo</button>
-        </div>}
+        <Feedback
+          error={error}
+          success={success}
+          onDismiss={() => {
+            setError("");
+            setSuccess("");
+            setRemovedSavedSalon(null);
+          }}
+          action={removedSavedSalon && success === "Salon removed from Saved."
+            ? { label: "Undo", onClick: () => { void toggleSavedSalon(removedSavedSalon.id); } }
+            : null}
+        />
         <div className="saved-toolbar">
           <label className="saved-search">
             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
@@ -1734,11 +1727,9 @@ function CustomerWorkspace({
             setSavedFilterSheetOpen(true);
           }}>Filters</button>
         </div>
-        {(savedDiscoveryError || savedDiscoveryLoading) && (
-          <p className={savedDiscoveryError ? "feedback feedback-error" : "loading-inline"} role={savedDiscoveryError ? "alert" : "status"}>
-            {savedDiscoveryError || "Updating saved salon details…"}
-          </p>
-        )}
+        {savedDiscoveryError
+          ? <Feedback error={savedDiscoveryError} />
+          : savedDiscoveryLoading && <p className="loading-inline" role="status">Updating saved salon details…</p>}
         {dataLoading ? <div className="loading-inline" role="status">Loading saved salons…</div>
           : savedDiscoveryLoading && savedDiscovery.length === 0 && !savedDiscoveryError
             ? <div className="loading-inline" role="status">Finding current salon details…</div>
@@ -2001,13 +1992,15 @@ function CustomerWorkspace({
                   <div className="booking-section-heading">
                     <h2 id="booking-times-heading">Available time</h2>
                     {appointmentSlots.length > 3 && (
-                      <button type="button" className="booking-text-action" aria-expanded={showAllSlots} onClick={() => setShowAllSlots((shown) => !shown)}>
-                        {showAllSlots ? "Show fewer" : `All ${appointmentSlots.length}`}
-                      </button>
+                      showAllSlots
+                        ? <span className="booking-times-count">{appointmentSlots.length} available</span>
+                        : <button type="button" className="booking-text-action" aria-expanded="false" onClick={() => setShowAllSlots(true)}>
+                          All {appointmentSlots.length}
+                        </button>
                     )}
                   </div>
                   {availabilityLoading ? <p className="loading-inline" role="status">Checking live barber schedules…</p>
-                    : availabilityError ? <p className="inline-error" role="alert">{availabilityError}</p>
+                    : availabilityError ? <Feedback error={availabilityError} />
                       : availabilitySlots.length ? (
                         <div className="booking-time-options" role="group" aria-label="Available appointment times">
                           {slotsToShow.map((slot) => {
@@ -2029,6 +2022,11 @@ function CustomerWorkspace({
                       ) : selectedServiceIds.length
                         ? <p className="inline-note">No appointment slots are available for this date and service selection.</p>
                         : <p className="inline-note">Choose one or more services to check live availability.</p>}
+                  {showAllSlots && appointmentSlots.length > 3 && (
+                    <button type="button" className="booking-text-action booking-show-fewer" aria-expanded="true" onClick={() => setShowAllSlots(false)}>
+                      Show fewer
+                    </button>
+                  )}
                 </section>
               </>
             )}
@@ -2757,7 +2755,7 @@ function AccountWorkspace({
 
   if (!isCustomer) {
     return (
-      <section className="workspace narrow-workspace">
+      <section className="workspace narrow-workspace owner-account-workspace">
         <div className="page-intro compact-intro"><div><p className="eyebrow">Your account</p><h1>Profile</h1><p>Verified identity and account role.</p></div></div>
         <Card className="profile-card">
           <div className="profile-avatar">{(user.phone || "T").slice(-2)}</div>
@@ -4177,7 +4175,7 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
         <div className="availability-picker">
           <h3>Available appointment times</h3>
           {ownerAvailabilityLoading?<p className="loading-inline" role="status">Checking live barber schedules…</p>
-            :ownerAvailabilityError?<p className="inline-error" role="alert">{ownerAvailabilityError}</p>
+            :ownerAvailabilityError?<Feedback error={ownerAvailabilityError} />
               :ownerAppointmentSlots.length>0?<div className="availability-slot-list">
                 {ownerAppointmentSlots.map((slot)=>{
                   const selected=ownerAppointmentSlot?.startAt===slot.startAt&&ownerAppointmentSlot?.barberId===slot.barberId;

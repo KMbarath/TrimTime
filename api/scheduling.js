@@ -1,3 +1,4 @@
+export const APPOINTMENT_SLOT_INTERVAL_MINUTES = 30;
 export const ACTIVE_VISIT_STATUSES = ["requested", "on_the_way", "checked_in", "waiting", "assigned", "serving", "paused"];
 export const TERMINAL_VISIT_STATUSES = ["completed", "cancelled", "no_show"];
 

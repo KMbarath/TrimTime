@@ -1,4 +1,4 @@
-import {validateTransition} from "../scheduling.js";
+import {APPOINTMENT_SLOT_INTERVAL_MINUTES,validateTransition} from "../scheduling.js";
 import pg from "pg";
 import { databasePoolOptions } from "../config.js";
 
@@ -165,7 +165,7 @@ export function createRepositories(databaseUrl, options = {}) {
          CROSS JOIN LATERAL generate_series(
            candidate.opens_at,
            candidate.closes_at-candidate.duration_minutes*interval '1 minute',
-           interval '15 minutes'
+           $9::integer*interval '1 minute'
          ) AS slot(start_at)
        )
        SELECT slots.barber_id,slots.barber_name,slots.start_at,slots.end_at,slots.duration_minutes
@@ -202,7 +202,7 @@ export function createRepositories(databaseUrl, options = {}) {
              AND period.starts_at<slots.end_at AND period.ends_at>slots.start_at
          )
        ORDER BY slots.start_at,slots.barber_name`,
-      [salonId, effectiveBranchId, date, serviceIds, durationMinutes, barberId, context.rows[0].timezone, excludeAppointmentId],
+      [salonId, effectiveBranchId, date, serviceIds, durationMinutes, barberId, context.rows[0].timezone, excludeAppointmentId, APPOINTMENT_SLOT_INTERVAL_MINUTES],
     );
     return {
       salonId,

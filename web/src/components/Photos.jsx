@@ -2,19 +2,20 @@ import React, {useEffect,useRef,useState} from "react";
 import {request,API_BASE_URL} from "../api.js";
 
 export const photoUrl=id=>/^[a-f0-9-]{36}$/i.test(id||"") ? API_BASE_URL+"/api/photos/"+id : null;
-export function Cover({src}){
+export function Cover({src, fallbackLabel="T"}){
   const [failed,fail]=useState("");
-  return src && src!==failed ? <img loading="lazy" alt="" src={src} onError={()=>fail(src)}/> : <span className="salon-detail-hero-fallback">TrimTime</span>;
+  return src && src!==failed ? <img loading="lazy" alt="" src={src} onError={()=>fail(src)}/> : <span className="salon-detail-hero-fallback">{fallbackLabel}</span>;
 }
 
 export function PhotoStrip({location,imageUrl}){
   const [selected,select]=useState(null);
+  const fallbackLabel = location.name?.trim().slice(0,1).toUpperCase() || "T";
   const photos=[...new Set([...(location.photoIds||[]).map(photoUrl),imageUrl].filter(Boolean))];
   const dialog=useRef();
   return <div className="salon-detail-hero photo-strip">
-    {!photos.length && <Cover/>}
+    {!photos.length && <Cover fallbackLabel={fallbackLabel}/>}
     {photos.map((src,i)=><button type="button" key={src} aria-label={"View photo "+(i+1)} onClick={()=>{select(src);dialog.current.showModal();}}>
-      <Cover src={src}/>{photos.length>1&&<small>{i+1} / {photos.length}</small>}</button>)}
+      <Cover src={src} fallbackLabel={fallbackLabel}/>{photos.length>1&&<small>{i+1} / {photos.length}</small>}</button>)}
     <dialog ref={dialog} className="photo-preview" aria-label="Salon photo">
       <button className="button" type="button" onClick={()=>dialog.current.close()}>Close</button>
       <Cover src={selected}/>

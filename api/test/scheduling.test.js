@@ -366,6 +366,13 @@ test("public appointment availability uses barber skills and configured schedule
   const cut = await api("GET", "/api/availability?salonId=SALON&serviceIds=CUT&date=2030-01-03", undefined, {});
   assert.equal(cut.status, 200);
   assert.ok(cut.body.slots.some((slot) => slot.barberId === "B1"));
+  const barberOneStarts = cut.body.slots
+    .filter((slot) => slot.barberId === "B1")
+    .map((slot) => new Date(slot.startAt).getTime())
+    .sort((a, b) => a - b);
+  assert.ok(barberOneStarts.length > 1);
+  assert.ok(barberOneStarts.slice(1).every((start, index) =>
+    start - barberOneStarts[index] === 30 * 60_000));
   const color = await api("GET", "/api/availability?salonId=SALON&serviceIds=COLOR&date=2030-01-03", undefined, {});
   assert.equal(color.status, 200);
   assert.ok(color.body.slots.length > 0);
