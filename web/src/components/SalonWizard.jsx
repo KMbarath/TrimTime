@@ -1,6 +1,7 @@
 import React, { lazy, Suspense, useEffect, useRef, useState } from "react";
 import BottomSheet from "./BottomSheet.jsx";
 import { forwardGeocode, readDeviceLocation, reverseGeocode } from "./location.js";
+import { loadCustomerLocation } from "./customerLocation.js";
 
 const MapView = lazy(() => import("./MapView.jsx"));
 const key = import.meta.env.VITE_GEOAPIFY_API_KEY || import.meta.env.VITE_GEOAPIFY_KEY || "";
@@ -13,30 +14,80 @@ async function lookup(kind, params, signal) {
 
 export default function SalonWizard({ application, user, submit, busy }) {
   const draftKey = `trimtime.owner-draft.${user?.id || "anonymous"}`;
-  const [data, setData] = useState(() => {
+  const [initialLocation] = useState(() => {
     let draft = {};
     try { draft = JSON.parse(localStorage.getItem(draftKey) || "{}"); } catch {}
+    const savedCustomerLocation = loadCustomerLocation(user?.id);
+    const applicationHasLocation = Boolean(application?.address
+      || (application?.latitude != null && application?.longitude != null));
+    const draftHasLocation = Boolean(draft.address
+      || (draft.latitude != null && draft.longitude != null));
+    const useCustomerLocation = Boolean(savedCustomerLocation
+      && !applicationHasLocation && !draftHasLocation);
     return {
+      fromCustomer: useCustomerLocation,
+      point: useCustomerLocation ? {
+        latitude: savedCustomerLocation.latitude,
+        longitude: savedCustomerLocation.longitude,
+      } : null,
+      data: {
       name: application?.salonName || application?.name || "",
-      address: application?.address || "",
-      locality: application?.locality || "",
-      city: application?.city || "",
-      pinCode: application?.pinCode || "",
-      latitude: application?.latitude == null ? null : Number(application.latitude),
-      longitude: application?.longitude == null ? null : Number(application.longitude),
+      address: application?.address || (useCustomerLocation
+        ? savedCustomerLocation.formatted || savedCustomerLocation.address : ""),
+      locality: application?.locality || (useCustomerLocation ? savedCustomerLocation.locality : ""),
+      city: application?.city || (useCustomerLocation ? savedCustomerLocation.city : ""),
+      pinCode: application?.pinCode || (useCustomerLocation ? savedCustomerLocation.pinCode : ""),
+      latitude: application?.latitude == null
+        ? useCustomerLocation ? savedCustomerLocation.latitude : null
+        : Number(application.latitude),
+      longitude: application?.longitude == null
+        ? useCustomerLocation ? savedCustomerLocation.longitude : null
+        : Number(application.longitude),
       ...draft,
+      }
     };
   });
+  const [data, setData] = useState(initialLocation.data);
   const [pin, setPin] = useState(() => data.latitude != null && data.longitude != null
     ? { latitude: data.latitude, longitude: data.longitude }
-    : null);
+    : initialLocation.point);
   const [search, setSearch] = useState("");
   const [busyLocation, setBusyLocation] = useState(false);
   const [picker, setPicker] = useState(null);
-  const [locationMessage, setLocationMessage] = useState("");
+  const [locationMessage, setLocationMessage] = useState(() => initialLocation.fromCustomer
+    ? "Your saved customer location is prefilled. Confirm or change it before creating the salon."
+    : "");
   const job = useRef(null);
 
   useEffect(() => () => job.current?.abort(), []);
+
+  useEffect(() => {
+    if (data.address.trim() || !pin || !key) return undefined;
+    const controller = new AbortController();
+    job.current = controller;
+    setBusyLocation(true);
+    lookup("reverse", pin, controller.signal)
+      .then(place => {
+        if (controller.signal.aborted || !place) return;
+        setData(current => current.address.trim() ? current : {
+          ...current,
+          address: place.formatted || place.address || "",
+          locality: place.locality || "",
+          city: place.city || "",
+          pinCode: place.pinCode || "",
+        });
+        setLocationMessage("Your saved customer coordinates are prefilled. Check the address and confirm or change it.");
+      })
+      .catch(error => {
+        if (!controller.signal.aborted) {
+          setLocationMessage(`${error instanceof Error ? error.message : "Address lookup unavailable."} Enter the address manually.`);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setBusyLocation(false);
+      });
+    return () => controller.abort();
+  }, [data.address, pin?.latitude, pin?.longitude]);
 
   useEffect(() => {
     try {
@@ -129,6 +180,8 @@ export default function SalonWizard({ application, user, submit, busy }) {
   }
 
   function editAddress(event) {
+    job.current?.abort();
+    setBusyLocation(false);
     setData({ ...data, address: event.target.value, city: "", locality: "", pinCode: "" });
     setLocationMessage("");
   }

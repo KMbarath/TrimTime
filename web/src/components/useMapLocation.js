@@ -5,6 +5,10 @@ import {
   readDeviceLocation,
   reverseGeocode
 } from "./location.js";
+import {
+  clearCustomerLocation,
+  saveCustomerLocation,
+} from "./customerLocation.js";
 
 const denied = "Location is off. Allow it in your browser settings, or search by area or PIN.";
 const unavailable = "Location isn't available here. Search by area or PIN, or choose a point on the map.";
@@ -49,6 +53,7 @@ export default function useMapLocation({ userId, mapOpen, setSort }) {
   const acceptLocation = useCallback((point, label, accuracy = null, delay = 0, source = "map") => {
     const id = requestId.current;
     setOrigin({ latitude: point.latitude, longitude: point.longitude });
+    saveCustomerLocation(userId, point);
     setOriginSource(source);
     setLocationAccuracy(accuracy);
     setLocationLabel(label);
@@ -70,6 +75,7 @@ export default function useMapLocation({ userId, mapOpen, setSort }) {
         if (id !== requestId.current || controller.signal.aborted) return;
         const formatted = formatLocationLabel(address);
         if (formatted) setLocationLabel(formatted);
+        saveCustomerLocation(userId, { ...address, ...point });
       } catch (error) {
         if (id === requestId.current && !controller.signal.aborted) {
           const reason = error instanceof Error ? error.message : "Address lookup is unavailable.";
@@ -77,7 +83,7 @@ export default function useMapLocation({ userId, mapOpen, setSort }) {
         }
       }
     }, delay);
-  }, [setSort]);
+  }, [setSort, userId]);
 
   const requestCurrentLocation = useCallback(({ remindOnFailure = false } = {}) => {
     remember();
@@ -170,6 +176,7 @@ export default function useMapLocation({ userId, mapOpen, setSort }) {
       if (id !== requestId.current || controller.signal.aborted) return false;
       setOrigin({ latitude: place.latitude, longitude: place.longitude });
       setOriginSource("search");
+      saveCustomerLocation(userId, place);
       setLocationAccuracy(null);
       setLocationLabel(formatLocationLabel(place) || place.formatted || search);
       setSort("nearest");
@@ -187,16 +194,17 @@ export default function useMapLocation({ userId, mapOpen, setSort }) {
     } finally {
       if (id === requestId.current) setSearchingLocation(false);
     }
-  }, [setSort, stopLocationRequest]);
+  }, [setSort, stopLocationRequest, userId]);
 
   const clearOrigin = useCallback(() => {
     stopLocationRequest();
     setOrigin(null);
+    clearCustomerLocation(userId);
     setOriginSource("");
     setLocationLabel("");
     setLocationAccuracy(null);
     setSort("name");
-  }, [setSort, stopLocationRequest]);
+  }, [setSort, stopLocationRequest, userId]);
 
   return {
     origin, originSource, locationLabel, locationAccuracy, searchingLocation, selectingOrigin, promptOpen,

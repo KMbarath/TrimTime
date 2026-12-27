@@ -7,6 +7,11 @@ import {
   reverseGeocode
 } from "../../web/src/components/location.js";
 import {
+  clearCustomerLocation,
+  loadCustomerLocation,
+  saveCustomerLocation,
+} from "../../web/src/components/customerLocation.js";
+import {
   assertUniqueGeocodedLocations,
   distanceKm,
   lookupAddress,
@@ -69,6 +74,49 @@ test("Geoapify reverse geocoding returns only provider-supplied address fields",
     district: null, state: "Tamil Nadu", pinCode: "600008", country: "India",
     formatted: "Verified Road, Chennai, India", latitude: 13.0827, longitude: 80.2707
   });
+});
+
+test("customer location prefill is user-scoped and preserves exact coordinates and verified address", () => {
+  const previousStorage = globalThis.localStorage;
+  const records = new Map();
+  globalThis.localStorage = {
+    getItem: key => records.get(key) ?? null,
+    setItem: (key, value) => records.set(key, value),
+    removeItem: key => records.delete(key),
+  };
+  try {
+    const selected = {
+      latitude: 13.082712345678,
+      longitude: 80.270798765432,
+      accuracy: 18,
+      address: "Verified Road",
+      formatted: "Verified Road, Egmore, Chennai, 600008",
+      locality: "Egmore",
+      city: "Chennai",
+      pinCode: "600008",
+      ignoredProviderField: "not stored",
+    };
+    saveCustomerLocation("customer-a", selected);
+    assert.deepEqual(loadCustomerLocation("customer-a"), {
+      latitude: selected.latitude,
+      longitude: selected.longitude,
+      accuracy: 18,
+      address: selected.address,
+      formatted: selected.formatted,
+      locality: selected.locality,
+      city: selected.city,
+      pinCode: selected.pinCode,
+    });
+    assert.equal(loadCustomerLocation("customer-b"), null);
+    assert.equal(records.size, 1);
+    saveCustomerLocation("customer-a", { latitude: 91, longitude: 0 });
+    assert.equal(loadCustomerLocation("customer-a").latitude, selected.latitude);
+    clearCustomerLocation("customer-a");
+    assert.equal(loadCustomerLocation("customer-a"), null);
+  } finally {
+    if (previousStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = previousStorage;
+  }
 });
 
 test("Geoapify forward geocoding resolves Indian search text to verified coordinates", async () => {
