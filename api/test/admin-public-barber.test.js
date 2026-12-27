@@ -183,3 +183,26 @@ test("public queue, barber self-service, categories and admin workspace use serv
   const denied = await api("GET", "/api/admin/workspace", undefined, owner.body.token);
   assert.equal(denied.status, 403);
 });
+
+test("platform billing controls require a super-admin and PostgreSQL storage", async () => {
+  const admin = await api("POST", "/api/auth/dev-login", {
+    phone: "+19990000104", role: "super_admin",
+  });
+  const owner = await api("POST", "/api/auth/dev-login", {
+    phone: "+19990000105", role: "owner", salonId: "qa-salon",
+  });
+  assert.equal(admin.status, 200);
+  assert.equal(owner.status, 200);
+
+  const settings = await api("GET", "/api/admin/payment-settings", undefined, admin.body.token);
+  assert.equal(settings.status, 200);
+  assert.equal(settings.body.betaAccessEnabled, false);
+
+  const denied = await api("GET", "/api/admin/payment-settings", undefined, owner.body.token);
+  assert.equal(denied.status, 403);
+
+  const unavailable = await api("PATCH", "/api/admin/payment-settings", {
+    betaAccessEnabled: true,
+  }, admin.body.token);
+  assert.equal(unavailable.status, 503);
+});

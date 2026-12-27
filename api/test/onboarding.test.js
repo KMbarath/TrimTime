@@ -9,12 +9,13 @@ let app;
 let server;
 let base;
 
-async function api(method, url, body, token) {
+async function api(method, url, body, token, extraHeaders = {}) {
   const response = await fetch(`${base}${url}`, {
     method,
     headers: {
       "Content-Type": "application/json",
       ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...extraHeaders,
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
@@ -131,9 +132,137 @@ test("owner application is customer-submitted and only super-admin approval crea
   const repeat = await api("PATCH", reviewPath, { status: "approved" }, admin.body.token);
   assert.equal(repeat.status, 409);
 
-  const owner = await api("POST", "/api/auth/dev-login", {
-    phone: "+19990000201", role: "owner", salonId: approved.body.salonId,
+  const ownerSalons = await api("GET", "/api/me/salons", undefined, customer.body.token);
+  assert.equal(ownerSalons.status, 200);
+  assert.ok(ownerSalons.body.some((salon) => salon.id === approved.body.salonId));
+});
+
+test("self-service salon setup persists owner access, preserves pending applications, and activates only when ready", async () => {
+  const customer = await api("POST", "/api/auth/dev-login", {
+    phone: "+19990000203", role: "customer",
   });
-  assert.equal(owner.status, 200);
-  assert.equal(owner.body.user.role, "owner");
+  assert.equal(customer.status, 200);
+
+  const application = await api("POST", "/api/onboarding/applications", {
+    salonName: "[QA] Preserved Application",
+    category: "Unisex salon",
+    address: "Old Street",
+    locality: "Old Locality",
+    city: "QA City",
+    pinCode: "600001",
+    businessPhone: "+919999999998",
+    businessEmail: "pending@example.test",
+    contactName: "QA Owner",
+    latitude: 12.97,
+    longitude: 77.59,
+    photoUrls: [],
+    ownerTermsAccepted: true,
+    ownerTermsAcceptedAt: "2026-12-25T17:24:00.000Z",
+    ownerTermsVersion: "owner-2026-12-25",
+  }, customer.body.token);
+  assert.equal(application.status, 201);
+
+  const setup = {
+    name: "[QA] Self Service Salon",
+    address: "12 New Street, New Locality, QA City, 600002",
+    locality: "New Locality",
+    city: "QA City",
+    pinCode: "600002",
+    latitude: 12.98,
+    longitude: 77.60,
+  };
+  const [first, concurrent] = await Promise.all([
+    api("POST", "/api/me/salons", setup, customer.body.token),
+    api("POST", "/api/me/salons", setup, customer.body.token),
+  ]);
+  assert.deepEqual([first.status, concurrent.status].sort(), [200, 201]);
+  const created = first.status === 201 ? first.body : concurrent.body;
+  const reused = first.status === 200 ? first.body : concurrent.body;
+  assert.equal(created.created, true);
+  assert.equal(reused.created, false);
+  assert.equal(reused.salon.id, created.salon.id);
+  assert.equal(reused.branch.id, created.branch.id);
+  assert.equal(created.salon.status, "pending");
+  assert.equal(created.branch.address, setup.address);
+
+  const unauthenticated = await api("POST", "/api/me/salons", setup);
+  assert.equal(unauthenticated.status, 401);
+  const invalidLocation = await api("POST", "/api/me/salons", {
+    ...setup, latitude: 91,
+  }, customer.body.token);
+  assert.equal(invalidLocation.status, 400);
+
+  const customerIdentity = await api("GET", "/api/auth/me", undefined, customer.body.token);
+  assert.equal(customerIdentity.body.role, "customer");
+  const ownerIdentity = await api("GET", "/api/auth/me", undefined, customer.body.token, {
+    "X-TrimTime-Workspace": "owner",
+  });
+  assert.equal(ownerIdentity.body.role, "owner");
+  const ownerSalons = await api("GET", "/api/me/salons", undefined, customer.body.token, {
+    "X-TrimTime-Workspace": "owner",
+  });
+  assert.equal(ownerSalons.status, 200);
+  assert.equal(ownerSalons.body[0].id, created.salon.id);
+  assert.equal(ownerSalons.body[0].membershipRole, "owner");
+  assert.equal(ownerSalons.body[0].status, "pending");
+
+  const forbiddenLocationUpdate = await api("PATCH", `/api/me/salons/${created.salon.id}/location`, {
+    latitude: 12.98, longitude: 77.60, branchId: created.branch.id,
+  }, customer.body.token);
+  assert.equal(forbiddenLocationUpdate.status, 403);
+  const service = await api("POST", "/api/services", {
+    salonId: created.salon.id, branchId: created.branch.id,
+    name: "Cut", duration: 30, price: 300,
+  }, customer.body.token, { "X-TrimTime-Workspace": "owner" });
+  assert.equal(service.status, 201);
+  const barber = await api("POST", "/api/barbers", {
+    salonId: created.salon.id, branchId: created.branch.id, name: "QA Barber",
+  }, customer.body.token, { "X-TrimTime-Workspace": "owner" });
+  assert.equal(barber.status, 201);
+  const hours = await api("PUT", `/api/me/salons/${created.salon.id}/branches/${created.branch.id}/working-hours`, {
+    hours: [{ weekday: 1, opensAt: "09:00", closesAt: "18:00" }],
+  }, customer.body.token, { "X-TrimTime-Workspace": "owner" });
+  assert.equal(hours.status, 200);
+
+  const admin = await api("POST", "/api/auth/dev-login", {
+    phone: "+19990000204", role: "super_admin",
+  });
+  assert.equal(admin.status, 200);
+  const adminWorkspace = await api("GET", "/api/admin/workspace", undefined, admin.body.token);
+  assert.equal(adminWorkspace.status, 200);
+  assert.ok(adminWorkspace.body.salons.some((salon) => salon.id === created.salon.id));
+  assert.ok(adminWorkspace.body.ownerApplications.some((item) =>
+    item.id === application.body.id && item.status === "pending"));
+  const adminIdentity = await api("GET", "/api/auth/me", undefined, admin.body.token, {
+    "X-TrimTime-Workspace": "owner",
+  });
+  assert.equal(adminIdentity.body.role, "super_admin");
+
+  const loggedOut = await api("POST", "/api/auth/logout", {}, customer.body.token);
+  assert.equal(loggedOut.status, 204);
+  const reLogin = await api("POST", "/api/auth/dev-login", {
+    phone: "+19990000203", role: "customer",
+  });
+  assert.equal(reLogin.status, 200);
+  assert.equal(reLogin.body.user.id, customer.body.user.id);
+  const afterLogin = await api("GET", "/api/me/salons", undefined, reLogin.body.token, {
+    "X-TrimTime-Workspace": "owner",
+  });
+  assert.equal(afterLogin.body[0].id, created.salon.id);
+  assert.equal(afterLogin.body[0].status, "active");
+  const preservedApplication = await api(
+    "GET", "/api/me/onboarding/application", undefined, reLogin.body.token,
+  );
+  assert.equal(preservedApplication.body.id, application.body.id);
+  assert.equal(preservedApplication.body.status, "pending");
+
+  const isolatedCustomer = await api("POST", "/api/auth/dev-login", {
+    phone: "+19990000205", role: "customer",
+  });
+  const isolatedSalons = await api("GET", "/api/me/salons", undefined, isolatedCustomer.body.token);
+  assert.deepEqual(isolatedSalons.body, []);
+  const foreignSalonMutation = await api("POST", "/api/services", {
+    salonId: created.salon.id, name: "Forbidden Cut", duration: 30,
+  }, isolatedCustomer.body.token);
+  assert.equal(foreignSalonMutation.status, 403);
 });

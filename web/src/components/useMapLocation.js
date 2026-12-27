@@ -9,7 +9,7 @@ import {
 const denied = "Location is off. Allow it in your browser settings, or search by area or PIN.";
 const unavailable = "Location isn't available here. Search by area or PIN, or choose a point on the map.";
 const retry = "We couldn't find your location. Tap the location button to retry, or search by area or PIN.";
-const geoapifyKey = import.meta.env.VITE_GEOAPIFY_KEY;
+const geoapifyKey = import.meta.env.VITE_GEOAPIFY_API_KEY || import.meta.env.VITE_GEOAPIFY_KEY || "";
 
 export default function useMapLocation({ userId, mapOpen, setSort }) {
   const storageKey = `trimtime.mapPromptSeen.${userId}`;
@@ -70,9 +70,10 @@ export default function useMapLocation({ userId, mapOpen, setSort }) {
         if (id !== requestId.current || controller.signal.aborted) return;
         const formatted = formatLocationLabel(address);
         if (formatted) setLocationLabel(formatted);
-      } catch {
+      } catch (error) {
         if (id === requestId.current && !controller.signal.aborted) {
-          setGuidance("Address lookup is unavailable. Nearby results and straight-line distances still work.");
+          const reason = error instanceof Error ? error.message : "Address lookup is unavailable.";
+          setGuidance(`${reason} Nearby results and straight-line distances still work.`);
         }
       }
     }, delay);
@@ -176,9 +177,10 @@ export default function useMapLocation({ userId, mapOpen, setSort }) {
       setGuidance("");
       setAnnouncement("Search area selected. Distances are straight-line, not travel time.");
       return true;
-    } catch {
+    } catch (error) {
       if (id === requestId.current && !controller.signal.aborted) {
-        setGuidance("Area lookup failed. Search results still use the text entered; choose a point on the map for coordinate-based distances.");
+        const reason = error instanceof Error ? error.message : "Area lookup failed.";
+        setGuidance(`${reason} Search results still use the text entered; choose a point on the map for coordinate-based distances.`);
         setAnnouncement("");
       }
       return false;

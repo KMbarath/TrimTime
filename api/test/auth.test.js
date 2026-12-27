@@ -550,13 +550,13 @@ test("isolated OTP enforces account intent and requires fresh challenges", {skip
     await pool.query("DELETE FROM otp_verifications WHERE id=ANY($1::uuid[])",[[...challengeIds]]);
     await pool.end();
   });
-  const {auth}=fixture({pool,production:false,provider:"isolated-test",testCode:"123456",fetchImplementation:()=>assert.fail()});
+  const {auth}=fixture({pool,production:false,provider:"isolated-test",dailyLimit:1,testCode:"123456",fetchImplementation:()=>assert.fail()});
   for(const contact of contacts){
     let challenge;
     async function start(mode){
-      if(challenge) await pool.query("UPDATE otp_verifications SET created_at=now()-interval '1 hour' WHERE id=$1",[challenge.challengeId]);
       challenge=await auth.requestOtp(contact,"local",undefined,undefined,{mode});
       challengeIds.add(challenge.challengeId);
+      assert.equal(challenge.resendAfterSeconds,0);
     }
     const finish=(mode,code="123456")=>auth.verifyOtp(contact,code,{...challenge,displayName:"Fixture",mode,termsAccepted:mode==="signup",role:"super_admin"});
     await start("signin");

@@ -198,7 +198,8 @@ test("owner salon and policy reads are authenticated and tenant-scoped", async (
   const customerSalons = await api("GET", "/api/me/salons", undefined, {
     authorization: `Bearer ${customerLogin.body.token}`,
   });
-  assert.equal(customerSalons.status, 403);
+  assert.equal(customerSalons.status, 200);
+  assert.deepEqual(customerSalons.body, []);
 });
 
 test("owner branch management validates scope and replaces weekly opening hours", async () => {
@@ -339,16 +340,22 @@ test("public discovery searches salon location and service without exposing priv
 
 test("owner map-pin writes require verified salon membership and valid coordinates", async () => {
   assert.equal((await api("PATCH", "/api/me/salons/SALON/location", {
-    latitude: 12.97, longitude: 77.61
+    latitude: 12.97, longitude: 77.61, address: "12 Example Road",
+    locality: "Koramangala", city: "Bengaluru", pinCode: "560034"
   }, staff)).status, 200);
   const salons = await api("GET", "/api/me/salons", undefined, staff);
   assert.equal(salons.body[0].latitude, 12.97);
   assert.equal(salons.body[0].longitude, 77.61);
+  assert.equal(salons.body[0].address, "12 Example Road");
+  assert.equal(salons.body[0].city, "Bengaluru");
   assert.equal((await api("PATCH", "/api/me/salons/OTHER/location", {
     latitude: 12.97, longitude: 77.61
   }, staff)).status, 403);
   assert.equal((await api("PATCH", "/api/me/salons/SALON/location", {
     latitude: 12.97
+  }, staff)).status, 400);
+  assert.equal((await api("PATCH", "/api/me/salons/SALON/location", {
+    latitude: 12.97, longitude: 77.61, city: "c".repeat(121)
   }, staff)).status, 400);
   assert.equal((await api("PATCH", "/api/me/salons/SALON/location", {
     latitude: 12.97, longitude: 77.61
@@ -696,6 +703,9 @@ test("public database limits ignore spoofed forwarding headers and exclude healt
     t.after(()=>listener.close());
     const call=(path,ip)=>fetch("http://127.0.0.1:"+listener.address().port+"/api/"+path,
       {headers:{"x-forwarded-for":ip,"cf-connecting-ip":ip}});
+    assert.equal((await fetch("http://127.0.0.1:"+listener.address().port+"/api/auth/dev-login", {
+      method:"POST",headers:{"x-forwarded-for":"192.0.2.1"}
+    })).status,403);
     assert.equal((await call("salons","192.0.2.1")).status,200);
     assert.equal((await call("services","192.0.2.2")).status,200);
     assert.equal((await call("discovery","192.0.2.3")).status,429);

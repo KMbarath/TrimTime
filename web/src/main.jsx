@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { refreshSession, request, endSession } from "./api.js";
+import { refreshSession, request, endSession, setWorkspaceMode as setApiWorkspaceMode } from "./api.js";
 import SignIn from "./components/SignIn.jsx";
 import {
   AccountWorkspace,
@@ -143,6 +143,7 @@ function qrCodeFromHash() {
 
 function App() {
   const [user, setUser] = useState(null);
+  const [workspaceMode, setWorkspaceModeState] = useState("customer");
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState(emptyData);
   const [dataLoaded, setDataLoaded] = useState(false);
@@ -162,9 +163,28 @@ function App() {
   });
   const refreshPromise = useRef(null);
   const refreshAgain = useRef(false);
+  const workspaceScope = useRef(null);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    let idleTimer;
+    const handleScroll = () => {
+      root.classList.add("trimtime-is-scrolling");
+      window.clearTimeout(idleTimer);
+      idleTimer = window.setTimeout(() => root.classList.remove("trimtime-is-scrolling"), 280);
+    };
+    document.addEventListener("scroll", handleScroll, { capture: true, passive: true });
+    return () => {
+      document.removeEventListener("scroll", handleScroll, true);
+      window.clearTimeout(idleTimer);
+      root.classList.remove("trimtime-is-scrolling");
+    };
+  }, []);
 
   async function refresh() {
     if (!user) return;
+    const scope = workspaceScope.current;
+    if (scope !== user.id + "/" + workspaceMode) return;
     if (refreshPromise.current) {
       refreshAgain.current = true;
       return refreshPromise.current;
@@ -174,8 +194,22 @@ function App() {
       do {
         refreshAgain.current = false;
         try {
-          if (user.role === "customer") {
-            const [salons, services, barbers, visits, appointments, reviews, payments, notifications, savedSalons, complaints] = await Promise.all([
+          if (workspaceMode === "owner" && ["customer", "owner"].includes(user.role)) {
+            const [salons, services, barbers, visits, appointments, payments, reviews, subscriptions, serviceCategories] = await Promise.all([
+              request("/api/me/salons"),
+              request("/api/services"),
+              request("/api/barbers"),
+              request("/api/visits"),
+              request("/api/appointments"),
+              request("/api/payments"),
+              request("/api/reviews"),
+              request("/api/subscriptions"),
+              request("/api/service-categories"),
+            ]);
+            if (scope !== workspaceScope.current) return;
+            setData({ ...emptyData, salons, ownerSalons: salons, services, barbers, visits, appointments, payments, reviews, subscriptions, serviceCategories });
+          } else if (["customer", "owner"].includes(user.role)) {
+            const [salons, services, barbers, visits, appointments, reviews, payments, notifications, savedSalons, complaints, ownerSalons] = await Promise.all([
               request("/api/salons"),
               request("/api/services"),
               request("/api/barbers"),
@@ -185,9 +219,11 @@ function App() {
               request("/api/payments"),
               request("/api/notifications"),
               request("/api/me/saved-salons"),
-              request("/api/complaints")
+              request("/api/complaints"),
+              request("/api/me/salons"),
             ]);
-            setData({ salons, services, barbers, visits, appointments, reviews, payments, notifications, savedSalons, complaints });
+            if (scope !== workspaceScope.current) return;
+            setData({ salons, services, barbers, visits, appointments, reviews, payments, notifications, savedSalons, complaints, ownerSalons });
           } else if (user.role === "owner" || user.role === "staff") {
             const [salons, services, barbers, visits, appointments, payments, reviews, subscriptions, serviceCategories] = await Promise.all([
               request("/api/me/salons"),
@@ -200,6 +236,7 @@ function App() {
               request("/api/subscriptions"),
               request("/api/service-categories"),
             ]);
+            if (scope !== workspaceScope.current) return;
             setData({ ...emptyData, salons, services, barbers, visits, appointments, payments, reviews, subscriptions, serviceCategories });
           } else if (user.role === "barber") {
             const [salons, services, barbers, visits, appointments, payments, barber, serviceCategories] = await Promise.all([
@@ -212,18 +249,20 @@ function App() {
               request("/api/me/barber"),
               request("/api/service-categories"),
             ]);
+            if (scope !== workspaceScope.current) return;
             setData({ ...emptyData, salons, services, barbers, visits, appointments, payments, barber, serviceCategories });
           } else if (user.role === "super_admin") {
             const admin = await request("/api/admin/workspace");
+            if (scope !== workspaceScope.current) return;
             setOverview(admin.overview);
             setData({ ...emptyData, admin });
           }
           setLastRefreshAt(Date.now());
           setError("");
         } catch (requestError) {
-          setError(requestError.message);
+          if (workspaceScope.current === scope) setError(requestError.message);
         } finally {
-          setDataLoaded(true);
+          if (workspaceScope.current === scope) setDataLoaded(true);
         }
       } while (refreshAgain.current);
     })();
@@ -232,7 +271,7 @@ function App() {
     try {
       await operation;
     } finally {
-      refreshPromise.current = null;
+      if (refreshPromise.current === operation) refreshPromise.current = null;
     }
   }
 
@@ -287,14 +326,15 @@ function App() {
   useEffect(() => {
     if (!user) return undefined;
     const syncQrRoute = () => {
-      if (user.role === "customer" && routePageFromHash() === "qr") {
+      if (["customer", "owner"].includes(user.role) && workspaceMode === "customer"
+          && routePageFromHash() === "qr") {
         setPage("qr");
         setQrLaunchCode(qrCodeFromHash());
       }
     };
     window.addEventListener("hashchange", syncQrRoute);
     return () => window.removeEventListener("hashchange", syncQrRoute);
-  }, [user]);
+  }, [user, workspaceMode]);
 
   useEffect(() => {
     const previous = window.history.scrollRestoration;
@@ -313,25 +353,52 @@ function App() {
 
   useEffect(() => {
     if (!user) {
+      setWorkspaceModeState("customer");
+      setApiWorkspaceMode("customer");
+      return;
+    }
+    let savedMode = "customer";
+    try {
+      savedMode = localStorage.getItem(`trimtime.workspace-mode.${user.id}`) === "owner" ? "owner" : "customer";
+    } catch {}
+    workspaceScope.current = user.id + "/" + savedMode;
+    setWorkspaceModeState(savedMode);
+    setApiWorkspaceMode(savedMode);
+  }, [user?.id]);
+
+  useEffect(() => {
+    if (!user) {
+      workspaceScope.current = null;
+      refreshPromise.current = null;
       setData(emptyData);
       setOverview(null);
       setDataLoaded(false);
       return;
     }
-    const navigation = navigationFor(user.role);
+    if (workspaceScope.current !== user.id + "/" + workspaceMode) return;
+    refreshPromise.current = null;
+    const activeRole = ["customer", "owner"].includes(user.role)
+      ? workspaceMode === "owner" ? "owner" : "customer"
+      : user.role;
+    const navigation = navigationFor(activeRole);
     const routePage = routePageFromHash();
-    if (user.role === "customer" && routePage === "qr") {
+    if (activeRole === "customer" && routePage === "qr") {
       const code = qrCodeFromHash();
       if (code) setQrLaunchCode(code);
     } else {
       setQrLaunchCode("");
     }
-    const nextPage = routePage || navigation[0]?.id || "account";
+    const allowedPages = activeRole === "customer" ? customerPageIds
+      : activeRole === "owner" ? ownerPageIds
+        : activeRole === "barber" ? barberPageIds
+          : activeRole === "super_admin" ? adminPageIds
+            : new Set(navigation.map((item) => item.id));
+    const nextPage = routePage && allowedPages.has(routePage) ? routePage : navigation[0]?.id || "account";
     setPage(nextPage);
     window.history.replaceState({ ...window.history.state, trimtimePage: nextPage }, "", `#/${encodeURIComponent(nextPage)}`);
     setDataLoaded(false);
     void refresh();
-  }, [user]);
+  }, [user, workspaceMode]);
 
   useEffect(() => {
     const shouldPoll = user?.role === "customer" && page === "bookings"
@@ -388,6 +455,30 @@ function App() {
     setPage(nextPage);
   }
 
+  const ownerSalons = (data.ownerSalons || []).filter(salon => salon.membershipRole === "owner");
+  const hasOwnerAccess = ["customer", "owner"].includes(user?.role)
+    && (user.role === "owner" || ownerSalons.length > 0);
+  const activeRole = ["customer", "owner"].includes(user?.role)
+    ? workspaceMode === "owner" && hasOwnerAccess ? "owner" : "customer"
+    : user?.role;
+
+  function switchWorkspace(mode) {
+    if (!["customer", "owner"].includes(mode) || (mode === "owner" && !hasOwnerAccess)) return;
+    workspaceScope.current = user.id + "/" + mode;
+    setApiWorkspaceMode(mode);
+    setWorkspaceModeState(mode);
+    try { localStorage.setItem(`trimtime.workspace-mode.${user.id}`, mode); } catch {}
+    navigatePage(mode === "owner" ? ownerNavigation[0].id : customerNavigation[0].id);
+  }
+
+  function enterOwnerWorkspaceAfterCreation() {
+    workspaceScope.current = user.id + "/owner";
+    setApiWorkspaceMode("owner");
+    setWorkspaceModeState("owner");
+    try { localStorage.setItem(`trimtime.workspace-mode.${user.id}`, "owner"); } catch {}
+    navigatePage(ownerNavigation[0].id);
+  }
+
   if (loading) {
     return (
       <main className="loading-screen" role="status" aria-live="polite">
@@ -412,29 +503,30 @@ function App() {
     return <div className="app-shell signed-out"><Feedback error={error} /><SignIn onSignedIn={signedIn} /></div>;
   }
 
-  const navigation = navigationFor(user.role);
-  const currentPage = user.role === "customer"
+  const navigation = navigationFor(activeRole);
+  const currentPage = activeRole === "customer"
     ? customerPageIds.has(page) ? page : customerNavigation[0].id
-    : user.role === "owner"
+    : activeRole === "owner"
       ? ownerPageIds.has(page) ? page : ownerNavigation[0].id
-      : user.role === "barber"
+      : activeRole === "barber"
         ? barberPageIds.has(page) ? page : barberNavigation[0].id
-        : user.role === "super_admin"
+        : activeRole === "super_admin"
           ? adminPageIds.has(page) ? page : adminNavigation[0].id
           : navigation.some((item) => item.id === page) ? page : navigation[0]?.id;
-  const activeNavigationPage = user.role === "customer"
+  const activeNavigationPage = activeRole === "customer"
     ? customerPrimaryPage(currentPage)
-    : user.role === "owner" ? ownerPrimaryPage(currentPage) : currentPage;
+    : activeRole === "owner" ? ownerPrimaryPage(currentPage) : currentPage;
   const initial = (user.displayName || user.name || "T").trim().slice(0, 1).toUpperCase();
   let workspace;
+  const workspaceUser = { ...user, role: activeRole };
 
-  if (user.role === "customer") {
-    workspace = <CustomerWorkspace onMobileVerified={phone => setUser(current => current?.id === user.id ? { ...current, phone } : current)} page={currentPage} data={data} user={user} refresh={refresh} setPage={navigatePage} signOut={signOut} dataLoading={!dataLoaded} syncError={error} lastRefreshAt={lastRefreshAt} qrLaunchCode={qrLaunchCode} setQrLaunchCode={setQrLaunchCode} />;
-  } else if (user.role === "owner" || user.role === "staff") {
-    workspace = <OwnerWorkspace page={currentPage} data={data} user={user} refresh={refresh} setPage={navigatePage} signOut={signOut} dataLoading={!dataLoaded} />;
-  } else if (user.role === "barber") {
-    workspace = <BarberWorkspace page={currentPage} data={data} user={user} refresh={refresh} setPage={navigatePage} signOut={signOut} dataLoading={!dataLoaded} />;
-  } else if (user.role === "super_admin") {
+  if (activeRole === "customer") {
+    workspace = <CustomerWorkspace onMobileVerified={phone => setUser(current => current?.id === user.id ? { ...current, phone } : current)} page={currentPage} data={data} user={workspaceUser} refresh={refresh} setPage={navigatePage} signOut={signOut} dataLoading={!dataLoaded} syncError={error} lastRefreshAt={lastRefreshAt} qrLaunchCode={qrLaunchCode} setQrLaunchCode={setQrLaunchCode} hasOwnerAccess={hasOwnerAccess} onSwitchWorkspace={switchWorkspace} onSalonCreated={enterOwnerWorkspaceAfterCreation} />;
+  } else if (activeRole === "owner" || activeRole === "staff") {
+    workspace = <OwnerWorkspace page={currentPage} data={activeRole === "owner" ? { ...data, salons: ownerSalons } : data} user={workspaceUser} refresh={refresh} setPage={navigatePage} signOut={signOut} dataLoading={!dataLoaded} onSwitchWorkspace={switchWorkspace} />;
+  } else if (activeRole === "barber") {
+    workspace = <BarberWorkspace page={currentPage} data={data} user={workspaceUser} refresh={refresh} setPage={navigatePage} signOut={signOut} dataLoading={!dataLoaded} />;
+  } else if (activeRole === "super_admin") {
     workspace = <AdminWorkspace page={currentPage} overview={overview} data={data.admin} refresh={refresh} setPage={navigatePage} signOut={signOut} dataLoading={!dataLoaded} />;
   } else {
     workspace = <section className="workspace"><h1>Role not supported</h1><p>Contact your administrator to review this account.</p></section>;
@@ -442,7 +534,7 @@ function App() {
 
   return (
     <CustomerLanguage.Provider value={customerLocale}>
-    <div className={`app-shell${user.role === "customer" && ["explore", "book", "qr"].includes(currentPage) ? " customer-explore-shell" : ""}${user.role === "customer" && currentPage === "book" ? " customer-booking-shell" : ""}${user.role === "customer" && currentPage === "bookings" ? " customer-bookings-shell" : ""}${user.role === "customer" && currentPage === "saved" ? " customer-saved-shell" : ""}${user.role === "customer" && currentPage === "history" ? " customer-history-shell" : ""}${user.role === "customer" && currentPage === "profile" ? " customer-profile-shell" : ""}${user.role === "customer" && currentPage === "onboarding" ? " customer-onboarding-shell" : ""}${["owner","staff"].includes(user.role) ? " owner-shell" : ""}`}>
+    <div className={`app-shell${activeRole === "customer" && ["explore", "book", "qr"].includes(currentPage) ? " customer-explore-shell" : ""}${activeRole === "customer" && currentPage === "book" ? " customer-booking-shell" : ""}${activeRole === "customer" && currentPage === "bookings" ? " customer-bookings-shell" : ""}${activeRole === "customer" && currentPage === "saved" ? " customer-saved-shell" : ""}${activeRole === "customer" && currentPage === "history" ? " customer-history-shell" : ""}${activeRole === "customer" && currentPage === "profile" ? " customer-profile-shell" : ""}${activeRole === "customer" && currentPage === "onboarding" ? " customer-onboarding-shell" : ""}${["owner","staff"].includes(activeRole) ? " owner-shell" : ""}`}>
       <aside className="sidebar">
         <button className="brand-lockup brand-button" onClick={() => navigatePage(navigation[0]?.id || "profile")} aria-label="TrimTime home">
           <span className="brand-mark">T</span><span>TrimTime</span>
@@ -456,26 +548,31 @@ function App() {
               onClick={() => navigatePage(item.id)}
               aria-current={activeNavigationPage === item.id ? "page" : undefined}
             >
-              <span className="nav-index">{user.role === "customer" ? <NavigationIcon id={item.id} /> : String(index + 1).padStart(2, "0")}</span>
-              <span>{user.role === "customer" ? translate(customerLocale, item.label) : item.label}</span>
+              <span className="nav-index">{activeRole === "customer" ? <NavigationIcon id={item.id} /> : String(index + 1).padStart(2, "0")}</span>
+              <span>{activeRole === "customer" ? translate(customerLocale, item.label) : item.label}</span>
             </button>
           ))}
         </nav>
         <div className="sidebar-footer">
-          <div className="user-chip"><span className="avatar">{initial}</span><span><strong>{roleLabel(user.role)}</strong><small>{user.phone || "Signed in"}</small></span></div>
+          <div className="user-chip"><span className="avatar">{initial}</span><span><strong>{roleLabel(activeRole)}</strong><small>{user.phone || "Signed in"}</small></span></div>
         </div>
       </aside>
       <div className="main-column">
         <header className="topbar">
           <div className="mobile-brand"><span className="brand-mark">T</span><strong>TrimTime</strong></div>
           <div className="topbar-context"><span className="status-dot" /> Connected workspace</div>
-          <div className="topbar-actions"><span>{roleLabel(user.role)}</span></div>
+          <div className="topbar-actions">
+            {hasOwnerAccess && <button type="button" className="button button-quiet" onClick={() => switchWorkspace(activeRole === "owner" ? "customer" : "owner")}>
+              {activeRole === "owner" ? "Customer Mode" : "Salon Owner Mode"}
+            </button>}
+            <span>{roleLabel(activeRole)}</span>
+          </div>
         </header>
         {error && <div className="global-error" role="alert"><Feedback error={error} /><button onClick={() => setError("")} aria-label="Dismiss error">×</button></div>}
         <main className="main-content">
           {workspace}
         </main>
-        <nav className={`mobile-nav ${user.role === "customer" ? "customer-bottom-nav" : ""}`} aria-label="Mobile navigation">
+        <nav className={`mobile-nav ${activeRole === "customer" ? "customer-bottom-nav" : ""}`} aria-label="Mobile navigation">
           {navigation.map((item, index) => (
             <button
               className={activeNavigationPage === item.id ? "active" : ""}
@@ -483,7 +580,7 @@ function App() {
               onClick={() => navigatePage(item.id)}
               aria-current={activeNavigationPage === item.id ? "page" : undefined}
             >
-              <span>{user.role === "customer" ? <NavigationIcon id={item.id} /> : String(index + 1).padStart(2, "0")}</span>{user.role === "customer" ? translate(customerLocale, item.label) : item.label}
+              <span>{activeRole === "customer" ? <NavigationIcon id={item.id} /> : String(index + 1).padStart(2, "0")}</span>{activeRole === "customer" ? translate(customerLocale, item.label) : item.label}
             </button>
           ))}
         </nav>

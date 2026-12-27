@@ -205,17 +205,19 @@ export function createAuthService({
         await client.query("BEGIN");
         // Serialize the short reservation transaction across API instances, never the SMS call.
         await client.query("SELECT pg_advisory_xact_lock(hashtext('trimtime:otp-budget'))");
-        const { rows: [limits] } = await client.query(
-          `SELECT count(*)::integer AS total,
-            count(*) FILTER (WHERE phone=$1 AND created_at > statement_timestamp() - $3 * interval '1 minute')::integer AS per_phone,
-            count(*) FILTER (WHERE ip_hash=$2 AND created_at > statement_timestamp() - $3 * interval '1 minute')::integer AS per_ip,
-            bool_or(phone=$1 AND created_at > statement_timestamp() - $4 * interval '1 second') AS cooling
-           FROM otp_verifications WHERE created_at > statement_timestamp() - interval '24 hours'`,
-          [phone, ipHash, OTP_WINDOW_MINUTES, RESEND_SECONDS],
-        );
-        if (limits.cooling) throw cooldown();
-        if (limits.total >= dailyLimit || limits.per_phone >= OTP_PHONE_LIMIT || limits.per_ip >= OTP_IP_LIMIT) {
-          throw new AuthError("Too many OTP requests. Please try again later.", 429);
+        if (!isolated) {
+          const { rows: [limits] } = await client.query(
+            `SELECT count(*)::integer AS total,
+              count(*) FILTER (WHERE phone=$1 AND created_at > statement_timestamp() - $3 * interval '1 minute')::integer AS per_phone,
+              count(*) FILTER (WHERE ip_hash=$2 AND created_at > statement_timestamp() - $3 * interval '1 minute')::integer AS per_ip,
+              bool_or(phone=$1 AND created_at > statement_timestamp() - $4 * interval '1 second') AS cooling
+             FROM otp_verifications WHERE created_at > statement_timestamp() - interval '24 hours'`,
+            [phone, ipHash, OTP_WINDOW_MINUTES, RESEND_SECONDS],
+          );
+          if (limits.cooling) throw cooldown();
+          if (limits.total >= dailyLimit || limits.per_phone >= OTP_PHONE_LIMIT || limits.per_ip >= OTP_IP_LIMIT) {
+            throw new AuthError("Too many OTP requests. Please try again later.", 429);
+          }
         }
         await client.query("UPDATE otp_verifications SET consumed_at=now() WHERE phone=$1 AND consumed_at IS NULL", [phone]);
         const inserted = await client.query(
@@ -254,7 +256,7 @@ export function createAuthService({
       });
     }
 
-    if (isolated) return { challengeId: otpId, resendAfterSeconds: RESEND_SECONDS };
+    if (isolated) return { challengeId: otpId, resendAfterSeconds: 0 };
     let deliveryResult;
     try {
       if (widget) {

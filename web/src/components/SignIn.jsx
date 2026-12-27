@@ -146,9 +146,9 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
       setStage("verify");
       setCode("");
       setCodeDigits(["", "", "", "", "", ""]);
-      setMessage("A verification code has been sent.");
+      setMessage(testOtp ? "Enter the local test code. No message was sent." : "A verification code has been sent.");
       lastRequest.current = null;
-      setResendSeconds(result.resendAfterSeconds || 30);
+      setResendSeconds(result.resendAfterSeconds ?? 30);
     } catch (requestError) {
       if (requestError.status) lastRequest.current = null;
       setError(requestError.message);

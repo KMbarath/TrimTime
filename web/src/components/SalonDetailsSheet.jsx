@@ -1,7 +1,10 @@
 import { PhotoStrip } from "./Photos.jsx";
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import BottomSheet from "./BottomSheet.jsx";
 import { formatCurrency, triggerHaptic } from "./ui.jsx";
+import { getRouteEstimate } from "./location.js";
+
+const geoapifyKey = import.meta.env.VITE_GEOAPIFY_API_KEY || import.meta.env.VITE_GEOAPIFY_KEY || "";
 
 const tabs = [
   ["services", "Services"],
@@ -36,17 +39,38 @@ export default function SalonDetailsSheet({
   saved,
   busy,
   directions,
+  origin,
   onClose,
   onToggleSaved,
   onContinue
 }) {
   const [activeTab, setActiveTab] = useState("services");
+  const [routeEstimate, setRouteEstimate] = useState(null);
+  const [routeError, setRouteError] = useState("");
   const [selectedIds, setSelectedIds] = useState(() => location.services[0]?.id ? [location.services[0].id] : []);
   const [barberId, setBarberId] = useState("");
   const selectedServices = location.services.filter((service) => selectedIds.includes(service.id));
   const preferredBarber = barbers.find((barber) => barber.id === barberId);
   const totalPrice = selectedServices.reduce((sum, service) => sum + Math.max(0, Number(service.price) || 0), 0);
   const totalMinutes = selectedServices.reduce((sum, service) => sum + Math.max(0, Number(service.duration) || 0), 0);
+
+  useEffect(() => {
+    const destination = { latitude: Number(location.latitude), longitude: Number(location.longitude) };
+    if (!origin || !geoapifyKey || !Number.isFinite(destination.latitude) || !Number.isFinite(destination.longitude)) {
+      setRouteEstimate(null);
+      setRouteError("");
+      return undefined;
+    }
+    const controller = new AbortController();
+    setRouteEstimate(null);
+    setRouteError("");
+    getRouteEstimate(origin, destination, geoapifyKey, controller.signal)
+      .then((estimate) => { if (!controller.signal.aborted) setRouteEstimate(estimate); })
+      .catch(() => {
+        if (!controller.signal.aborted) setRouteError("Road distance and ETA are temporarily unavailable.");
+      });
+    return () => controller.abort();
+  }, [origin?.latitude, origin?.longitude, location.latitude, location.longitude]);
 
   function toggleService(serviceId) {
     triggerHaptic();
@@ -113,6 +137,10 @@ export default function SalonDetailsSheet({
               Directions
             </a>
           </div>
+          {routeEstimate && <p className="salon-route-estimate" role="status">
+            Road route: {routeEstimate.distanceKm.toFixed(1)} km · about {routeEstimate.durationMinutes} min
+          </p>}
+          {routeError && <p className="salon-route-estimate" role="status">{routeError}</p>}
         </div>
 
         <nav className="salon-detail-tabs" aria-label="Salon details">

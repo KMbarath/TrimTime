@@ -4,6 +4,7 @@ import { databasePoolOptions } from "../config.js";
 
 export function createRepositories(databaseUrl, options = {}) {
   const pool = new pg.Pool({ ...databasePoolOptions(databaseUrl), ...options });
+  let postgisInstalled;
 
   async function transaction(work) {
     const client = await pool.connect();
@@ -267,21 +268,43 @@ export function createRepositories(databaseUrl, options = {}) {
       listBySalon: (salonId) => pool.query("SELECT * FROM salon_branches WHERE salon_id=$1 ORDER BY name", [salonId]),
     },
     discovery: {
-      list: ({ coordinates = null, radiusKm = null, includeDemo = false } = {}) => {
+      list: async ({ coordinates = null, radiusKm = null, includeDemo = false } = {}) => {
         const parameters = [includeDemo];
         let radiusPredicate = "";
         let radiusOrder = "";
-        if (coordinates && radiusKm !== null) {
-          parameters.push(coordinates.latitude, coordinates.longitude, radiusKm);
+        let distance = "NULL::double precision";
+        if (coordinates) {
+          parameters.push(coordinates.latitude, coordinates.longitude);
+          if (postgisInstalled === undefined) {
+            const extension = await pool.query("SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname='postgis') AS installed");
+            postgisInstalled = extension.rows[0]?.installed === true;
+          }
           const latitude = "COALESCE(b.latitude,s.latitude)::double precision";
           const longitude = "COALESCE(b.longitude,s.longitude)::double precision";
-          const distance = `2*6371.0088*ASIN(SQRT(LEAST(1::double precision,
+          const haversineDistance = `2*6371.0088*ASIN(SQRT(LEAST(1::double precision,
             SIN(RADIANS(${latitude}-$2::double precision)/2)^2
             + COS(RADIANS($2::double precision))*COS(RADIANS(${latitude}))
               * SIN(RADIANS(${longitude}-$3::double precision)/2)^2
           )))`;
-          radiusPredicate = `AND ${latitude} IS NOT NULL AND ${longitude} IS NOT NULL
-            AND ${distance} <= $4::double precision`;
+          const originPoint = "ST_SetSRID(ST_MakePoint($3::double precision,$2::double precision),4326)::geography";
+          const salonPoint = `COALESCE(b.location_geography,s.location_geography)`;
+          distance = postgisInstalled
+            ? `ST_Distance(${salonPoint},${originPoint})/1000.0`
+            : haversineDistance;
+          if (radiusKm !== null) {
+            parameters.push(radiusKm);
+            const withinRadius = postgisInstalled
+              ? `(
+                  (b.location_geography IS NOT NULL
+                    AND ST_DWithin(b.location_geography,${originPoint},$4::double precision*1000))
+                  OR ((b.id IS NULL OR b.location_geography IS NULL)
+                    AND s.location_geography IS NOT NULL
+                    AND ST_DWithin(s.location_geography,${originPoint},$4::double precision*1000))
+                )`
+              : `${haversineDistance} <= $4::double precision`;
+            radiusPredicate = `AND ${latitude} IS NOT NULL AND ${longitude} IS NOT NULL
+              AND ${withinRadius}`;
+          }
           radiusOrder = `${distance},`;
         }
         return pool.query(
@@ -296,6 +319,7 @@ export function createRepositories(databaseUrl, options = {}) {
                 COALESCE(b.timezone,s.timezone) AS timezone,
                 COALESCE(b.latitude,s.latitude) AS latitude,
                 COALESCE(b.longitude,s.longitude) AS longitude,
+                ${distance} AS "distanceKm",
                 COALESCE(b.image_url,s.image_url) AS "imageUrl",
                 ARRAY(SELECT p.id FROM salon_photos p WHERE p.salon_id=s.id ORDER BY p.position,p.id) AS "photoIds",
                 COALESCE((
@@ -678,6 +702,19 @@ export function createRepositories(databaseUrl, options = {}) {
           [record.salonId,record.customerId||null,record.customer||record.customerName||null],
         );
         if (duplicate.rowCount) { const error=new Error("Customer already has an active visit"); error.status=409; throw error; }
+        if (record.paymentPending) {
+          const pendingPayment = await client.query(
+            `SELECT id FROM payment_attempts
+             WHERE customer_id=$1 AND status IN ('creating','created','authorized')
+               AND expires_at>now() AND id<>$2::uuid LIMIT 1 FOR UPDATE`,
+            [record.customerId, record.paymentAttemptId],
+          );
+          if (pendingPayment.rowCount) {
+            const error = new Error("A booking payment is already pending");
+            error.status = 409;
+            throw error;
+          }
+        }
         const bookingDate=await client.query(
           `SELECT to_char(($3::timestamptz AT TIME ZONE COALESCE(branch.timezone,salon.timezone))::date,'YYYY-MM-DD') AS date
            FROM salons salon
@@ -705,6 +742,14 @@ export function createRepositories(databaseUrl, options = {}) {
           [record.id || "",record.salonId,branchId,record.customerId || null,record.customer || record.customerName || null,barberId,start,endAt,record.status || "requested",serviceIds]);
         if (!result.rowCount) { const error=new Error("Duplicate appointment"); error.status=409; throw error; }
         const appointment=result.rows[0];
+        if (record.paymentPending) {
+          await client.query(
+            `INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details)
+             VALUES(gen_random_uuid(),$1,$2,'appointment_payment_reserved','appointment',$3,$4)`,
+            [record.salonId,record.actorId||record.customerId||null,appointment.id,{expiresInMinutes:10}],
+          );
+          return appointment;
+        }
         const visit=await client.query(
           `INSERT INTO visits(id,salon_id,branch_id,appointment_id,customer_id,customer_name,channel,status,assigned_barber_id,appointment_at,physical_checked_in)
            VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,'appointment','requested',$6,$7,false) RETURNING id`,

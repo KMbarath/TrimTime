@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "cross-env NODE_ENV=development node --env-file=../.env --watch server.js",
+    "dev": "cross-env NODE_ENV=development node --env-file-if-exists=../.env --env-file-if-exists=.env.development.local --watch server.js",
     "start": "node server.js",
     "test": "cross-env NODE_ENV=test node --test --test-concurrency=1 test/*.test.js",
     "db:migrate": "node --env-file=../.env migrate.js",
@@ -14,7 +14,8 @@
     "cors": "^2.8.5",
     "express": "^5.1.0",
     "pg": "^8.23.1",
-    "sharp": "^0.34.5"
+    "razorpay": "^2.9.9",
+    "sharp": "^0.35.6"
   },
   "devDependencies": {
     "cross-env": "^10.1.0"

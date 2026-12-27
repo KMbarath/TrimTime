@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   forwardGeocode,
+  getRouteEstimate,
   readDeviceLocation,
   reverseGeocode
 } from "../../web/src/components/location.js";
@@ -56,6 +57,7 @@ test("Geoapify reverse geocoding returns only provider-supplied address fields",
       }] });
     }
   );
+  assert.equal(requested.url.searchParams.get("format"), "json");
   assert.equal(requested.url.origin, "https://api.geoapify.com");
   assert.equal(requested.url.pathname, "/v1/geocode/reverse");
   assert.equal(requested.url.searchParams.get("lat"), "13.0827");
@@ -85,6 +87,7 @@ test("Geoapify forward geocoding resolves Indian search text to verified coordin
     }
   );
   assert.equal(requested.url.pathname, "/v1/geocode/search");
+  assert.equal(requested.url.searchParams.get("format"), "json");
   assert.equal(requested.url.searchParams.get("text"), "600008");
   assert.equal(requested.url.searchParams.get("filter"), "countrycode:in");
   assert.equal(requested.url.searchParams.get("apiKey"), "test-key");
@@ -108,6 +111,40 @@ test("reverse geocoding is skipped without configuration and fails explicitly wh
   await assert.rejects(reverseGeocode({ latitude: 91, longitude: 0 }, "key"), /valid location/);
   await assert.rejects(reverseGeocode({ latitude: 0, longitude: 0 }, "key", undefined, async () =>
     new Response(null, { status: 503 })), /Address lookup is unavailable/);
+  await assert.rejects(reverseGeocode({ latitude: 0, longitude: 0 }, "key", undefined, async () =>
+    new Response(null, { status: 403 })), /check.*key restrictions/i);
+  await assert.rejects(reverseGeocode({ latitude: 0, longitude: 0 }, "key", undefined, async () =>
+    new Response(null, { status: 429 })), /quota|rate limit/i);
+});
+
+test("Geoapify routing returns road distance and travel-time estimates and caches requests", async () => {
+  let calls = 0;
+  const fetchImplementation = async (url, options) => {
+    calls += 1;
+    const request = new URL(url);
+    assert.equal(request.pathname, "/v1/routing");
+    assert.equal(request.searchParams.get("waypoints"), "13.0827,80.2707|13.09,80.28");
+    assert.equal(request.searchParams.get("mode"), "drive");
+    assert.equal(request.searchParams.get("apiKey"), "test-key");
+    assert.equal(options.signal.aborted, false);
+    return Response.json({ features: [{ properties: { distance: 5250, time: 611 } }] });
+  };
+  const origin = { latitude: 13.0827, longitude: 80.2707 };
+  const destination = { latitude: 13.09, longitude: 80.28 };
+  const signal = new AbortController().signal;
+  assert.deepEqual(await getRouteEstimate(origin, destination, "test-key", signal, fetchImplementation), {
+    distanceKm: 5.25, durationMinutes: 11
+  });
+  assert.deepEqual(await getRouteEstimate(origin, destination, "test-key", undefined, fetchImplementation), {
+    distanceKm: 5.25, durationMinutes: 11
+  });
+  assert.equal(calls, 1);
+  assert.equal(await getRouteEstimate(origin, destination, "", undefined, fetchImplementation), null);
+  await assert.rejects(getRouteEstimate({ latitude: 91, longitude: 0 }, destination, "key"), /Valid origin/);
+  await assert.rejects(getRouteEstimate(
+    { latitude: 0, longitude: 0 }, { latitude: 1, longitude: 1 }, "key", undefined,
+    async () => new Response(null, { status: 503 })
+  ), /Road route lookup is unavailable/);
 });
 
 test("demo seeding uses provider-sourced locations and deterministic radius-bounded query points", async () => {

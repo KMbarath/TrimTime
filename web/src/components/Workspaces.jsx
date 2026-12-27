@@ -19,10 +19,31 @@ import BottomSheet from "./BottomSheet.jsx";
 import useMapLocation from "./useMapLocation.js";
 import DiscoveryFilters, { emptyDiscoveryFilters } from "./DiscoveryFilters.jsx";
 import SalonDetailsSheet from "./SalonDetailsSheet.jsx";
-import { readDeviceLocation } from "./location.js";
+import { readDeviceLocation, reverseGeocode } from "./location.js";
 
 const MapView = lazy(() => import("./MapView.jsx"));
 const MapViewFallback = () => <div className="map-view map-view-loading" role="status">Loading interactive map…</div>;
+const geoapifyKey = import.meta.env.VITE_GEOAPIFY_API_KEY || import.meta.env.VITE_GEOAPIFY_KEY || "";
+
+function loadRazorpayCheckout() {
+  if (window.Razorpay) return Promise.resolve(window.Razorpay);
+  const existing = document.querySelector('script[data-trimtime-razorpay="true"]');
+  if (existing) return new Promise((resolve, reject) => {
+    existing.addEventListener("load", () => resolve(window.Razorpay), { once: true });
+    existing.addEventListener("error", () => reject(new Error("Razorpay Checkout could not be loaded.")), { once: true });
+  });
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "https://checkout.razorpay.com/v1/checkout.js";
+    script.async = true;
+    script.dataset.trimtimeRazorpay = "true";
+    script.onload = () => window.Razorpay
+      ? resolve(window.Razorpay)
+      : reject(new Error("Razorpay Checkout did not initialize."));
+    script.onerror = () => reject(new Error("Razorpay Checkout could not be loaded."));
+    document.head.appendChild(script);
+  });
+}
 
 const activeVisitStatuses = new Set(["requested", "on_the_way", "checked_in", "waiting", "assigned", "serving", "paused"]);
 const staleWaitEstimateAfterMs = 15 * 60 * 1000;
@@ -517,7 +538,7 @@ function SalonSelect({ salons, value, onChange, required = true }) {
 
 function CustomerWorkspace({
   onMobileVerified, page, data, user, refresh, setPage, signOut, dataLoading, syncError, lastRefreshAt,
-  qrLaunchCode, setQrLaunchCode
+  qrLaunchCode, setQrLaunchCode, hasOwnerAccess, onSwitchWorkspace, onSalonCreated
 }) {
   const salons = data.salons.filter(salonIsBookable);
   const [query, setQuery] = useState("");
@@ -561,6 +582,7 @@ function CustomerWorkspace({
   const [branchId, setBranchId] = useState(null);
   const [serviceId, setServiceId] = useState("");
   const [selectedServiceIds, setSelectedServiceIds] = useState([]);
+  const selectedServiceKey = selectedServiceIds.join(",");
   const [barberId, setBarberId] = useState("");
   const [customerName, setCustomerName] = useState(user.displayName || user.name || "");
   const [nameEditorOpen, setNameEditorOpen] = useState(!user.displayName && !user.name);
@@ -569,6 +591,12 @@ function CustomerWorkspace({
   const [availabilitySlots, setAvailabilitySlots] = useState([]);
   const [availabilityLoading, setAvailabilityLoading] = useState(false);
   const [availabilityError, setAvailabilityError] = useState("");
+  const [onlinePaymentsAvailable, setOnlinePaymentsAvailable] = useState(false);
+  const [advanceRequired, setAdvanceRequired] = useState(false);
+  const [paymentOption, setPaymentOption] = useState("pay_at_salon");
+  const [paymentConfigError, setPaymentConfigError] = useState("");
+  const [pendingPaymentOrder, setPendingPaymentOrder] = useState(null);
+  const bookingPaymentIdempotencyKey = useRef("");
   const [availabilityRefreshToken, setAvailabilityRefreshToken] = useState(0);
   const [showAllSlots, setShowAllSlots] = useState(false);
   const [servicePickerOpen, setServicePickerOpen] = useState(false);
@@ -582,6 +610,27 @@ function CustomerWorkspace({
   const [trackedVisitId, setTrackedVisitId] = useState(() => window.history.state?.trackedVisitId || "");
   const [appointmentDetailsId, setAppointmentDetailsId] = useState("");
   const [appointmentCancelConfirmOpen, setAppointmentCancelConfirmOpen] = useState(false);
+  useEffect(() => {
+    let current = true;
+    setOnlinePaymentsAvailable(false);
+    setAdvanceRequired(false);
+    setPaymentOption("pay_at_salon");
+    setPaymentConfigError("");
+    if (page !== "book" || mode !== "appointment" || !salonId || reschedulingAppointmentId) return undefined;
+    request(`/api/payments/config?salonId=${encodeURIComponent(salonId)}`)
+      .then((config) => {
+        if (!current) return;
+        setOnlinePaymentsAvailable(config.onlinePaymentsAvailable === true);
+        setAdvanceRequired(config.advanceRequired === true);
+      })
+      .catch(() => {
+        if (current) setPaymentConfigError("Online payment options could not be checked. Pay at salon remains available.");
+      });
+    return () => { current = false; };
+  }, [page, mode, salonId, reschedulingAppointmentId]);
+  useEffect(() => {
+    bookingPaymentIdempotencyKey.current = "";
+  }, [page, salonId, branchId, barberId, startAt, selectedServiceKey]);
   useEffect(() => {
     const restoreTracker = (event) => setTrackedVisitId(event.state?.trackedVisitId || "");
     window.addEventListener("popstate", restoreTracker);
@@ -696,7 +745,6 @@ function CustomerWorkspace({
       : null);
   }, [viewMode, discovery, selectedLocationId]);
 
-  const selectedServiceKey = selectedServiceIds.join(",");
   useEffect(() => {
     if (page !== "book" || mode !== "appointment" || !salonId || !availabilityDate || !selectedServiceIds.length) {
       setAvailabilitySlots([]);
@@ -916,14 +964,157 @@ function CustomerWorkspace({
     );
   }
 
+  async function launchPaymentCheckout(order) {
+    const Razorpay = await loadRazorpayCheckout();
+    setPendingPaymentOrder(order);
+    const checkout = new Razorpay({
+      key: order.keyId,
+      amount: order.amount,
+      currency: order.currency,
+      name: "TrimTime",
+      description: "Appointment payment (Test Mode)",
+      order_id: order.orderId,
+      notes: { paymentAttemptId: order.id },
+      theme: { color: "#7425d8" },
+      modal: {
+        ondismiss: async () => {
+          try {
+            const status = await request(`/api/payments/${order.id}`);
+            if (status.status === "captured") {
+              setPendingPaymentOrder(null);
+              bookingPaymentIdempotencyKey.current = "";
+              setSuccess("Payment confirmed. Your booking is available in My bookings.");
+              await refresh();
+              setPage("bookings");
+            } else if (status.status === "late_capture") {
+              setError("Payment arrived after the reservation expired. It needs reconciliation; no appointment was created.");
+            } else {
+              setError("Checkout closed without confirmation. Retry the same Test Mode payment or choose Pay at salon.");
+            }
+          } catch (statusError) {
+            setError(statusError.message);
+          } finally {
+            setBusy(false);
+          }
+        },
+      },
+      handler: async (response) => {
+        try {
+          const result = await request(`/api/payments/${order.id}/verify`, {
+            method: "POST",
+            body: JSON.stringify({
+              orderId: response.razorpay_order_id,
+              paymentId: response.razorpay_payment_id,
+              signature: response.razorpay_signature,
+            }),
+          });
+          if (result.status === "captured") {
+            const balance = order.remainingAmount
+              ? ` Remaining balance at salon: ${formatCurrency(order.remainingAmount / 100)}.`
+              : "";
+            setSuccess(`Payment confirmed in Test Mode. Amount paid: ${formatCurrency(order.amount / 100)}.${balance}`);
+            setPendingPaymentOrder(null);
+            bookingPaymentIdempotencyKey.current = "";
+            await refresh();
+            setPage("bookings");
+          } else if (result.status === "late_capture") {
+            setError("Payment was captured after the reservation expired. No appointment was created; reconciliation is required.");
+          } else {
+            setError("Payment has not been confirmed yet. Check status before retrying.");
+          }
+        } catch (verificationError) {
+          try {
+            const status = await request(`/api/payments/${order.id}`);
+            if (status.status === "captured") {
+              setPendingPaymentOrder(null);
+              bookingPaymentIdempotencyKey.current = "";
+              setSuccess("Payment confirmation was recovered from Razorpay in Test Mode.");
+              await refresh();
+              setPage("bookings");
+            } else {
+              setError(verificationError.message);
+            }
+          } catch (statusError) {
+            setError(statusError.message);
+          }
+        } finally {
+          setBusy(false);
+        }
+      },
+    });
+    checkout.on("payment.failed", () => {
+      setError("Razorpay did not capture this payment. No booking is confirmed.");
+      setBusy(false);
+    });
+    checkout.open();
+  }
+
+  async function retryPaymentCheckout() {
+    if (!pendingPaymentOrder) return;
+    setBusy(true);
+    setError("");
+    let checkoutOpen = false;
+    try {
+      const status = await request(`/api/payments/${pendingPaymentOrder.id}`);
+      if (status.status === "order_unknown") {
+        setError("Razorpay order creation is still unconfirmed. Do not retry checkout; cancel the reservation or contact support.");
+        return;
+      }
+      if (!["created", "authorized"].includes(status.status)) {
+        setPendingPaymentOrder(null);
+        bookingPaymentIdempotencyKey.current = "";
+        setPaymentOption("online");
+        setError("This payment order is no longer payable. Select online payment again to request a fresh order.");
+        return;
+      }
+      await launchPaymentCheckout(pendingPaymentOrder);
+      checkoutOpen = true;
+    } catch (retryError) {
+      setError(retryError.message);
+    } finally {
+      if (!checkoutOpen) setBusy(false);
+    }
+  }
+
   async function submitBooking(event) {
     event.preventDefault();
     setBusy(true);
     setError("");
     setSuccess("");
+    let checkoutOpen = false;
     try {
       let createdVisit = null;
       if (mode === "appointment") {
+        if (paymentOption === "online" && !reschedulingAppointmentId) {
+          if (!bookingPaymentIdempotencyKey.current) {
+            bookingPaymentIdempotencyKey.current = window.crypto.randomUUID();
+          }
+          const order = await request("/api/payments/booking-orders", {
+            method: "POST",
+            headers: { "Idempotency-Key": bookingPaymentIdempotencyKey.current },
+            body: JSON.stringify({
+              customer: customerName.trim(),
+              salonId,
+              branchId,
+              serviceIds: selectedServiceIds,
+              barberId: barberId || null,
+              startAt,
+            }),
+          });
+          if (order.status === "order_unknown") {
+            setPendingPaymentOrder(order);
+            setError("Razorpay order creation could not be confirmed. Do not retry checkout; cancel this reservation or contact support.");
+            return;
+          }
+          if (!["created", "authorized"].includes(order.status)) {
+            bookingPaymentIdempotencyKey.current = "";
+            setError("The previous payment request is no longer payable. Submit again to create a fresh Test Mode order.");
+            return;
+          }
+          await launchPaymentCheckout(order);
+          checkoutOpen = true;
+          return;
+        }
         await request(reschedulingAppointmentId
           ? `/api/appointments/${reschedulingAppointmentId}/reschedule`
           : "/api/appointments", {
@@ -971,7 +1162,7 @@ function CustomerWorkspace({
       }
       setError(requestError.message);
     } finally {
-      setBusy(false);
+      if (!checkoutOpen) setBusy(false);
     }
   }
 
@@ -1240,7 +1431,7 @@ function CustomerWorkspace({
                 userLocation={origin}
                 userLocationLabel={originSource === "device" ? "Your location" : "Selected search location"}
                 clustered
-                zoomControlPosition="bottomright"
+                zoomControlPosition="bottom-right"
                 onSelect={(location) => setSelectedLocationId(locationKey(location))}
                 onBoundsChange={setMapBounds}
                 onViewportChange={(viewport) => setMapViewport((current) => {
@@ -1427,6 +1618,7 @@ function CustomerWorkspace({
           saved={savedIds.has(detailLocation.salonId)}
           busy={busy}
           directions={directionsFor(detailLocation)}
+          origin={origin}
           onClose={() => setDetailLocationId(null)}
           onToggleSaved={() => toggleSavedSalon(detailLocation.salonId)}
           onContinue={(serviceIds, preferredBarberId) => {
@@ -1462,19 +1654,19 @@ function CustomerWorkspace({
               }}
               placeholder="Enter an area or six-digit PIN"
             />
-            <button type="button" className="button" disabled={!locationQuery.trim() || searchingLocation} onClick={async () => {
+            <button type="button" className="button customer-location-search-button" disabled={!locationQuery.trim() || searchingLocation} onClick={async () => {
               if (await searchLocation(locationQuery)) setLocationPickerOpen(false);
             }}>
               {searchingLocation ? "Finding area…" : "Search this location"}
             </button>
             <p className="field-hint">If address lookup is unavailable, the text still filters salons; choose a map point to get coordinate-based distances.</p>
-            <button type="button" className="button button-secondary" onClick={() => {
+            <button type="button" className="button button-secondary customer-location-current-button" onClick={() => {
               useCustomerCurrentLocation();
               window.history.back();
             }}>
               Use current location
             </button>
-            <button type="button" className={`button ${selectingOrigin ? "button-active" : "button-quiet"}`} onClick={() => {
+            <button type="button" className={`button customer-location-map-button ${selectingOrigin ? "button-active" : "button-quiet"}`} onClick={() => {
               setViewMode("map");
               toggleMapPick();
               window.history.back();
@@ -1843,6 +2035,69 @@ function CustomerWorkspace({
             {mode === "walk_in" && (
               <p className="booking-queue-note">Join the salon’s live queue. Your position and wait estimate will come from the server after enrollment.</p>
             )}
+            {mode === "appointment" && !reschedulingAppointmentId && (
+              <section className="booking-payment-choice" aria-labelledby="booking-payment-heading">
+                <h2 id="booking-payment-heading">Payment</h2>
+                <label>
+                  <input
+                    type="radio"
+                    name="booking-payment"
+                    value="pay_at_salon"
+                    checked={paymentOption === "pay_at_salon"}
+                    disabled={Boolean(pendingPaymentOrder)}
+                    onChange={() => setPaymentOption("pay_at_salon")}
+                  />
+                  <span><strong>Pay at salon</strong><small>Continue with the existing in-person payment option.</small></span>
+                </label>
+                {onlinePaymentsAvailable && (
+                  <label>
+                    <input
+                      type="radio"
+                      name="booking-payment"
+                      value="online"
+                      checked={paymentOption === "online"}
+                      disabled={Boolean(pendingPaymentOrder)}
+                      onChange={() => setPaymentOption("online")}
+                    />
+                    <span>
+                      <strong>{advanceRequired ? "Pay booking advance online" : "Pay online"}</strong>
+                      <small>Secure Razorpay Checkout · Test Mode only</small>
+                    </span>
+                  </label>
+                )}
+                {paymentConfigError && <p className="inline-note">{paymentConfigError}</p>}
+                {paymentOption === "online" && <p className="inline-note">
+                  The server calculates the payable amount from the salon’s current service prices before checkout.
+                </p>}
+                {pendingPaymentOrder && (
+                  <div className="pending-payment-actions">
+                    <button type="button" className="button button-primary" disabled={busy} onClick={retryPaymentCheckout}>
+                      {busy ? "Checking payment…" : "Retry Test Mode payment"}
+                    </button>
+                    <button type="button" className="button button-quiet" disabled={busy} onClick={async () => {
+                      setBusy(true);
+                      setError("");
+                      try {
+                        const cancelled = await request(`/api/payments/${pendingPaymentOrder.id}/cancel`, { method: "POST" });
+                        if (cancelled.cancelled) {
+                          setPendingPaymentOrder(null);
+                          bookingPaymentIdempotencyKey.current = "";
+                          setPaymentOption("pay_at_salon");
+                          setError("");
+                          setSuccess("Online reservation cancelled. You can continue with Pay at salon.");
+                        } else {
+                          setError("Razorpay reports a captured payment; check My bookings before continuing.");
+                        }
+                      } catch (cancelError) {
+                        setError(cancelError.message);
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}>Cancel online reservation</button>
+                  </div>
+                )}
+              </section>
+            )}
             <section className="booking-summary" aria-label="Visit summary">
               <div>
                 <span>Services</span>
@@ -1861,14 +2116,14 @@ function CustomerWorkspace({
                 </strong>
               </div>
               <div><span>Duration</span><strong>{hasCompleteDuration ? `${totalMinutes} minutes` : "Duration unavailable"}</strong></div>
-              <div><span>Pay at salon</span><strong>{hasCompletePrice ? formatCurrency(totalPrice) : "Price unavailable"}</strong></div>
+              <div><span>Service total</span><strong>{hasCompletePrice ? formatCurrency(totalPrice) : "Price unavailable"}</strong></div>
             </section>
             {mode === "appointment" && (
               <p className="booking-policy-note">Arrival window, grace period, and changes are set by the salon. Appointment availability is rechecked when you book.</p>
             )}
             <div className="booking-confirm-bar">
-              <button type="submit" className="booking-confirm-button" disabled={busy || !salonId || !selectedServiceIds.length || !customerName.trim() || (mode === "appointment" && !startAt)}>
-                {busy ? "Submitting…" : mode === "appointment" ? (reschedulingAppointmentId ? "Confirm reschedule" : "Confirm appointment") : "Join live queue"}
+              <button type="submit" className="booking-confirm-button" disabled={busy || Boolean(pendingPaymentOrder) || !salonId || !selectedServiceIds.length || !customerName.trim() || (mode === "appointment" && !startAt)}>
+                {busy ? "Submitting…" : mode === "appointment" ? (reschedulingAppointmentId ? "Confirm reschedule" : paymentOption === "online" ? "Pay online & book" : "Confirm appointment") : "Join live queue"}
                 <span aria-hidden="true">→</span>
               </button>
             </div>
@@ -2261,28 +2516,28 @@ function CustomerWorkspace({
   }
 
   if (page === "onboarding") {
-    return <OwnerOnboardingScreen user={user} setPage={setPage} refresh={refresh} />;
+    if (!user.phone && user.email) return <SignIn onMobileVerified={onMobileVerified} />;
+    return <OwnerOnboardingScreen key={user.id} user={user} setPage={setPage} refresh={refresh}
+      onSalonCreated={onSalonCreated} />;
   }
 
-  return <AccountWorkspace user={user} data={data} refresh={refresh} setPage={setPage} onSignOut={signOut} />;
+  return <AccountWorkspace user={user} data={data} refresh={refresh} setPage={setPage} onSignOut={signOut}
+    hasOwnerAccess={hasOwnerAccess} onSwitchWorkspace={onSwitchWorkspace} />;
 }
 
-function OwnerOnboardingScreen({ user, setPage, refresh }) {
+function OwnerOnboardingScreen({ user, setPage, refresh, onSalonCreated }) {
   const [application, setApplication] = useState(null);
   const [applicationLoading, setApplicationLoading] = useState(true);
   const [applicationError, setApplicationError] = useState("");
   const [applicationBusy, setApplicationBusy] = useState(false);
-  const [applicationFeedback, setApplicationFeedback] = useState("");
   const submitting = useRef(false);
-  const [showForm, setShowForm] = useState(false);
 
   useEffect(() => {
     let active = true;
-    request("/api/me/onboarding/application")
-      .then((result) => {
+    Promise.all([request("/api/me/onboarding/application"), request("/api/me/profile")])
+      .then(([result, profile]) => {
         if (!active) return;
-        setApplication(result);
-        setShowForm(!result || result.status === "correction_requested");
+        setApplication({ ...result, profileName: profile.displayName });
       })
       .catch((requestError) => {
         if (active) setApplicationError(requestError.message);
@@ -2298,16 +2553,13 @@ function OwnerOnboardingScreen({ user, setPage, refresh }) {
     submitting.current = true;
     setApplicationBusy(true);
     setApplicationError("");
-    setApplicationFeedback("");
     try {
-      const result = await request("/api/onboarding/applications", {
+      await request("/api/me/salons", {
         method: "POST",
         body: JSON.stringify(details)
       });
-      setApplication(result);
-      setShowForm(false);
-      setApplicationFeedback("Application submitted for secure verification.");
       await refresh?.();
+      onSalonCreated?.();
     } catch (requestError) {
       setApplicationError(requestError.message);
     } finally {
@@ -2316,41 +2568,23 @@ function OwnerOnboardingScreen({ user, setPage, refresh }) {
     }
   }
 
-  const status = application?.status;
-  const statusLabel = status === "correction_requested"
-    ? "Corrections requested"
-    : status === "approved"
-      ? "Approved"
-      : status === "rejected"
-        ? "Rejected"
-        : "Pending verification";
-
   return (
     <section className="workspace owner-onboarding-workspace">
       <div className="page-intro compact-intro">
-        <div><p className="eyebrow">Salon application</p><h1>Set up your salon</h1><p>Apply for verified owner access. Approval is performed only by a Super Admin.</p></div>
+        <h1>Set Up My Salon</h1>
         <button type="button" className="button button-quiet" onClick={() => setPage("profile")}>Back to profile</button>
       </div>
-      <Feedback error={applicationError} success={applicationFeedback} />
+      <Feedback error={applicationError} />
       {applicationLoading
-        ? <div className="loading-inline" role="status">Loading application…</div>
-        : application && !showForm
-          ? <Card className="owner-onboarding-status">
-            <div><p className="eyebrow">Application status</p><h2>{statusLabel}</h2></div>
-            <StatusPill status={status || "pending"} />
-            <p>{application.salonName}</p>
-            <small>{application.address}, {application.locality}, {application.city}</small>
-            {application.reviewNotes && <p className="owner-onboarding-review">{application.reviewNotes}</p>}
-            {status === "rejected" && <button type="button" className="button" onClick={() => setShowForm(true)}>Submit a new application</button>}
-            {status === "approved" && <p className="privacy-note">Approval created the salon and owner membership. Sign out and sign in again to refresh your owner role.</p>}
-            {status === "pending" && <p className="privacy-note">Operations unlock only after authorized approval.</p>}
-          </Card>
-          : <SalonWizard application={application} user={user} submit={submitApplication} busy={applicationBusy}/>}
+        ? <div className="loading-inline" role="status">Loading saved details…</div>
+        : <SalonWizard application={application} user={user} submit={submitApplication} busy={applicationBusy}/>}
     </section>
   );
 }
 
-function AccountWorkspace({ user, data = {}, refresh, setPage, onSignOut }) {
+function AccountWorkspace({
+  user, data = {}, refresh, setPage, onSignOut, hasOwnerAccess = false, onSwitchWorkspace,
+}) {
   const isCustomer = user.role === "customer";
   const [profile, setProfile] = useState(null);
   const [profileLoading, setProfileLoading] = useState(isCustomer);
@@ -2529,6 +2763,11 @@ function AccountWorkspace({ user, data = {}, refresh, setPage, onSignOut }) {
           <div className="profile-avatar">{(user.phone || "T").slice(-2)}</div>
           <div><h2>{user.displayName || user.name || "TrimTime account"}</h2><p className="muted">{maskedPhone}</p><StatusPill status={user.role} /></div>
         </Card>
+        {onSwitchWorkspace && <button type="button" className="profile-setting-row" onClick={() => onSwitchWorkspace("customer")}>
+          {settingIcon}
+          <span><strong>Customer Mode</strong><small>Book and manage your personal visits</small></span>
+          <span className="profile-setting-chevron" aria-hidden="true">›</span>
+        </button>}
         {onSignOut && <button type="button" className="profile-signout-button" onClick={() => setSignOutConfirmOpen(true)}>Sign out <span aria-hidden="true">→</span></button>}
         {signOutConfirmOpen && <BottomSheet title="Sign out of TrimTime?" onClose={() => setSignOutConfirmOpen(false)}>
           <div className="profile-preference-form">
@@ -2580,9 +2819,12 @@ function AccountWorkspace({ user, data = {}, refresh, setPage, onSignOut }) {
           <span><strong>Privacy &amp; account</strong><small>Ask support about your data</small></span>
           <span className="profile-setting-chevron" aria-hidden="true">›</span>
         </button>
-        <button type="button" className="profile-setting-row" onClick={() => setPage("onboarding")}>
+        <button type="button" className="profile-setting-row" onClick={() => hasOwnerAccess
+          ? onSwitchWorkspace?.("owner")
+          : setPage("onboarding")}>
           {settingIcon}
-          <span><strong>Set up a salon</strong><small>Apply for verified owner access</small></span>
+          <span><strong>{hasOwnerAccess ? "Manage My Salon" : "Set Up My Salon"}</strong>
+            <small>{hasOwnerAccess ? "Switch to Salon Owner Mode" : "Create your salon in a few steps"}</small></span>
           <span className="profile-setting-chevron" aria-hidden="true">›</span>
         </button>
         <button type="button" className="profile-setting-row" onClick={() => openSupport("support")}>
@@ -2727,7 +2969,7 @@ function AccountWorkspace({ user, data = {}, refresh, setPage, onSignOut }) {
   );
 }
 
-function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoading }) {
+function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoading, onSwitchWorkspace }) {
   const [salonId, setSalonId] = useState("");
   const [queue, setQueue] = useState([]);
   const [ownerSnapshot, setOwnerSnapshot] = useState(null);
@@ -2745,6 +2987,14 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
   const [appointmentView, setAppointmentView] = useState("day");
   const [calendarDate, setCalendarDate] = useState(dateAtTimezone());
   const [ownerReportTab, setOwnerReportTab] = useState("reports");
+  const [ownerPaymentSettings, setOwnerPaymentSettings] = useState(null);
+  const [ownerPaymentRecords, setOwnerPaymentRecords] = useState([]);
+  const [ownerSubscriptionData, setOwnerSubscriptionData] = useState({ subscription: null, transactions: [] });
+  const [ownerSubscriptionPlans, setOwnerSubscriptionPlans] = useState([]);
+  const [ownerBillingLoading, setOwnerBillingLoading] = useState(false);
+  const [ownerPendingPaymentOrder, setOwnerPendingPaymentOrder] = useState(null);
+  const [recurringConsent, setRecurringConsent] = useState({});
+  const [pendingRecurringSubscription, setPendingRecurringSubscription] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
@@ -2752,7 +3002,9 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
   const [policyError, setPolicyError] = useState("");
   const [salonPin, setSalonPin] = useState(null);
   const [salonPinAccuracy, setSalonPinAccuracy] = useState(null);
-  const [newSalonPin, setNewSalonPin] = useState(null);
+  const [salonMapAddress, setSalonMapAddress] = useState({ address: "", locality: "", city: "", pinCode: "" });
+  const [salonAddressStatus, setSalonAddressStatus] = useState("");
+  const salonAddressRequest = useRef(null);
   const [branches, setBranches] = useState([]);
   const [branchesLoading, setBranchesLoading] = useState(false);
   const [selectedBranchId, setSelectedBranchId] = useState("");
@@ -2798,9 +3050,348 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
     ? scheduleBarberId
     : barbers[0]?.id || "";
 
+  function applyOwnerSubscriptionData(subscriptionData) {
+    const dataValue = subscriptionData || { subscription: null, transactions: [] };
+    setOwnerSubscriptionData(dataValue);
+    const savedSubscription = dataValue.subscription;
+    const status = savedSubscription?.status;
+    if ((savedSubscription?.autoRenew || savedSubscription?.auto_renew)
+      && ["authorization_pending", "authenticated", "pending", "halted"].includes(status)) {
+      setPendingRecurringSubscription({
+        ...savedSubscription,
+        id: savedSubscription.id || savedSubscription.subscriptionId,
+      });
+    } else {
+      setPendingRecurringSubscription(null);
+    }
+  }
+
   useEffect(() => {
     if (!salonId && salons.length) setSalonId(salons[0].id);
   }, [salonId, salons]);
+
+  useEffect(() => {
+    if (page !== "owner-reports" || !salonId) {
+      setOwnerBillingLoading(false);
+      return undefined;
+    }
+    let active = true;
+    setOwnerBillingLoading(true);
+    Promise.all([
+      request(`/api/salons/${encodeURIComponent(salonId)}/payment-settings`),
+      request(`/api/salons/${encodeURIComponent(salonId)}/payments`),
+      request(`/api/salons/${encodeURIComponent(salonId)}/subscription`),
+      request("/api/subscription-plans"),
+    ]).then(([settings, payments, subscription, plans]) => {
+      if (!active) return;
+      setOwnerPaymentSettings(settings);
+      setOwnerPaymentRecords(payments || []);
+      applyOwnerSubscriptionData(subscription);
+      setOwnerSubscriptionPlans(plans || []);
+    }).catch((billingError) => {
+      if (active) setError(billingError.message);
+    }).finally(() => {
+      if (active) setOwnerBillingLoading(false);
+    });
+    return () => { active = false; };
+  }, [page, salonId]);
+
+  async function refreshOwnerBilling() {
+    const [settings, payments, subscription, plans] = await Promise.all([
+      request(`/api/salons/${encodeURIComponent(salonId)}/payment-settings`),
+      request(`/api/salons/${encodeURIComponent(salonId)}/payments`),
+      request(`/api/salons/${encodeURIComponent(salonId)}/subscription`),
+      request("/api/subscription-plans"),
+    ]);
+    setOwnerPaymentSettings(settings);
+    setOwnerPaymentRecords(payments || []);
+    applyOwnerSubscriptionData(subscription);
+    setOwnerSubscriptionPlans(plans || []);
+  }
+
+  async function saveOwnerPaymentSettings(event) {
+    event.preventDefault();
+    const values = new FormData(event.currentTarget);
+    setBusy(true);
+    setError("");
+    setSuccess("");
+    try {
+      const settings = await request(`/api/salons/${encodeURIComponent(salonId)}/payment-settings`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          onlinePaymentsEnabled: values.get("onlinePaymentsEnabled") === "on",
+          advanceRequired: values.get("advanceRequired") === "on",
+          advanceType: values.get("advanceType"),
+          advanceValue: Number(values.get("advanceValue")),
+        }),
+      });
+      setOwnerPaymentSettings({ ...ownerPaymentSettings, ...settings });
+      setSuccess("Payment preferences saved. Customers can pay online only after account verification and settlement eligibility.");
+    } catch (settingsError) {
+      setError(settingsError.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function startSubscriptionCheckout(plan) {
+    setBusy(true);
+    setError("");
+    setSuccess("");
+    let checkoutOpen = false;
+    try {
+      const order = await request("/api/subscriptions/orders", {
+        method: "POST",
+        headers: { "Idempotency-Key": window.crypto.randomUUID() },
+        body: JSON.stringify({ salonId, planId: plan.id }),
+      });
+      if (order.betaAccess) {
+        setSuccess("Beta access is active. No payment was taken.");
+        await refreshOwnerBilling();
+        return;
+      }
+      if (order.status === "order_unknown" || order.reconciliationRequired) {
+        setOwnerPendingPaymentOrder(order);
+        setError("Razorpay order creation could not be confirmed. Do not start another checkout; check its status or contact support.");
+        return;
+      }
+      if (!["created", "authorized"].includes(order.status)) {
+        setError("A subscription payment order is not currently payable. Contact support before creating another attempt.");
+        return;
+      }
+      await launchOwnerSubscriptionOrderCheckout(order);
+      checkoutOpen = true;
+    } catch (subscriptionError) {
+      setError(subscriptionError.message);
+    } finally {
+      if (!checkoutOpen) setBusy(false);
+    }
+  }
+
+  async function startRecurringSubscriptionCheckout(plan) {
+    if (!recurringConsent[plan.id]) {
+      setError("Please explicitly consent to automatic recurring billing before continuing.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    setSuccess("");
+    let checkoutOpen = false;
+    try {
+      const subscription = await request("/api/subscriptions/recurring", {
+        method: "POST",
+        headers: { "Idempotency-Key": window.crypto.randomUUID() },
+        body: JSON.stringify({
+          salonId,
+          planId: plan.id,
+          autoRenew: true,
+          consentVersion: "recurring-v1",
+        }),
+      });
+      setPendingRecurringSubscription(subscription);
+      if (subscription.reconciliationRequired || !subscription.providerSubscriptionId) {
+        await refreshOwnerBilling();
+        setError("Razorpay subscription creation could not be confirmed. Reconcile this request before retrying.");
+        return;
+      }
+      await launchOwnerRecurringCheckout(subscription);
+      checkoutOpen = true;
+    } catch (subscriptionError) {
+      setError(subscriptionError.message);
+    } finally {
+      if (!checkoutOpen) setBusy(false);
+    }
+  }
+
+  async function reconcileOwnerRecurringSubscription(subscription = pendingRecurringSubscription) {
+    if (!subscription?.id || !salonId) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await request(`/api/subscriptions/${encodeURIComponent(subscription.id)}/reconcile`, {
+        method: "POST",
+        body: JSON.stringify({ salonId }),
+      });
+      setPendingRecurringSubscription(result.reconciliationRequired ? result : null);
+      await refreshOwnerBilling();
+      if (result.reconciliationRequired) {
+        setError("Razorpay has not returned a matching subscription yet. Do not retry; contact support if this persists.");
+      } else {
+        setSuccess("Recurring subscription state was reconciled with Razorpay Test Mode.");
+      }
+    } catch (reconcileError) {
+      setError(reconcileError.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function launchOwnerRecurringCheckout(subscription) {
+    const Razorpay = await loadRazorpayCheckout();
+    const checkout = new Razorpay({
+      key: subscription.keyId,
+      subscription_id: subscription.providerSubscriptionId,
+      name: "TrimTime",
+      description: `${subscription.planName} recurring subscription (Test Mode)`,
+      theme: { color: "#7425d8" },
+      modal: {
+        ondismiss: async () => {
+          await reconcileOwnerRecurringSubscription(subscription);
+        },
+      },
+      handler: async (response) => {
+        try {
+          const result = await request(`/api/subscriptions/${encodeURIComponent(subscription.id)}/verify`, {
+            method: "POST",
+            body: JSON.stringify({
+              salonId,
+              providerSubscriptionId: response.razorpay_subscription_id,
+              paymentId: response.razorpay_payment_id,
+              signature: response.razorpay_signature,
+            }),
+          });
+          setPendingRecurringSubscription(null);
+          setSuccess(result.status === "active"
+            ? "Recurring subscription is active in Test Mode."
+            : "Recurring authorization was verified; waiting for Razorpay to activate the subscription.");
+          await refreshOwnerBilling();
+        } catch (verificationError) {
+          setError(verificationError.message);
+          await reconcileOwnerRecurringSubscription(subscription);
+        } finally {
+          setBusy(false);
+        }
+      },
+    });
+    checkout.on("payment.failed", () => {
+      setError("Recurring authorization was not completed. Reconcile the subscription before trying again.");
+      setBusy(false);
+    });
+    checkout.open();
+  }
+
+  async function cancelOwnerRecurringSubscription(cancelAtCycleEnd) {
+    const subscription = ownerSubscriptionData.subscription;
+    if (!subscription?.id) return;
+    setBusy(true);
+    setError("");
+    setSuccess("");
+    try {
+      const result = await request(`/api/subscriptions/${encodeURIComponent(subscription.id)}/cancel`, {
+        method: "POST",
+        body: JSON.stringify({ salonId, cancelAtCycleEnd }),
+      });
+      await refreshOwnerBilling();
+      setSuccess(cancelAtCycleEnd
+        ? "Recurring renewal was scheduled to stop at the current billing-period end."
+        : "Recurring subscription cancellation was requested in Test Mode.");
+      if (result.reconciliationRequired) {
+        setSuccess("Cancellation is awaiting provider confirmation. Reconcile the subscription before retrying.");
+        setPendingRecurringSubscription({ ...result, id: result.subscriptionId });
+      }
+    } catch (cancelError) {
+      setError(cancelError.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function launchOwnerSubscriptionOrderCheckout(order) {
+    const Razorpay = await loadRazorpayCheckout();
+    setOwnerPendingPaymentOrder(order);
+    const checkout = new Razorpay({
+      key: order.keyId,
+      amount: order.amount,
+      currency: order.currency,
+      name: "TrimTime",
+      description: "Salon subscription (Test Mode)",
+      order_id: order.orderId,
+      notes: { paymentAttemptId: order.id },
+      theme: { color: "#7425d8" },
+      modal: {
+        ondismiss: async () => {
+          try {
+            const status = await request(`/api/payments/${order.id}`);
+            if (status.status === "captured") {
+              setOwnerPendingPaymentOrder(null);
+              setSuccess("Subscription payment confirmed in Test Mode.");
+              await refreshOwnerBilling();
+            } else {
+              setError("Checkout closed without confirmation. Verify status before starting another subscription.");
+            }
+          } catch (statusError) {
+            setError(statusError.message);
+          } finally {
+            setBusy(false);
+          }
+        },
+      },
+      handler: async (response) => {
+        try {
+          const result = await request(`/api/payments/${order.id}/verify`, {
+            method: "POST",
+            body: JSON.stringify({
+              orderId: response.razorpay_order_id,
+              paymentId: response.razorpay_payment_id,
+              signature: response.razorpay_signature,
+            }),
+          });
+          if (result.status === "captured") {
+            setOwnerPendingPaymentOrder(null);
+            setSuccess("Subscription payment confirmed in Test Mode. Auto-renewal is not enabled.");
+            await refreshOwnerBilling();
+          } else {
+            setError("Subscription payment has not been confirmed yet. Check its status before retrying.");
+          }
+        } catch (verificationError) {
+          try {
+            const status = await request(`/api/payments/${order.id}`);
+            if (status.status === "captured") {
+              setOwnerPendingPaymentOrder(null);
+              setSuccess("Subscription payment confirmation was recovered in Test Mode.");
+              await refreshOwnerBilling();
+            } else {
+              setError(verificationError.message);
+            }
+          } catch (statusError) {
+            setError(statusError.message);
+          }
+        } finally {
+          setBusy(false);
+        }
+      },
+    });
+    checkout.on("payment.failed", () => {
+      setError("Razorpay did not capture this subscription payment.");
+      setBusy(false);
+    });
+    checkout.open();
+  }
+
+  async function retryOwnerSubscriptionOrder() {
+    if (!ownerPendingPaymentOrder) return;
+    setBusy(true);
+    setError("");
+    let checkoutOpen = false;
+    try {
+      const status = await request(`/api/payments/${ownerPendingPaymentOrder.id}`);
+      if (status.status === "order_unknown") {
+        setError("Razorpay order creation remains unconfirmed. Do not retry checkout; contact support.");
+        return;
+      }
+      if (!["created", "authorized"].includes(status.status)) {
+        setOwnerPendingPaymentOrder(null);
+        setError("This subscription order is no longer payable. Refresh the billing page before continuing.");
+        return;
+      }
+      await launchOwnerSubscriptionOrderCheckout(ownerPendingPaymentOrder);
+      checkoutOpen = true;
+    } catch (retryError) {
+      setError(retryError.message);
+    } finally {
+      if (!checkoutOpen) setBusy(false);
+    }
+  }
 
   useEffect(() => {
     if (page !== "owner-salons" || !salonId) {
@@ -2922,8 +3513,18 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
       ? { latitude: Number(latitude), longitude: Number(longitude) }
       : null);
     setSalonPinAccuracy(null);
+    setSalonMapAddress({
+      address: selectedBranch?.address || salon.branchAddress || salon.address || "",
+      locality: selectedBranch?.locality || salon.locality || "",
+      city: selectedBranch?.city || salon.city || "",
+      pinCode: selectedBranch?.pinCode || salon.pinCode || ""
+    });
+    setSalonAddressStatus("");
+    salonAddressRequest.current?.abort();
   }, [page, salonId, selectedBranch?.id, selectedBranch?.latitude, selectedBranch?.longitude,
-    salon?.latitude, salon?.longitude, salon?.branchLatitude, salon?.branchLongitude]);
+    selectedBranch?.address, selectedBranch?.locality, selectedBranch?.city, selectedBranch?.pinCode,
+    salon?.latitude, salon?.longitude, salon?.branchLatitude, salon?.branchLongitude,
+    salon?.branchAddress, salon?.address, salon?.locality, salon?.city, salon?.pinCode]);
 
   useEffect(() => {
     setError("");
@@ -3067,28 +3668,6 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
     }
   }
 
-  async function createSalon(event) {
-    event.preventDefault();
-    const formElement = event.currentTarget;
-    const form = new FormData(formElement);
-    await runAction(async () => {
-      await request("/api/salons", {
-        method: "POST",
-        body: JSON.stringify({
-          name: form.get("name"),
-          address: form.get("address"),
-          locality: form.get("locality"),
-          city: form.get("city"),
-          pinCode: form.get("pinCode"),
-          latitude: newSalonPin?.latitude ?? null,
-          longitude: newSalonPin?.longitude ?? null
-        })
-      });
-      formElement.reset();
-      setNewSalonPin(null);
-    }, "Salon submitted. New salons may need activation before appearing to customers.");
-  }
-
   async function saveSalonPin() {
     if (!salon || !salonPin) return;
     await runAction(async () => {
@@ -3097,15 +3676,42 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
         body: JSON.stringify({
           branchId: selectedBranch?.id || salon.branchId || null,
           latitude: salonPin.latitude,
-          longitude: salonPin.longitude
+          longitude: salonPin.longitude,
+          ...salonMapAddress
         })
       });
       if (selectedBranch) {
         setBranches((current) => current.map((branch) => branch.id === selectedBranch.id
-          ? { ...branch, latitude: salonPin.latitude, longitude: salonPin.longitude }
+          ? { ...branch, latitude: salonPin.latitude, longitude: salonPin.longitude, ...salonMapAddress }
           : branch));
       }
     }, "Salon map pin saved.");
+  }
+
+  async function lookUpSalonAddress(point) {
+    salonAddressRequest.current?.abort();
+    if (!geoapifyKey) {
+      setSalonAddressStatus("Address lookup is not configured. Enter or correct the address manually.");
+      return;
+    }
+    const controller = new AbortController();
+    salonAddressRequest.current = controller;
+    setSalonAddressStatus("Detecting address…");
+    try {
+      const place = await reverseGeocode(point, geoapifyKey, controller.signal);
+      if (controller.signal.aborted) return;
+      setSalonMapAddress((current) => ({
+        address: place.address || current.address,
+        locality: place.locality || current.locality,
+        city: place.city || current.city,
+        pinCode: place.pinCode || current.pinCode
+      }));
+      setSalonAddressStatus("Address detected. Review and correct it before saving.");
+    } catch {
+      if (!controller.signal.aborted) {
+        setSalonAddressStatus("Address lookup is unavailable. Enter or correct the address manually.");
+      }
+    }
   }
 
   async function useCurrentSalonLocation() {
@@ -3114,9 +3720,11 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
     setSuccess("");
     try {
       const location = await readDeviceLocation(navigator.geolocation);
-      setSalonPin({ latitude: location.latitude, longitude: location.longitude });
+      const point = { latitude: location.latitude, longitude: location.longitude };
+      setSalonPin(point);
       setSalonPinAccuracy(location.accuracy);
       setSuccess(`Current point selected${location.accuracy !== null ? ` (accuracy about ${Math.round(location.accuracy)} m)` : ""}. Review the map pin before saving.`);
+      await lookUpSalonAddress(point);
     } catch (locationError) {
       setError(locationError?.code === 1
         ? "Location permission was denied. Allow location access or select the salon pin on the map."
@@ -3521,12 +4129,13 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
   const greetingName = (user?.displayName || user?.name || "").trim().split(/\s+/)[0];
 
   if (page === "owner-account") {
-    return <AccountWorkspace user={user} data={data} refresh={refresh} setPage={setPage} onSignOut={signOut} />;
+    return <AccountWorkspace user={user} data={data} refresh={refresh} setPage={setPage} onSignOut={signOut}
+      hasOwnerAccess onSwitchWorkspace={onSwitchWorkspace} />;
   }
 
   if (page === "owner-more") {
     const destinations = [
-      { id: "owner-team", title: "Team & availability", description: "Barbers, shifts, breaks", icon: "▣" },
+      { id: "owner-schedules", title: "Team & availability", description: "Barbers, shifts, breaks", icon: "▣" },
       { id: "owner-team", title: "Services & categories", description: "Prices, duration, skills", icon: "⌘" },
       { id: "owner-customers", title: "Customers & feedback", description: "Visit records and reviews", icon: "▣" },
       { id: "owner-qr", title: "QR & public display", description: "Branch poster and token board", icon: "▣" },
@@ -3536,7 +4145,7 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
     return (
       <section className="workspace owner-more-workspace">
         <div className="owner-more-heading">
-          <div><h1>More</h1><p>{salon?.branchName || salon?.name || "Authorized branch"} · {roleLabel?.(user.role) || "Owner"}</p></div>
+          <div><h1>More</h1><p>{salon?.branchName || salon?.name || "Authorized branch"} · {user.role === "staff" ? "Salon staff" : "Salon owner"}</p></div>
         </div>
         <div className="more-navigation-grid">
           {destinations.map((destination) => (
@@ -3769,29 +4378,37 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
             {salon && <Card className="owner-map-picker"><div className="section-kicker">Branch map pin</div><h2>{selectedBranch?.name || salon.branchName || salon.name}</h2><p className="muted">Use your current location or adjust the pin, then save to confirm the business address.</p>
               <button type="button" className="button button-quiet" disabled={busy} onClick={useCurrentSalonLocation}>Use current location</button>
               <Suspense fallback={<MapViewFallback />}>
-                <MapView locations={locationRecord} center={salonPin || locationRecord[0]} userLocation={salonPin} selectable onPick={(point) => { setSalonPin(point); setSalonPinAccuracy(null); }} />
+                <MapView locations={locationRecord} center={salonPin || locationRecord[0]} userLocation={salonPin} selectable onPick={(point) => {
+                  setSalonPin(point);
+                  setSalonPinAccuracy(null);
+                  lookUpSalonAddress(point);
+                }} />
               </Suspense>
               <p className="map-coordinate-readout">{salonPin ? `Selected pin${salonPinAccuracy !== null ? ` · accuracy about ${Math.round(salonPinAccuracy)} m` : ""}` : "No coordinates saved"}</p>
+              <div className="stack-form salon-location-address">
+                <p className="field-hint">Confirm or edit the detected address before saving the location.</p>
+                <Field label="Street address" value={salonMapAddress.address} maxLength={200} onChange={(event) =>
+                  setSalonMapAddress((current) => ({ ...current, address: event.target.value }))} />
+                <div className="field-grid">
+                  <Field label="Locality" value={salonMapAddress.locality} maxLength={120} onChange={(event) =>
+                    setSalonMapAddress((current) => ({ ...current, locality: event.target.value }))} />
+                  <Field label="City" value={salonMapAddress.city} maxLength={120} onChange={(event) =>
+                    setSalonMapAddress((current) => ({ ...current, city: event.target.value }))} />
+                  <Field label="PIN code" value={salonMapAddress.pinCode} maxLength={16} onChange={(event) =>
+                    setSalonMapAddress((current) => ({ ...current, pinCode: event.target.value }))} />
+                </div>
+                {salonAddressStatus && <p className="field-hint" role="status">{salonAddressStatus}</p>}
+              </div>
               <button type="button" className="button" disabled={busy || !salonPin} onClick={saveSalonPin}>{busy ? "Saving…" : "Confirm and save location"}</button>
             </Card>}
           </div>
           <Card>
-            <div className="section-kicker">New location</div><h2>Add a salon</h2>
-            <form className="stack-form" onSubmit={createSalon}>
-              <Field label="Salon name" name="name" required />
-              <Field label="Street address" name="address" placeholder="Street address" />
-              <Field label="Locality" name="locality" />
-              <Field label="City" name="city" />
-              <Field label="PIN code" name="pinCode" inputMode="numeric" />
-              <div><p className="field-hint">Optionally select the actual salon location on the map.</p>
-                <Suspense fallback={<MapViewFallback />}>
-                  <MapView locations={[]} center={newSalonPin} userLocation={newSalonPin} selectable onPick={setNewSalonPin} />
-                </Suspense>
-                <p className="map-coordinate-readout">{newSalonPin ? `${newSalonPin.latitude.toFixed(6)}, ${newSalonPin.longitude.toFixed(6)}` : "No map pin selected"}</p>
-              </div>
-              <button className="button" type="submit" disabled={busy}>{busy ? "Saving…" : "Submit salon"}</button>
-            </form>
-            <p className="inline-note">New salons may remain pending until an administrator activates them.</p>
+            <div className="section-kicker">Ready for customers</div>
+            <h2>{salon?.status === "active" ? "Your salon is listed" : "Finish your setup"}</h2>
+            <p className="inline-note">Add at least one service, set branch opening hours, and add an active barber. Your salon becomes bookable automatically—no Super Admin approval is needed.</p>
+            {salon?.status !== "active" && <button type="button" className="button button-quiet" onClick={() => setPage("owner-team")}>
+              Add services and barbers
+            </button>}
           </Card>
         </div>
       </section>
@@ -3882,7 +4499,7 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
                 <span className={`owner-queue-token ${visit.channel === "appointment" ? "appointment" : ""}`}>{visit.publicReference || visit.reference || visit.tokenNumber || `T-${visit.position || "—"}`}</span>
                 <span className="owner-queue-person"><strong>{visit.publicReference ? "" : ""}{visit.customer || visit.customerName || "Customer"}</strong><small>
                   {visit.channel === "qr" ? "QR walk-in" : visit.channel === "appointment" ? "Appointment" : visit.channel === "manual" ? "Manual walk-in" : "App queue"}
-                  · <ServiceName serviceIds={visit.serviceIds} services={data.services} />
+                  · <ServiceName serviceIds={visit.serviceIds} serviceId={visit.serviceId} services={data.services} />
                   {visit.estimatedWaitMinutes !== undefined ? ` · ${visit.estimatedWaitMinutes} min` : ""}
                 </small></span>
                 <StatusPill status={visit.status === "assigned" ? "Ready" : visit.status === "serving" ? "Active" : visit.status === "paused" ? "Paused" : visit.status === "on_the_way" ? "Ready" : "Waiting"} />
@@ -4220,6 +4837,12 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
           <SalonSelect salons={salons} value={salonId} onChange={(event)=>{setSalonId(event.target.value);setScheduleBarberId("");}} />
         </div>
         <Feedback error={error||scheduleError} success={success} />
+        {user.role === "owner" && salonId && <Card>
+          <form className="stack-form" onSubmit={createBarber}>
+            <Field label="Barber name" name="name" required />
+            <button className="button" type="submit" disabled={busy}>Add barber</button>
+          </form>
+        </Card>}
         <Card>
           <div className="stack-form">
             <SelectField label="Barber" value={selectedScheduleBarberId} onChange={(event)=>setScheduleBarberId(event.target.value)}>
@@ -4371,16 +4994,188 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
                   </Card>
                 );
               })}</div>
-        ) : ownerSubscriptions.length === 0
-          ? <EmptyState title="No recorded plan">The API has not returned a salon subscription record.</EmptyState>
-          : <div className="owner-plan-list">{ownerSubscriptions.map((subscription) => (
-            <Card className="owner-plan-card" key={subscription.id}>
-              <p className="eyebrow">Recorded plan</p>
-              <h2>{subscription.plan || subscription.planName || "Plan unavailable"}</h2>
-              <StatusPill status={subscription.status || "recorded"} />
-              <p>{subscription.expiresAt ? `Recorded expiry ${formatDate(subscription.expiresAt)}` : "No expiry was returned."}</p>
+        ) : (
+          <div className="owner-plan-list">
+            <Card className="owner-plan-card">
+              <p className="eyebrow">Current salon subscription</p>
+              {ownerBillingLoading ? <p role="status">Loading subscription details…</p>
+                : ownerSubscriptionData.subscription ? <>
+                  <h2>{ownerSubscriptionData.subscription.planName || ownerSubscriptionData.subscription.plan_name || "Plan"}</h2>
+                  <StatusPill status={ownerSubscriptionData.subscription.status || "pending"} />
+                  <p>{ownerSubscriptionData.subscription.endsAt
+                    ? `${ownerSubscriptionData.subscription.cancelAtCycleEnd || ownerSubscriptionData.subscription.cancel_at_cycle_end
+                      ? "Scheduled to end" : ownerSubscriptionData.subscription.autoRenew || ownerSubscriptionData.subscription.auto_renew
+                        ? "Current billing period ends" : "Expires"} ${formatDate(ownerSubscriptionData.subscription.endsAt)}`
+                    : "No auto-renewal is enabled."}</p>
+                  {(ownerSubscriptionData.subscription.autoRenew || ownerSubscriptionData.subscription.auto_renew) && (
+                    <div className="pending-payment-actions">
+                      <button type="button" className="button button-quiet" disabled={busy}
+                        onClick={() => void cancelOwnerRecurringSubscription(true)}>
+                        Stop renewal at period end
+                      </button>
+                      <button type="button" className="button button-quiet" disabled={busy}
+                        onClick={() => void cancelOwnerRecurringSubscription(false)}>
+                        Cancel immediately
+                      </button>
+                    </div>
+                  )}
+                </> : ownerSubscriptions.length ? ownerSubscriptions.map((subscription) => (
+                  <div key={subscription.id}>
+                    <h2>{subscription.plan || subscription.planName || "Recorded plan"}</h2>
+                    <StatusPill status={subscription.status || "recorded"} />
+                    <p>{subscription.expiresAt ? `Recorded expiry ${formatDate(subscription.expiresAt)}` : "No expiry was returned."}</p>
+                  </div>
+                )) : <p>No subscription is active for this salon.</p>}
+              {ownerSubscriptionData.transactions?.length > 0 && (
+                <div className="owner-subscription-history">
+                  <h3>Subscription payment history</h3>
+                  {ownerSubscriptionData.transactions.map((transaction) => (
+                    <p key={transaction.id}>
+                      {formatCurrency(Number(transaction.amountPaise || transaction.amount_paise || 0) / 100)}
+                      {" · "}{transaction.status}{" · "}{formatDate(transaction.createdAt || transaction.created_at)}
+                    </p>
+                  ))}
+                </div>
+              )}
+              {pendingRecurringSubscription && (
+                <div className="pending-payment-actions">
+                  <p>Recurring subscription status needs provider reconciliation.</p>
+                  <button type="button" className="button button-primary" disabled={busy}
+                    onClick={() => void reconcileOwnerRecurringSubscription(pendingRecurringSubscription)}>
+                    Reconcile Test Mode subscription
+                  </button>
+                </div>
+              )}
+              <p className="privacy-note">Test Mode only. Recurring billing is optional and requires separate, explicit owner consent. Subscription enforcement remains disabled.</p>
             </Card>
-          ))}</div>}
+            <Card className="owner-plan-card">
+              <p className="eyebrow">Razorpay Route · Test Mode</p>
+              {ownerBillingLoading ? <p role="status">Loading payment account…</p> : (
+                <>
+                  <p>Linked account: <strong>{ownerPaymentSettings?.accountStatus || "not_started"}</strong></p>
+                  <p>Settlement eligible: <strong>{ownerPaymentSettings?.settlementEligible ? "Yes" : "No"}</strong></p>
+                  <form className="owner-payment-settings" onSubmit={(event) => void saveOwnerPaymentSettings(event)}>
+                    <label><input type="checkbox" name="onlinePaymentsEnabled" defaultChecked={ownerPaymentSettings?.onlinePaymentsEnabled === true} />
+                      Accept online customer payments</label>
+                    <label><input type="checkbox" name="advanceRequired" defaultChecked={ownerPaymentSettings?.advanceRequired === true} />
+                      Require booking advance</label>
+                    <div className="owner-payment-advance">
+                      <label>Advance type
+                        <select name="advanceType" defaultValue={ownerPaymentSettings?.advanceType || "fixed"}>
+                          <option value="fixed">Fixed amount (₹)</option>
+                          <option value="percent">Percentage of service total</option>
+                        </select>
+                      </label>
+                      <label>Advance value
+                        <input name="advanceValue" type="number" min="0" max={ownerPaymentSettings?.advanceType === "percent" ? "100" : undefined}
+                          step="0.01" defaultValue={ownerPaymentSettings?.advanceValue || 0} />
+                      </label>
+                    </div>
+                    <button type="submit" className="button" disabled={busy}>{busy ? "Saving…" : "Save payment preferences"}</button>
+                  </form>
+                </>
+              )}
+              <p className="privacy-note">Customer online checkout remains unavailable until the linked account is provider-verified and marked settlement-eligible. No live payments are allowed.</p>
+            </Card>
+            <Card className="owner-plan-card">
+              <p className="eyebrow">Available plans</p>
+              {ownerSubscriptionPlans.length ? ownerSubscriptionPlans.map((plan) => (
+                <div className="owner-plan-option" key={plan.id}>
+                  <div><h3>{plan.name}</h3><p>{Number(plan.pricePaise || plan.price_paise || 0) === 0
+                    ? "Beta access"
+                    : `${formatCurrency(Number(plan.pricePaise || plan.price_paise) / 100)} / ${plan.billingInterval || plan.billing_interval}`}</p></div>
+                <div className="owner-plan-actions">
+                  <button type="button" className="button" disabled={busy || Boolean(ownerPendingPaymentOrder)
+                    || Boolean(ownerSubscriptionData.subscription?.autoRenew || ownerSubscriptionData.subscription?.auto_renew)}
+                    onClick={() => void startSubscriptionCheckout(plan)}>
+                    {Number(plan.pricePaise || plan.price_paise || 0) === 0 ? "Activate beta" : "Pay once in Test Mode"}
+                  </button>
+                  {(plan.recurringEnabled || plan.recurring_enabled) && (
+                    <>
+                      <label className="recurring-consent">
+                        <input type="checkbox" checked={recurringConsent[plan.id] === true}
+                          onChange={(event) => setRecurringConsent((current) => ({
+                            ...current, [plan.id]: event.target.checked,
+                          }))} />
+                        I authorize automatic {plan.billingInterval || plan.billing_interval} billing for this plan. I can cancel renewal.
+                      </label>
+                      <button type="button" className="button button-secondary"
+                        disabled={busy || !recurringConsent[plan.id] || Boolean(ownerPendingPaymentOrder)
+                          || Boolean(ownerSubscriptionData.subscription?.autoRenew || ownerSubscriptionData.subscription?.auto_renew)}
+                        onClick={() => void startRecurringSubscriptionCheckout(plan)}>
+                        Authorize recurring billing in Test Mode
+                      </button>
+                    </>
+                  )}
+                </div>
+                </div>
+              )) : <p>{ownerBillingLoading ? "Loading plans…" : "No active subscription plans are configured."}</p>}
+              {ownerPendingPaymentOrder?.purpose === "subscription" && (
+                <div className="pending-payment-actions">
+                  <button type="button" className="button button-primary" disabled={busy} onClick={retryOwnerSubscriptionOrder}>Retry Test Mode payment</button>
+                  <button type="button" className="button button-quiet" disabled={busy} onClick={async () => {
+                    setBusy(true);
+                    try {
+                      const cancelled = await request(`/api/payments/${ownerPendingPaymentOrder.id}/cancel`, { method: "POST" });
+                      if (cancelled.cancelled) {
+                        setOwnerPendingPaymentOrder(null);
+                        setSuccess("Unpaid subscription order cancelled.");
+                      } else setError("This payment has already been captured; verify subscription status.");
+                    } catch (cancelError) {
+                      setError(cancelError.message);
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}>Cancel unpaid order</button>
+                </div>
+              )}
+            </Card>
+            <Card className="owner-plan-card">
+              <p className="eyebrow">Recent salon payments</p>
+              {ownerPaymentRecords.length ? ownerPaymentRecords.slice(0, 20).map((payment) => (
+                <div className="owner-plan-option" key={payment.id}>
+                  <div className="owner-payment-record">
+                    <div><strong>{formatCurrency(Number(payment.amountInr || payment.amount_inr || 0))}</strong>
+                      <p>{payment.paymentType || payment.payment_type || payment.paymentMethod || "Payment"} · {formatDate(payment.createdAt || payment.created_at)}</p></div>
+                    <StatusPill status={payment.status || "recorded"} />
+                    {payment.status === "paid" && (payment.paymentMethod || payment.payment_method) === "razorpay" && (
+                      <form className="inline-form owner-refund-form" onSubmit={async (event) => {
+                        event.preventDefault();
+                        const amount = Number(new FormData(event.currentTarget).get("refundAmount"));
+                        const amountPaise = Math.round(amount * 100);
+                        if (!Number.isSafeInteger(amountPaise) || amountPaise < 1) {
+                          setError("Enter a valid refund amount in rupees.");
+                          return;
+                        }
+                        setBusy(true);
+                        setError("");
+                        try {
+                          const result = await request(`/api/payments/${payment.id}/refund`, {
+                            method: "POST",
+                            headers: { "Idempotency-Key": window.crypto.randomUUID() },
+                            body: JSON.stringify({ amountPaise }),
+                          });
+                          setSuccess(`Refund request ${result.status}. Razorpay will report the final outcome by webhook.`);
+                          await refreshOwnerBilling();
+                        } catch (refundError) {
+                          setError(refundError.message);
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}>
+                        <label>Refund (₹)
+                          <input name="refundAmount" type="number" min="0.01" step="0.01"
+                            max={Number(payment.amountInr || payment.amount_inr || 0)} required />
+                        </label>
+                        <button type="submit" className="button button-quiet" disabled={busy}>Request Test Mode refund</button>
+                      </form>
+                    )}
+                  </div>
+                </div>
+              )) : <p>{ownerBillingLoading ? "Loading payment history…" : "No provider-backed payments recorded."}</p>}
+            </Card>
+          </div>
+        )}
       </section>
     );
   }
@@ -4809,6 +5604,10 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
   const [communicationAudienceCount, setCommunicationAudienceCount] = useState(null);
   const [adminSessions, setAdminSessions] = useState([]);
   const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [adminBillingPlans, setAdminBillingPlans] = useState([]);
+  const [adminBillingPayments, setAdminBillingPayments] = useState({ attempts: [], transfers: [] });
+  const [adminBillingSettings, setAdminBillingSettings] = useState(null);
+  const [adminBillingLoading, setAdminBillingLoading] = useState(false);
   const admin = data || {};
   const users = admin.users || [];
   const salons = admin.salons || [];
@@ -4833,6 +5632,26 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
     setTab(page === "admin-settings" ? "audit" : page === "admin-support" ? "complaints" : page === "admin-communications" ? "alerts" : "all");
     setQuery("");
   }, [page]);
+  useEffect(() => {
+    if (page !== "admin-billing") return undefined;
+    let active = true;
+    setAdminBillingLoading(true);
+    Promise.all([
+      request("/api/admin/subscription-plans"),
+      request("/api/admin/payments"),
+      request("/api/admin/payment-settings"),
+    ]).then(([plans, paymentsData, settings]) => {
+      if (!active) return;
+      setAdminBillingPlans(plans || []);
+      setAdminBillingPayments(paymentsData || { attempts: [], transfers: [] });
+      setAdminBillingSettings(settings);
+    }).catch((billingError) => {
+      if (active) setError(billingError.message);
+    }).finally(() => {
+      if (active) setAdminBillingLoading(false);
+    });
+    return () => { active = false; };
+  }, [page]);
 
   async function runAction(action, successMessage) {
     setBusy(true);
@@ -4847,6 +5666,60 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
       setError(requestError.message);
     } finally {
       setBusy(false);
+    }
+
+    async function reloadAdminBilling() {
+      const [plans, paymentsData, settings] = await Promise.all([
+        request("/api/admin/subscription-plans"),
+        request("/api/admin/payments"),
+        request("/api/admin/payment-settings"),
+      ]);
+      setAdminBillingPlans(plans || []);
+      setAdminBillingPayments(paymentsData || { attempts: [], transfers: [] });
+      setAdminBillingSettings(settings);
+    }
+
+    function planFromForm(form, id = null) {
+      const values = new FormData(form);
+      const priceInr = Number(values.get("priceInr"));
+      return {
+        ...(id ? { id } : {}),
+        name: String(values.get("name") || "").trim(),
+        pricePaise: Math.round(priceInr * 100),
+        billingInterval: values.get("billingInterval"),
+        trialDurationDays: Number(values.get("trialDurationDays")),
+        gracePeriodDays: Number(values.get("gracePeriodDays")),
+        maxBranches: String(values.get("maxBranches") || "").trim()
+          ? Number(values.get("maxBranches")) : null,
+        betaAccess: values.get("betaAccess") === "on",
+        recurringEnabled: values.get("recurringEnabled") === "on",
+        razorpayPlanId: String(values.get("razorpayPlanId") || "").trim() || null,
+        recurringTotalCount: Number(values.get("recurringTotalCount") || 999),
+        active: values.get("active") === "on",
+      };
+    }
+
+    async function saveAdminPlan(event, id = null) {
+      event.preventDefault();
+      const plan = planFromForm(event.currentTarget, id);
+      const body = { ...plan };
+      delete body.id;
+      const saved = await runAction(() => request(
+        id ? `/api/admin/subscription-plans/${encodeURIComponent(id)}` : "/api/admin/subscription-plans",
+        { method: id ? "PATCH" : "POST", body: JSON.stringify(body) },
+      ), id ? "Subscription plan updated." : "Subscription plan created.");
+      if (saved) await reloadAdminBilling();
+    }
+
+    async function updatePlatformBetaAccess(event) {
+      event.preventDefault();
+      const values = new FormData(event.currentTarget);
+      const betaAccessEnabled = values.get("betaAccessEnabled") === "on";
+      const saved = await runAction(() => request("/api/admin/payment-settings", {
+        method: "PATCH",
+        body: JSON.stringify({ betaAccessEnabled }),
+      }), "Platform beta access updated.");
+      if (saved) await reloadAdminBilling();
     }
   }
 
@@ -5214,28 +6087,108 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
     return (
       <section className="workspace admin-workspace admin-billing-workspace">
         {header("Platform administration", "Subscriptions & payments", "Recorded platform subscriptions and salon payment records.")}
+        <Feedback error={error} success={success} />
         <div className="admin-billing-tabs">{[
           ["subscriptions", "Subscriptions"],
           ["payments", "Payments"],
           ["rules", "Plan rules"],
         ].map(([value, label]) =>
           <button type="button" className={tab === value ? "selected" : ""} key={value} onClick={() => setTab(value)}>{label}</button>)}</div>
-        {tab === "payments" ? (
-          <Card className="admin-billing-table">
-            <div className="admin-billing-table-head"><strong>Transaction</strong><strong>Salon / method</strong><strong>State</strong></div>
-            {payments.length ? payments.map((payment) => (
-              <div className="admin-billing-row" key={payment.id}>
-                <strong>{formatCurrency(payment.amount ?? payment.amountInr)}</strong>
-                <span>{salons.find((salon) => salon.id === payment.salonId)?.name || "Salon unavailable"} · {(payment.method || payment.paymentMethod || "recorded").toUpperCase()}</span>
-                <StatusPill status={payment.status || "recorded"} />
-              </div>
-            )) : <EmptyState title="No recorded payments">No salon payment records are available.</EmptyState>}
-          </Card>
-        ) : tab === "rules" ? <Card className="admin-rule-card admin-plan-details">
-          <h2>Plan details</h2>
-          <p>Renewal and payment evidence can only be shown from recorded subscription data.</p>
-          <p>Provider reconciliation and plan-rule mutations are not configured.</p>
-        </Card>
+        {adminBillingLoading ? <p className="loading-inline" role="status">Loading provider billing records…</p>
+          : tab === "payments" ? (
+            <div className="admin-billing-panels">
+              <Card className="admin-billing-table">
+                <h2>Payment attempts</h2>
+                <div className="admin-billing-table-head"><strong>Amount / purpose</strong><strong>Salon</strong><strong>State</strong></div>
+                {adminBillingPayments.attempts?.length ? adminBillingPayments.attempts.map((attempt) => (
+                  <div className="admin-billing-row" key={attempt.id}>
+                    <strong>{formatCurrency(Number(attempt.amountPaise || attempt.amount_paise || 0) / 100)} · {attempt.purpose}</strong>
+                    <span>{salons.find((salon) => salon.id === (attempt.salonId || attempt.salon_id))?.name || "Salon unavailable"}</span>
+                    <StatusPill status={attempt.status || "unknown"} />
+                  </div>
+                )) : <EmptyState title="No payment attempts">No Razorpay Test Mode payment attempts are recorded.</EmptyState>}
+              </Card>
+              <Card className="admin-billing-table">
+                <h2>Route transfer and settlement status</h2>
+                <div className="admin-billing-table-head"><strong>Amount</strong><strong>Transfer state</strong><strong>Settlement</strong></div>
+                {adminBillingPayments.transfers?.length ? adminBillingPayments.transfers.map((transfer) => (
+                  <div className="admin-billing-row" key={transfer.id}>
+                    <strong>{formatCurrency(Number(transfer.amountPaise || transfer.amount_paise || 0) / 100)}</strong>
+                    <StatusPill status={transfer.status || "pending"} />
+                    <StatusPill status={transfer.settlementStatus || transfer.settlement_status || "pending"} />
+                  </div>
+                )) : <EmptyState title="No Route transfers">No transfers are recorded. Payment capture is not settlement confirmation.</EmptyState>}
+              </Card>
+              <Card className="admin-billing-table">
+                <h2>Recorded salon receipts</h2>
+                <div className="admin-billing-table-head"><strong>Amount</strong><strong>Salon / method</strong><strong>State</strong></div>
+                {payments.length ? payments.map((payment) => (
+                  <div className="admin-billing-row" key={payment.id}>
+                    <strong>{formatCurrency(payment.amount ?? payment.amountInr)}</strong>
+                    <span>{salons.find((salon) => salon.id === payment.salonId)?.name || "Salon unavailable"} · {(payment.method || payment.paymentMethod || "recorded").toUpperCase()}</span>
+                    <StatusPill status={payment.status || "recorded"} />
+                  </div>
+                )) : <EmptyState title="No recorded receipts">No separate salon receipt records are available.</EmptyState>}
+              </Card>
+            </div>
+          ) : tab === "rules" ? (
+            <div className="admin-billing-panels">
+              <Card className="admin-rule-card admin-plan-details">
+                <h2>Platform beta access</h2>
+                <p>Beta plans are free only while the platform beta gate is enabled. This does not enable customer online checkout or change the server Test Mode feature flags.</p>
+                <form className="admin-beta-form" onSubmit={(event) => void updatePlatformBetaAccess(event)}>
+                  <label><input type="checkbox" name="betaAccessEnabled" defaultChecked={adminBillingSettings?.betaAccessEnabled === true} />
+                    Enable platform beta access</label>
+                  <button type="submit" className="button" disabled={busy || !adminBillingSettings}>Save beta setting</button>
+                </form>
+              </Card>
+              <Card className="admin-plan-editor">
+                <h2>Create a subscription plan</h2>
+                <form className="admin-plan-form" onSubmit={(event) => void saveAdminPlan(event)}>
+                  <label>Plan name<input name="name" minLength="2" maxLength="80" required /></label>
+                  <label>Price (₹)<input name="priceInr" type="number" min="0" max="9999999999.99" step="0.01" required /></label>
+                  <label>Billing interval<select name="billingInterval"><option value="month">Monthly</option><option value="year">Yearly</option></select></label>
+                  <label>Trial days<input name="trialDurationDays" type="number" min="0" max="365" defaultValue="0" required /></label>
+                  <label>Grace days<input name="gracePeriodDays" type="number" min="0" max="365" defaultValue="0" required /></label>
+                  <label>Maximum branches<input name="maxBranches" type="number" min="1" placeholder="Unlimited" /></label>
+                  <label><input name="betaAccess" type="checkbox" /> Beta access plan</label>
+                  <label><input name="recurringEnabled" type="checkbox" /> Allow optional recurring billing</label>
+                  <label>Razorpay Plan ID<input name="razorpayPlanId" placeholder="plan_…" /></label>
+                  <label>Billing cycles<input name="recurringTotalCount" type="number" min="1" max="999" defaultValue="999" required /></label>
+                  <label><input name="active" type="checkbox" defaultChecked /> Active</label>
+                  <button type="submit" className="button" disabled={busy}>Create plan</button>
+                </form>
+              </Card>
+              <Card className="admin-plan-editor">
+                <h2>Manage existing plans</h2>
+                {adminBillingPlans.map((plan) => (
+                  <form className="admin-plan-form admin-plan-edit" key={plan.id} onSubmit={(event) => void saveAdminPlan(event, plan.id)}>
+                    <label>Plan name<input name="name" defaultValue={plan.name} minLength="2" maxLength="80" required /></label>
+                    <label>Price (₹)<input name="priceInr" type="number" min="0" max="9999999999.99" step="0.01"
+                      defaultValue={(Number(plan.pricePaise || plan.price_paise || 0) / 100).toFixed(2)} required /></label>
+                    <label>Billing interval<select name="billingInterval" defaultValue={plan.billingInterval || plan.billing_interval || "month"}>
+                      <option value="month">Monthly</option><option value="year">Yearly</option></select></label>
+                    <label>Trial days<input name="trialDurationDays" type="number" min="0" max="365" defaultValue={plan.trialDurationDays || plan.trial_duration_days || 0} required /></label>
+                    <label>Grace days<input name="gracePeriodDays" type="number" min="0" max="365" defaultValue={plan.gracePeriodDays || plan.grace_period_days || 0} required /></label>
+                    <label>Maximum branches<input name="maxBranches" type="number" min="1" placeholder="Unlimited"
+                      defaultValue={plan.maxBranches ?? plan.max_branches ?? ""} /></label>
+                    <label><input name="betaAccess" type="checkbox" defaultChecked={plan.betaAccess === true || plan.beta_access === true} /> Beta access</label>
+                    <label><input name="recurringEnabled" type="checkbox"
+                      defaultChecked={plan.recurringEnabled === true || plan.recurring_enabled === true} /> Allow optional recurring billing</label>
+                    <label>Razorpay Plan ID<input name="razorpayPlanId"
+                      defaultValue={plan.razorpayPlanId || plan.razorpay_plan_id || ""}
+                      placeholder="plan_…" /></label>
+                    <label>Billing cycles<input name="recurringTotalCount" type="number" min="1" max="999"
+                      defaultValue={plan.recurringTotalCount || plan.recurring_total_count || 999} required /></label>
+                    <label><input name="active" type="checkbox" defaultChecked={plan.active === true} /> Active</label>
+                    <button type="submit" className="button" disabled={busy}>Save {plan.name}</button>
+                  </form>
+                ))}
+                {!adminBillingPlans.length && <EmptyState title="No plans configured">Create a plan above to make it available to salon owners.</EmptyState>}
+              </Card>
+              <p className="privacy-note">Recurring plans require an existing Razorpay Test Mode plan ID. Feature flags keep recurring billing disabled by default; plan edits are audited.</p>
+            </div>
+          )
           : <Card className="admin-billing-table">
               <div className="admin-billing-table-head"><strong>Salon</strong><strong>Recorded plan</strong><strong>Status</strong></div>
               {subscriptions.length ? subscriptions.map((subscription) => (

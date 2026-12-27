@@ -1,11 +1,22 @@
-const API = import.meta.env.VITE_API_URL || "http://localhost:3001";
+// Use the serving origin by default. A loopback URL in a LAN build
+// would send requests (including bearer tokens) to the visitor's device.
+const configuredApi = import.meta.env.VITE_API_URL?.trim().replace(/\/+$/, "") || "";
+const loopback = /^(localhost|127\.[0-9.]+|\[::1\])$/i;
+const API = configuredApi && loopback.test(new URL(configuredApi, window.location.origin).hostname)
+  && !loopback.test(window.location.hostname) ? "" : configuredApi;
 const AUTH = import.meta.env.VITE_AUTH_SAME_ORIGIN === "true" ? "" : API;
 export const API_BASE_URL = API;
 let accessToken = null;
 let currentUserId = null;
 let refreshInFlight = null;
 let generation = 0;
+let workspaceMode = "customer";
 const sessions = typeof BroadcastChannel === "function" ? new BroadcastChannel("trimtime-session") : null;
+
+export function setWorkspaceMode(mode) {
+  if (!["customer", "owner"].includes(mode)) throw new TypeError("Invalid workspace mode.");
+  workspaceMode = mode;
+}
 
 function clearSession() {
   generation += 1;
@@ -109,6 +120,7 @@ export async function request(path, options = {}, retry = true) {
     ...fetchOptions,
     headers: {
       "Content-Type": "application/json",
+      "X-TrimTime-Workspace": workspaceMode,
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(requestHeaders || {})
     }

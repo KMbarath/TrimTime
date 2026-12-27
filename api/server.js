@@ -7,10 +7,12 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
+import Razorpay from "razorpay";
 import { createRepositories } from "./repositories/index.js";
 import { createPgScheduling } from "./pg-scheduling.js";
 import { createAuthService } from "./auth.js";
 import { validateRuntimeConfig } from "./config.js";
+import { createPaymentService, paymentRuntimeConfig } from "./payments.js";
 import {
   buildJsonDiscoveryLocations,
   normalizeDiscoveryFilters,
@@ -35,6 +37,11 @@ import {
 
 import { cleanup, privateBucket, photoRoutes } from "./photos.js";
 const app = express();
+app.use("/api/webhooks/razorpay", express.raw({
+  type: "application/json",
+  limit: "1mb",
+  inflate: false,
+}));
 app.use(express.json({ limit: "1mb" }));
 
 const runtimeConfig = validateRuntimeConfig(process.env);
@@ -111,6 +118,27 @@ async function publicDiscoveryLocations() {
 
 const pgRepositories = postgresMode ? createRepositories(databaseUrl) : null;
 const pgScheduling = postgresMode ? createPgScheduling(databaseUrl) : null;
+const paymentConfig = paymentRuntimeConfig(process.env);
+const razorpayClient = paymentConfig.enabled
+  ? new Razorpay({ key_id: paymentConfig.keyId, key_secret: paymentConfig.keySecret })
+  : null;
+const paymentService = postgresMode
+  ? createPaymentService({
+    pool: pgRepositories.pool,
+    appointments: pgRepositories.appointments,
+    razorpay: razorpayClient,
+    config: paymentConfig,
+  })
+  : null;
+const paymentExpiryTimer = paymentConfig.enabled && paymentService
+  ? setInterval(() => {
+    paymentService.expireReservations().catch((error) => {
+      console.error("payment_reservation_expiry_failed", {
+        code: /^[A-Za-z0-9_-]{1,64}$/.test(error?.code || "") ? error.code : "unknown",
+      });
+    });
+  }, 60_000).unref()
+  : null;
 
 const dataDir = path.join(process.cwd(), "data");
 const dataFile = path.join(dataDir, "trimtime.json");
@@ -359,11 +387,86 @@ const get = (handler) => async (req, res) => {
   }
 };
 
+function normalizeSelfSalonSetup(input) {
+  assert(input && typeof input === "object" && !Array.isArray(input),
+    "Salon details are required", 400);
+  const name = String(input.name || "").trim();
+  const address = String(input.address || "").trim();
+  const locality = String(input.locality || "").trim();
+  const city = String(input.city || "").trim();
+  const pinCode = String(input.pinCode || "").trim();
+  const coordinates = validateCoordinates(input.latitude, input.longitude);
+  assert(name.length >= 2 && name.length <= 120, "Salon name must be between 2 and 120 characters", 400);
+  assert(address.length >= 4 && address.length <= 500, "Enter the salon address", 400);
+  assert(coordinates, "Select the salon location on the map", 400);
+  assert(locality.length <= 120 && city.length <= 120 && pinCode.length <= 16,
+    "Salon location details are too long", 400);
+  return { name, address, locality: locality || null, city: city || null, pinCode: pinCode || null, ...coordinates };
+}
+
+function refreshJsonSalonReadiness(data, salonId) {
+  const salon = (data.salons || []).find((item) => item.id === salonId);
+  if (!salon || salon.status === "restricted") return;
+  const selfOnboarded = (data.auditLogs || []).some((entry) =>
+    entry.action === "salon_self_created" && entry.resourceId === salonId);
+  if (!selfOnboarded) return;
+  const ready = (data.branches || []).some((branch) => branch.salonId === salonId
+    && branch.address?.trim() && branch.latitude !== null && branch.latitude !== undefined
+    && branch.longitude !== null && branch.longitude !== undefined
+    && Number.isFinite(Number(branch.latitude)) && Number.isFinite(Number(branch.longitude))
+    && (data.services || []).some((service) => service.salonId === salonId && service.active !== false
+      && (!service.branchId || service.branchId === branch.id))
+    && (data.barbers || []).some((barber) => barber.salonId === salonId && barber.active !== false
+      && (!barber.branchId || barber.branchId === branch.id))
+    && (data.salonWorkingHours || []).some((period) => period.salonId === salonId
+      && (!period.branchId || period.branchId === branch.id)));
+  salon.status = ready ? "active" : "pending";
+  salon.updatedAt = now();
+}
+
+async function refreshPgSalonReadiness(salonId) {
+  await pgRepositories.pool.query(
+    `UPDATE salons salon
+     SET status=CASE WHEN EXISTS (
+       SELECT 1
+       FROM salon_branches branch
+       WHERE branch.salon_id=salon.id
+         AND branch.address IS NOT NULL AND btrim(branch.address)<>''
+         AND branch.latitude IS NOT NULL AND branch.longitude IS NOT NULL
+         AND EXISTS (
+           SELECT 1 FROM services service
+           WHERE service.salon_id=salon.id AND service.active
+             AND (service.branch_id IS NULL OR service.branch_id=branch.id)
+         )
+         AND EXISTS (
+           SELECT 1 FROM barbers barber
+           WHERE barber.salon_id=salon.id AND barber.active
+             AND (barber.branch_id IS NULL OR barber.branch_id=branch.id)
+         )
+         AND EXISTS (
+           SELECT 1 FROM salon_working_hours hours
+           WHERE hours.salon_id=salon.id
+             AND (hours.branch_id IS NULL OR hours.branch_id=branch.id)
+         )
+     ) THEN 'active' ELSE 'pending' END,
+     updated_at=now()
+     WHERE salon.id=$1 AND salon.status<>'restricted'
+       AND EXISTS (
+         SELECT 1 FROM audit_logs audit
+         WHERE audit.action='salon_self_created' AND audit.resource_id=salon.id::text
+       )`,
+    [salonId],
+  );
+}
+
 async function create(collection, req, res, extra = {}) {
   const data = await readData();
   const item = { id: id(), createdAt: now(), ...req.body, ...extra };
   data[collection].push(item);
   audit(data, req.auth.id, `api_${collection}_created`, collection, item.id, { salonId: item.salonId || null });
+  if (collection === "services" || collection === "barbers") {
+    refreshJsonSalonReadiness(data, item.salonId);
+  }
   await writeData(data);
   res.status(201).json(item);
 }
@@ -407,6 +510,9 @@ const authService = createAuthService({
 
 app.use(cors({
   credentials: true,
+  methods: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization", "X-TrimTime-Workspace", "Idempotency-Key"],
+  optionsSuccessStatus: 204,
   origin(origin, callback) {
     if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
     return callback(null, false);
@@ -467,12 +573,16 @@ function isPublicRequest(req) {
   if (req.method === "GET" && routePath.startsWith("/api/public/queue/")) return true;
   if (req.method === "GET" && ["/api/salons", "/api/services", "/api/barbers"].includes(routePath)) return true;
   if (req.method === "POST" && routePath === "/api/public/branch-preview") return true;
+  if (req.method === "POST" && routePath === "/api/webhooks/razorpay") return true;
   return req.method === "POST" && [
     "/api/auth/request-otp", "/api/auth/verify-otp", "/api/auth/refresh", "/api/auth/dev-login",
   ].includes(routePath);
 }
 
 app.use("/api", async (req, res, next) => {
+  // Public reads use the configured proxy trust policy. Never proxy development login or private routes.
+  const anonymousRead = req.method === "GET" && !req.get("authorization") && isPublicRequest(req);
+  if (devAuth && req.headers["x-forwarded-for"] && !anonymousRead) return res.sendStatus(403);
   if (runtimeConfig.isolated && (!["localhost", "127.0.0.1"].includes(req.hostname) ||
       req.headers["x-forwarded-for"] || (req.method !== "GET" && !allowedOrigins.includes(req.get("origin"))))) {
     return res.sendStatus(403);
@@ -488,6 +598,23 @@ app.use("/api", async (req, res, next) => {
   if (!match) return res.status(401).json({ error: "Authentication required" });
   try {
     req.auth = await authService.authenticate(match[1]);
+    const requestedWorkspace = req.get("X-TrimTime-Workspace");
+    if (["customer", "owner"].includes(requestedWorkspace)
+        && ["customer", "owner"].includes(req.auth.role)) {
+      let ownsSalon = false;
+      if (postgresMode) {
+        const membership = await pgRepositories.pool.query(
+          "SELECT 1 FROM salon_members WHERE user_id=$1 AND role='owner' LIMIT 1",
+          [req.auth.id],
+        );
+        ownsSalon = membership.rowCount > 0;
+      } else {
+        const data = await readData();
+        ownsSalon = (data.salonMembers || []).some((membership) =>
+          membership.userId === req.auth.id && membership.role === "owner");
+      }
+      if (ownsSalon) req.auth = { ...req.auth, role: requestedWorkspace };
+    }
     return next();
   } catch (error) {
     const status = error.status || 500;
@@ -723,7 +850,10 @@ app.post("/api/public/branch-preview", get(async (req, res) => {
       && (!token.branchId || location.branchId === token.branchId));
   } else {
     matches = locations.filter((location) =>
-      createPublicBranchCode(location.salonId, location.branchId || null) === branchCode);
+      createPublicBranchCode(location.salonId, location.branchId || null) === branchCode ||
+      // Salon-wide posters resolve only to published branches. The scanner
+      // already asks the visitor to choose when more than one matches.
+      createPublicBranchCode(location.salonId) === branchCode);
   }
 
   if (!matches.length) {
@@ -1192,8 +1322,143 @@ app.get("/api/me/onboarding/application", get(async (req, res) => {
     .sort((left, right) => new Date(right.createdAt) - new Date(left.createdAt))[0];
   res.json(application || null);
 }));
+app.post("/api/me/salons", get(async (req, res) => {
+  assert(["customer", "owner"].includes(req.auth.role), "Forbidden", 403);
+  assert(req.auth.phone, "Verify a mobile number before creating a salon", 403);
+  const setup = normalizeSelfSalonSetup(req.body);
+  if (postgresMode) {
+    const client = await pgRepositories.pool.connect();
+    let result;
+    try {
+      await client.query("BEGIN");
+      const account = await client.query(
+        "SELECT id,status FROM users WHERE id=$1 FOR UPDATE",
+        [req.auth.id],
+      );
+      assert(account.rowCount && account.rows[0].status === "active",
+        "An active account is required to create a salon", 403);
+      const existing = await client.query(
+        `SELECT salon.*,branch.id AS branch_id,branch.name AS branch_name,
+                branch.address AS branch_address,branch.latitude AS branch_latitude,
+                branch.longitude AS branch_longitude,branch.locality AS branch_locality,
+                branch.city AS branch_city,branch.pin_code AS branch_pin_code
+         FROM salon_members member
+         JOIN salons salon ON salon.id=member.salon_id
+         LEFT JOIN LATERAL (
+           SELECT candidate.*
+           FROM salon_branches candidate
+           WHERE candidate.salon_id=salon.id
+             AND (member.branch_id IS NULL OR candidate.id=member.branch_id)
+           ORDER BY candidate.created_at
+           LIMIT 1
+         ) branch ON true
+         WHERE member.user_id=$1 AND member.role='owner'
+         ORDER BY member.created_at,salon.created_at
+         LIMIT 1`,
+        [req.auth.id],
+      );
+      if (existing.rowCount) {
+        const row = existing.rows[0];
+        result = {
+          created: false,
+          salon: apiRow(row),
+          branch: row.branch_id ? {
+            id: row.branch_id,
+            salonId: row.id,
+            name: row.branch_name,
+            address: row.branch_address,
+            latitude: row.branch_latitude,
+            longitude: row.branch_longitude,
+            locality: row.branch_locality,
+            city: row.branch_city,
+            pinCode: row.branch_pin_code,
+          } : null,
+        };
+      } else {
+        const salon = await client.query(
+          `INSERT INTO salons(
+             id,name,address,timezone,status,latitude,longitude,locality,city,pin_code,created_at
+           ) VALUES(gen_random_uuid(),$1,$2,'Asia/Kolkata','pending',$3,$4,$5,$6,$7,now())
+           RETURNING *`,
+          [setup.name, setup.address, setup.latitude, setup.longitude,
+            setup.locality, setup.city, setup.pinCode],
+        );
+        const branch = await client.query(
+          `INSERT INTO salon_branches(
+             id,salon_id,name,address,timezone,latitude,longitude,locality,city,pin_code,created_at
+           ) VALUES(gen_random_uuid(),$1,$2,$3,'Asia/Kolkata',$4,$5,$6,$7,$8,now())
+           RETURNING *`,
+          [salon.rows[0].id, setup.name, setup.address, setup.latitude, setup.longitude,
+            setup.locality, setup.city, setup.pinCode],
+        );
+        await client.query(
+          "INSERT INTO salon_members(salon_id,user_id,role,branch_id) VALUES($1,$2,'owner',NULL)",
+          [salon.rows[0].id, req.auth.id],
+        );
+        await client.query(
+          `INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details)
+           VALUES(gen_random_uuid(),$1,$2,'salon_self_created','salon',$1::uuid::text,$3)`,
+          [salon.rows[0].id, req.auth.id, { branchId: branch.rows[0].id }],
+        );
+        result = {
+          created: true,
+          salon: apiRow(salon.rows[0]),
+          branch: apiRow(branch.rows[0]),
+        };
+      }
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+    return res.status(result.created ? 201 : 200).json(result);
+  }
+
+  const result = await mutate(async () => {
+    const data = await readData();
+    const account = (data.users || []).find((item) => item.id === req.auth.id);
+    assert(account && account.status !== "disabled" && account.status !== "suspended",
+      "An active account is required to create a salon", 403);
+    data.salonMembers ||= [];
+    const existing = data.salonMembers.find((membership) =>
+      membership.userId === req.auth.id && membership.role === "owner");
+    if (existing) {
+      return {
+        created: false,
+        salon: (data.salons || []).find((item) => item.id === existing.salonId) || null,
+        branch: (data.branches || []).find((item) => item.salonId === existing.salonId
+          && (!existing.branchId || item.id === existing.branchId)) || null,
+      };
+    }
+    const salon = {
+      id: id(), name: setup.name, address: setup.address, timezone: "Asia/Kolkata",
+      status: "pending", latitude: setup.latitude, longitude: setup.longitude,
+      locality: setup.locality, city: setup.city, pinCode: setup.pinCode,
+      createdAt: now(), updatedAt: now(),
+    };
+    const branch = {
+      id: id(), salonId: salon.id, name: setup.name, address: setup.address,
+      timezone: "Asia/Kolkata", latitude: setup.latitude, longitude: setup.longitude,
+      locality: setup.locality, city: setup.city, pinCode: setup.pinCode,
+      createdAt: now(),
+    };
+    data.salons ||= [];
+    data.branches ||= [];
+    data.salons.push(salon);
+    data.branches.push(branch);
+    data.salonMembers.push({
+      salonId: salon.id, userId: req.auth.id, role: "owner", branchId: null,
+    });
+    audit(data, req.auth.id, "salon_self_created", "salon", salon.id, { branchId: branch.id });
+    await writeData(data);
+    return { created: true, salon, branch };
+  });
+  res.status(result.created ? 201 : 200).json(result);
+}));
 app.get("/api/me/salons", get(async (req, res) => {
-  assert(["owner", "staff", "barber", "super_admin"].includes(req.auth.role), "Forbidden", 403);
+  assert(["customer", "owner", "staff", "barber", "super_admin"].includes(req.auth.role), "Forbidden", 403);
   const memberships = await listAccessibleMemberships(req);
   if (postgresMode) {
     const result = memberships === null
@@ -1257,21 +1522,48 @@ app.patch("/api/me/salons/:salonId/location", get(async (req, res) => {
     "latitude and longitude are required", 400);
   const coordinates = validateCoordinates(req.body.latitude, req.body.longitude);
   const branchId = req.body.branchId || null;
+  const addressFields = ["address", "locality", "city", "pinCode"];
+  const addressUpdates = {};
+  for (const field of addressFields) {
+    if (!Object.hasOwn(req.body, field)) continue;
+    const value = req.body[field];
+    assert(value === null || typeof value === "string", `${field} must be a string`, 400);
+    const normalized = value?.trim() || null;
+    const maximumLength = field === "address" ? 500 : field === "pinCode" ? 16 : 120;
+    assert(!normalized || normalized.length <= maximumLength, `${field} is too long`, 400);
+    addressUpdates[field] = normalized;
+  }
+  const hasAddressUpdates = Object.keys(addressUpdates).length > 0;
   await authorizeSalon(req, req.params.salonId, ["owner"], branchId);
 
   if (postgresMode) {
     if (branchId) {
       assert(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(branchId), "Invalid branch id", 400);
       const updated = await pgRepositories.pool.query(
-        `UPDATE salon_branches SET latitude=$1,longitude=$2,updated_at=now()
-         WHERE id=$3 AND salon_id=$4 RETURNING id`,
-        [coordinates?.latitude ?? null, coordinates?.longitude ?? null, branchId, req.params.salonId],
+        `UPDATE salon_branches SET latitude=$1,longitude=$2,
+           address=CASE WHEN $3 THEN $4 ELSE address END,
+           locality=CASE WHEN $3 THEN $5 ELSE locality END,
+           city=CASE WHEN $3 THEN $6 ELSE city END,
+           pin_code=CASE WHEN $3 THEN $7 ELSE pin_code END,
+           updated_at=now()
+         WHERE id=$8 AND salon_id=$9 RETURNING id`,
+        [coordinates?.latitude ?? null, coordinates?.longitude ?? null, hasAddressUpdates,
+          addressUpdates.address ?? null, addressUpdates.locality ?? null, addressUpdates.city ?? null,
+          addressUpdates.pinCode ?? null, branchId, req.params.salonId],
       );
       assert(updated.rowCount, "Branch not found", 404);
     } else {
       const updated = await pgRepositories.pool.query(
-        "UPDATE salons SET latitude=$1,longitude=$2,updated_at=now() WHERE id=$3 RETURNING id",
-        [coordinates?.latitude ?? null, coordinates?.longitude ?? null, req.params.salonId],
+        `UPDATE salons SET latitude=$1,longitude=$2,
+           address=CASE WHEN $3 THEN $4 ELSE address END,
+           locality=CASE WHEN $3 THEN $5 ELSE locality END,
+           city=CASE WHEN $3 THEN $6 ELSE city END,
+           pin_code=CASE WHEN $3 THEN $7 ELSE pin_code END,
+           updated_at=now()
+         WHERE id=$8 RETURNING id`,
+        [coordinates?.latitude ?? null, coordinates?.longitude ?? null, hasAddressUpdates,
+          addressUpdates.address ?? null, addressUpdates.locality ?? null, addressUpdates.city ?? null,
+          addressUpdates.pinCode ?? null, req.params.salonId],
       );
       assert(updated.rowCount, "Salon not found", 404);
     }
@@ -1279,8 +1571,9 @@ app.patch("/api/me/salons/:salonId/location", get(async (req, res) => {
       `INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details)
        VALUES(gen_random_uuid(),$1,$2,'salon_location_updated',$3,$4,$5)`,
       [req.params.salonId, req.auth.id, branchId ? "branch" : "salon", branchId || req.params.salonId,
-        { latitude: coordinates?.latitude ?? null, longitude: coordinates?.longitude ?? null }],
+        { latitude: coordinates?.latitude ?? null, longitude: coordinates?.longitude ?? null, ...addressUpdates }],
     );
+    await refreshPgSalonReadiness(req.params.salonId);
   } else {
     await mutate(async () => {
       const data = await readData();
@@ -1290,20 +1583,24 @@ app.patch("/api/me/salons/:salonId/location", get(async (req, res) => {
         assert(branch, "Branch not found", 404);
         branch.latitude = coordinates?.latitude ?? null;
         branch.longitude = coordinates?.longitude ?? null;
+        Object.assign(branch, addressUpdates);
         branch.updatedAt = now();
       } else {
         const salon = data.salons.find((item) => item.id === req.params.salonId);
         assert(salon, "Salon not found", 404);
         salon.latitude = coordinates?.latitude ?? null;
         salon.longitude = coordinates?.longitude ?? null;
+        Object.assign(salon, addressUpdates);
         salon.updatedAt = now();
       }
       audit(data, req.auth.id, "salon_location_updated", branchId ? "branch" : "salon",
         branchId || req.params.salonId, {
           salonId: req.params.salonId,
           latitude: coordinates?.latitude ?? null,
-          longitude: coordinates?.longitude ?? null
+          longitude: coordinates?.longitude ?? null,
+          ...addressUpdates
         });
+      refreshJsonSalonReadiness(data, req.params.salonId);
       await writeData(data);
     });
   }
@@ -1312,6 +1609,7 @@ app.patch("/api/me/salons/:salonId/location", get(async (req, res) => {
     branchId,
     latitude: coordinates?.latitude ?? null,
     longitude: coordinates?.longitude ?? null,
+    ...addressUpdates,
   });
 }));
 app.get("/api/me/salons/:salonId/branches", get(async (req, res) => {
@@ -1336,6 +1634,7 @@ app.post("/api/me/salons/:salonId/branches", get(async (req, res) => {
   const branch = normalizeBranchInput(req.body);
   if (postgresMode) {
     const result = await pgRepositories.branches.create(req.params.salonId, branch, req.auth.id);
+    await refreshPgSalonReadiness(req.params.salonId);
     return res.status(201).json(apiRow(result.rows[0]));
   }
   const created = await mutate(async () => {
@@ -1345,6 +1644,7 @@ app.post("/api/me/salons/:salonId/branches", get(async (req, res) => {
     const item = { id: id(), salonId: req.params.salonId, createdAt: now(), ...branch };
     data.branches.push(item);
     audit(data, req.auth.id, "salon_branch_created", "branch", item.id, { salonId: req.params.salonId });
+    refreshJsonSalonReadiness(data, req.params.salonId);
     await writeData(data);
     return item;
   });
@@ -1358,6 +1658,7 @@ app.patch("/api/me/salons/:salonId/branches/:branchId", get(async (req, res) => 
     const result = await pgRepositories.branches.update(
       req.params.salonId, req.params.branchId, updates, req.auth.id,
     );
+    await refreshPgSalonReadiness(req.params.salonId);
     return res.json(apiRow(result.rows[0]));
   }
   const updated = await mutate(async () => {
@@ -1367,6 +1668,7 @@ app.patch("/api/me/salons/:salonId/branches/:branchId", get(async (req, res) => 
     assert(item, "Branch not found", 404);
     Object.assign(item, updates, { updatedAt: now() });
     audit(data, req.auth.id, "salon_branch_updated", "branch", item.id, { changedFields: Object.keys(updates) });
+    refreshJsonSalonReadiness(data, req.params.salonId);
     await writeData(data);
     return item;
   });
@@ -1398,6 +1700,7 @@ app.put("/api/me/salons/:salonId/branches/:branchId/working-hours", get(async (r
     const saved = await pgRepositories.branches.replaceHours(
       req.params.salonId, req.params.branchId, hours, req.auth.id,
     );
+    await refreshPgSalonReadiness(req.params.salonId);
     return res.json(saved);
   }
   const saved = await mutate(async () => {
@@ -1414,6 +1717,7 @@ app.put("/api/me/salons/:salonId/branches/:branchId/working-hours", get(async (r
     audit(data, req.auth.id, "salon_branch_hours_updated", "branch", req.params.branchId, {
       intervalCount: records.length,
     });
+    refreshJsonSalonReadiness(data, req.params.salonId);
     await writeData(data);
     return hours;
   });
@@ -1537,6 +1841,535 @@ app.post("/api/payments", get(async (_req, res) => {
   });
 }));
 
+app.get("/api/payments/config", get(async (req, res) => {
+  assert(req.auth.role === "customer", "Forbidden", 403);
+  const salonId = req.query.salonId;
+  assert(typeof salonId === "string" && salonId, "salonId is required", 400);
+  if (!postgresMode || !paymentConfig.enabled || !paymentConfig.customerOnlinePaymentsEnabled
+      || !paymentConfig.razorpayRouteEnabled) {
+    return res.json({ onlinePaymentsAvailable: false, testMode: true });
+  }
+  const result = await pgRepositories.pool.query(
+    `SELECT settings.online_payments_enabled, settings.advance_required,
+            settings.advance_type, settings.advance_value,
+            account.verification_status, account.settlement_eligible
+     FROM salon_payment_settings settings
+     LEFT JOIN salon_payment_accounts account
+       ON account.salon_id=settings.salon_id AND account.provider='razorpay'
+     WHERE settings.salon_id=$1`,
+    [salonId],
+  );
+  const row = result.rows[0];
+  res.json({
+    onlinePaymentsAvailable: Boolean(row?.online_payments_enabled
+      && row.verification_status === "verified" && row.settlement_eligible),
+    advanceRequired: row?.advance_required === true,
+    advanceType: row?.advance_type || "fixed",
+    advanceValue: Number(row?.advance_value || 0),
+    testMode: true,
+  });
+}));
+
+app.post("/api/payments/booking-orders", get(async (req, res) => {
+  assert(req.auth.role === "customer", "Forbidden", 403);
+  if (!paymentService) return res.status(503).json({ error: "Online payments are unavailable" });
+  assert(await paymentService.consumeRateLimit(req.auth.id, "booking_order", {
+    limit: 10, windowSeconds: 300,
+  }), "Too many payment attempts. Please wait before trying again.", 429);
+  const serviceIds = req.body.serviceIds || (req.body.serviceId ? [req.body.serviceId] : []);
+  const attempt = await paymentService.createBookingOrder({
+    customerId: req.auth.id,
+    customerName: req.auth.displayName || req.auth.name || req.body.customer,
+    salonId: req.body.salonId,
+    branchId: req.body.branchId || null,
+    serviceIds,
+    barberId: req.body.barberId || null,
+    startAt: req.body.startAt,
+    idempotencyKey: req.get("Idempotency-Key"),
+  });
+  res.status(201).json(attempt);
+}));
+
+app.post("/api/payments/:id/verify", get(async (req, res) => {
+  if (!paymentService) return res.status(503).json({ error: "Payment verification is unavailable" });
+  assert(await paymentService.consumeRateLimit(req.auth.id, "payment_verify", {
+    limit: 20, windowSeconds: 300,
+  }), "Too many payment verification attempts. Please wait before trying again.", 429);
+  const attempt = await paymentService.getAttempt(req.params.id, req.auth.id);
+  if (attempt.purpose === "booking") assert(req.auth.role === "customer", "Forbidden", 403);
+  else await authorizeSalon(req, attempt.salon_id, ["owner"]);
+  const { orderId, paymentId, signature } = req.body || {};
+  assert(typeof orderId === "string" && typeof paymentId === "string"
+    && typeof signature === "string", "Razorpay verification details are required", 400);
+  res.json(await paymentService.verifyPayment({
+    customerId: req.auth.id,
+    attemptId: req.params.id,
+    orderId,
+    paymentId,
+    signature,
+  }));
+}));
+
+app.post("/api/payments/:id/cancel", get(async (req, res) => {
+  if (!paymentService) return res.status(503).json({ error: "Payment cancellation is unavailable" });
+  const attempt = await paymentService.getAttempt(req.params.id, req.auth.id);
+  if (attempt.purpose === "booking") assert(req.auth.role === "customer", "Forbidden", 403);
+  else await authorizeSalon(req, attempt.salon_id, ["owner"]);
+  res.json(await paymentService.cancelPaymentAttempt({
+    attemptId: req.params.id,
+    customerId: req.auth.id,
+  }));
+}));
+
+app.get("/api/payments/:id", get(async (req, res) => {
+  if (!paymentService) return res.status(503).json({ error: "Payments are unavailable" });
+  const attempt = await paymentService.getAttempt(req.params.id, req.auth.id);
+  if (attempt.purpose === "booking") assert(req.auth.role === "customer", "Forbidden", 403);
+  else await authorizeSalon(req, attempt.salon_id, ["owner"]);
+  res.json(await paymentService.getPaymentStatus(req.params.id, req.auth.id));
+}));
+
+app.post("/api/payments/:id/refund", get(async (req, res) => {
+  if (!paymentService) return res.status(503).json({ error: "Refund processing is unavailable" });
+  assert(["owner", "super_admin"].includes(req.auth.role), "Forbidden", 403);
+  assert(Number.isSafeInteger(req.body.amountPaise) && req.body.amountPaise > 0,
+    "A positive integer refund amount in paise is required", 400);
+  assert(await paymentService.consumeRateLimit(req.auth.id, "refund", {
+    limit: 5, windowSeconds: 300,
+  }), "Too many refund attempts. Please wait before trying again.", 429);
+  const payment = await pgRepositories.pool.query(
+    "SELECT salon_id FROM payments WHERE id=$1",
+    [req.params.id],
+  );
+  if (!payment.rowCount) return res.status(404).json({ error: "Payment not found" });
+  if (req.auth.role === "owner") await authorizeSalon(req, payment.rows[0].salon_id, ["owner"]);
+  assert(typeof req.get("Idempotency-Key") === "string", "Idempotency-Key header is required", 400);
+  res.status(202).json(await paymentService.refundPayment({
+    paymentId: req.params.id,
+    salonId: payment.rows[0].salon_id,
+    actorId: req.auth.id,
+    amountPaise: req.body.amountPaise,
+    idempotencyKey: req.get("Idempotency-Key"),
+  }));
+}));
+
+app.post("/api/webhooks/razorpay", get(async (req, res) => {
+  if (!paymentService || !paymentConfig.webhookSecret) {
+    return res.status(503).json({ error: "Payment webhook processing is unavailable" });
+  }
+  assert(Buffer.isBuffer(req.body), "Expected the raw Razorpay webhook body", 400);
+  const result = await paymentService.receiveWebhook({
+    rawBody: req.body,
+    signature: req.get("x-razorpay-signature"),
+    eventId: req.get("x-razorpay-event-id"),
+  });
+  res.json(result);
+}));
+
+app.get("/api/salons/:salonId/payment-settings", get(async (req, res) => {
+  await authorizeSalon(req, req.params.salonId, ["owner"]);
+  if (!postgresMode) return res.json({
+    onlinePaymentsEnabled: false, advanceRequired: false, advanceType: "fixed",
+    advanceValue: 0, accountStatus: "unavailable",
+  });
+  const result = await pgRepositories.pool.query(
+    `SELECT settings.online_payments_enabled, settings.advance_required,
+            settings.advance_type, settings.advance_value,
+            COALESCE(account.verification_status,'not_started') AS account_status,
+            COALESCE(account.settlement_eligible,false) AS settlement_eligible
+     FROM salons salon
+     LEFT JOIN salon_payment_settings settings ON settings.salon_id=salon.id
+     LEFT JOIN salon_payment_accounts account
+       ON account.salon_id=salon.id AND account.provider='razorpay'
+     WHERE salon.id=$1`,
+    [req.params.salonId],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Salon not found" });
+  const row = result.rows[0];
+  res.json({
+    onlinePaymentsEnabled: row.online_payments_enabled ?? false,
+    advanceRequired: row.advance_required ?? false,
+    advanceType: row.advance_type ?? "fixed",
+    advanceValue: Number(row.advance_value ?? 0),
+    accountStatus: row.account_status,
+    settlementEligible: row.settlement_eligible,
+    providerFeatureEnabled: Boolean(paymentConfig.customerOnlinePaymentsEnabled
+      && paymentConfig.razorpayRouteEnabled),
+  });
+}));
+
+app.patch("/api/salons/:salonId/payment-settings", get(async (req, res) => {
+  await authorizeSalon(req, req.params.salonId, ["owner"]);
+  assert(typeof req.body.onlinePaymentsEnabled === "boolean"
+    && typeof req.body.advanceRequired === "boolean"
+    && ["fixed", "percent"].includes(req.body.advanceType),
+  "Valid online payment settings are required", 400);
+  const advanceValue = Number(req.body.advanceValue);
+  assert(Number.isFinite(advanceValue) && advanceValue >= 0
+    && Math.abs(advanceValue * 100 - Math.round(advanceValue * 100)) < 1e-8
+    && (req.body.advanceType !== "percent" || advanceValue <= 100),
+  "Advance value must be non-negative and percentages cannot exceed 100", 400);
+  if (!postgresMode) return res.status(503).json({ error: "Payment settings require PostgreSQL storage" });
+  if (req.body.advanceRequired && advanceValue <= 0) {
+    return res.status(400).json({ error: "A required advance must be greater than zero" });
+  }
+  const result = await pgRepositories.pool.query(
+    `INSERT INTO salon_payment_settings(
+       salon_id,online_payments_enabled,advance_required,advance_type,advance_value,updated_by,updated_at
+     ) VALUES($1,$2,$3,$4,$5,$6,now())
+     ON CONFLICT(salon_id) DO UPDATE SET
+       online_payments_enabled=EXCLUDED.online_payments_enabled,
+       advance_required=EXCLUDED.advance_required,
+       advance_type=EXCLUDED.advance_type,
+       advance_value=EXCLUDED.advance_value,
+       updated_by=EXCLUDED.updated_by,
+       updated_at=now()
+     RETURNING online_payments_enabled,advance_required,advance_type,advance_value`,
+    [req.params.salonId, req.body.onlinePaymentsEnabled, req.body.advanceRequired,
+      req.body.advanceType, advanceValue, req.auth.id],
+  );
+  res.json({
+    onlinePaymentsEnabled: result.rows[0].online_payments_enabled,
+    advanceRequired: result.rows[0].advance_required,
+    advanceType: result.rows[0].advance_type,
+    advanceValue: Number(result.rows[0].advance_value),
+  });
+}));
+
+app.get("/api/salons/:salonId/payments", get(async (req, res) => {
+  await authorizeSalon(req, req.params.salonId, ["owner"]);
+  if (!postgresMode) return res.json([]);
+  const result = await pgRepositories.pool.query(
+    `SELECT id,branch_id,visit_id,customer_id,amount_inr,amount_paise,currency,
+            status,payment_type,payment_method,provider_ref,created_at
+     FROM payments WHERE salon_id=$1 ORDER BY created_at DESC LIMIT 200`,
+    [req.params.salonId],
+  );
+  res.json(apiRows(result.rows));
+}));
+
+app.get("/api/subscription-plans", get(async (_req, res) => {
+  if (!postgresMode) return res.json([]);
+  const result = await pgRepositories.pool.query(
+    `SELECT id,name,price_paise,billing_interval,trial_duration_days,grace_period_days,
+            max_branches,beta_access,
+            (recurring_enabled AND $1::boolean) AS recurring_enabled,recurring_total_count
+     FROM subscription_plans WHERE active=true ORDER BY price_paise,id`,
+    [paymentConfig.razorpaySubscriptionsEnabled],
+  );
+  res.json(apiRows(result.rows));
+}));
+
+app.get("/api/salons/:salonId/subscription", get(async (req, res) => {
+  await authorizeSalon(req, req.params.salonId, ["owner"]);
+  if (!postgresMode) return res.json({ subscription: null, transactions: [] });
+  const subscription = await pgRepositories.pool.query(
+    `SELECT subscription.id,subscription.salon_id,subscription.plan_id,subscription.status,
+            subscription.starts_at,subscription.ends_at,subscription.auto_renew,
+            subscription.provider_subscription_id,subscription.provider_authorization_url,
+            subscription.cancelled_at,subscription.cancel_at_cycle_end,subscription.grace_ends_at,
+            subscription.consented_at,subscription.updated_at,plan.name AS plan_name,
+            plan.price_paise,plan.billing_interval,plan.grace_period_days
+     FROM subscriptions subscription
+     LEFT JOIN subscription_plans plan ON plan.id=subscription.plan_id
+     WHERE subscription.salon_id=$1
+     ORDER BY subscription.ends_at DESC NULLS FIRST,subscription.starts_at DESC NULLS LAST
+     LIMIT 1`,
+    [req.params.salonId],
+  );
+  const transactions = await pgRepositories.pool.query(
+    `SELECT id,amount_paise,currency,status,provider_payment_id,created_at
+     FROM subscription_transactions WHERE salon_id=$1 ORDER BY created_at DESC LIMIT 100`,
+    [req.params.salonId],
+  );
+  res.json({ subscription: apiRow(subscription.rows[0] || null), transactions: apiRows(transactions.rows) });
+}));
+
+app.post("/api/subscriptions/orders", get(async (req, res) => {
+  assert(req.auth.role === "owner", "Forbidden", 403);
+  if (!paymentService) return res.status(503).json({ error: "Subscriptions are unavailable" });
+  assert(await paymentService.consumeRateLimit(req.auth.id, "subscription_order", {
+    limit: 10, windowSeconds: 300,
+  }), "Too many subscription attempts. Please wait before trying again.", 429);
+  assert(typeof req.body.salonId === "string" && typeof req.body.planId === "string",
+    "salonId and planId are required", 400);
+  await authorizeSalon(req, req.body.salonId, ["owner"]);
+  const result = await paymentService.createSubscriptionOrder({
+    customerId: req.auth.id,
+    salonId: req.body.salonId,
+    planId: req.body.planId,
+    idempotencyKey: req.get("Idempotency-Key"),
+  });
+  res.status(result.betaAccess ? 200 : 201).json(result);
+}));
+
+app.post("/api/subscriptions/recurring", get(async (req, res) => {
+  assert(req.auth.role === "owner", "Forbidden", 403);
+  if (!paymentService) return res.status(503).json({ error: "Subscriptions are unavailable" });
+  assert(await paymentService.consumeRateLimit(req.auth.id, "subscription_order", {
+    limit: 10, windowSeconds: 300,
+  }), "Too many subscription attempts. Please wait before trying again.", 429);
+  assert(typeof req.body.salonId === "string" && typeof req.body.planId === "string"
+    && req.body.autoRenew === true && req.body.consentVersion === "recurring-v1",
+  "Explicit recurring billing consent is required", 400);
+  await authorizeSalon(req, req.body.salonId, ["owner"]);
+  const result = await paymentService.createRecurringSubscription({
+    customerId: req.auth.id,
+    salonId: req.body.salonId,
+    planId: req.body.planId,
+    idempotencyKey: req.get("Idempotency-Key"),
+    autoRenew: req.body.autoRenew,
+    consentVersion: req.body.consentVersion,
+  });
+  res.status(result.duplicate ? 200 : 201).json(result);
+}));
+
+app.post("/api/subscriptions/:id/verify", get(async (req, res) => {
+  assert(req.auth.role === "owner", "Forbidden", 403);
+  if (!paymentService) return res.status(503).json({ error: "Subscription verification is unavailable" });
+  const { salonId, providerSubscriptionId, paymentId, signature } = req.body;
+  assert(typeof salonId === "string" && typeof providerSubscriptionId === "string"
+    && typeof paymentId === "string" && typeof signature === "string",
+  "Subscription verification details are required", 400);
+  await authorizeSalon(req, salonId, ["owner"]);
+  res.json(await paymentService.verifyRecurringAuthorization({
+    subscriptionId: req.params.id,
+    salonId,
+    actorId: req.auth.id,
+    providerSubscriptionId,
+    paymentId,
+    signature,
+  }));
+}));
+
+app.post("/api/subscriptions/:id/reconcile", get(async (req, res) => {
+  assert(req.auth.role === "owner", "Forbidden", 403);
+  if (!paymentService) return res.status(503).json({ error: "Subscription reconciliation is unavailable" });
+  assert(typeof req.body.salonId === "string", "salonId is required", 400);
+  await authorizeSalon(req, req.body.salonId, ["owner"]);
+  res.json(await paymentService.reconcileRecurringSubscription({
+    subscriptionId: req.params.id,
+    salonId: req.body.salonId,
+    actorId: req.auth.id,
+  }));
+}));
+
+app.post("/api/subscriptions/:id/cancel", get(async (req, res) => {
+  assert(req.auth.role === "owner", "Forbidden", 403);
+  if (!paymentService) return res.status(503).json({ error: "Subscription cancellation is unavailable" });
+  assert(typeof req.body.salonId === "string" && typeof req.body.cancelAtCycleEnd === "boolean",
+    "salonId and cancellation timing are required", 400);
+  await authorizeSalon(req, req.body.salonId, ["owner"]);
+  res.json(await paymentService.cancelRecurringSubscription({
+    subscriptionId: req.params.id,
+    salonId: req.body.salonId,
+    actorId: req.auth.id,
+    cancelAtCycleEnd: req.body.cancelAtCycleEnd,
+  }));
+}));
+
+app.get("/api/admin/subscription-plans", get(async (req, res) => {
+  assert(req.auth.role === "super_admin", "Forbidden", 403);
+  if (!postgresMode) return res.json([]);
+  const result = await pgRepositories.pool.query(
+    `SELECT id,name,price_paise,billing_interval,trial_duration_days,grace_period_days,
+            max_branches,beta_access,active,recurring_enabled,recurring_total_count,razorpay_plan_id
+     FROM subscription_plans ORDER BY id`,
+  );
+  res.json(apiRows(result.rows));
+}));
+
+app.get("/api/admin/payment-settings", get(async (req, res) => {
+  assert(req.auth.role === "super_admin", "Forbidden", 403);
+  if (!postgresMode) return res.json({ betaAccessEnabled: false });
+  const result = await pgRepositories.pool.query(
+    "SELECT beta_access_enabled,subscription_enforcement_enabled,platform_commission_enabled,platform_commission_basis_points FROM platform_payment_settings WHERE id=1",
+  );
+  if (!result.rowCount) return res.status(503).json({ error: "Platform payment settings are not initialized" });
+  res.json(apiRow(result.rows[0]));
+}));
+
+app.patch("/api/admin/payment-settings", get(async (req, res) => {
+  assert(req.auth.role === "super_admin", "Forbidden", 403);
+  assert(postgresMode, "Platform payment settings require PostgreSQL storage", 503);
+  assert(typeof req.body.betaAccessEnabled === "boolean", "betaAccessEnabled must be a boolean", 400);
+  const client = await pgRepositories.pool.connect();
+  let result;
+  try {
+    await client.query("BEGIN");
+    result = await client.query(
+      `UPDATE platform_payment_settings
+       SET beta_access_enabled=$1,updated_by=$2,updated_at=now()
+       WHERE id=1
+       RETURNING beta_access_enabled,subscription_enforcement_enabled,
+                 platform_commission_enabled,platform_commission_basis_points`,
+      [req.body.betaAccessEnabled, req.auth.id],
+    );
+    if (!result.rowCount) {
+      const error = new Error("Platform payment settings are not initialized");
+      error.status = 503;
+      throw error;
+    }
+    await client.query(
+      `INSERT INTO audit_logs(id,actor_id,action,resource_type,resource_id,details)
+       VALUES(gen_random_uuid(),$1,'platform_beta_access_updated','platform_payment_settings','1',$2)`,
+      [req.auth.id, { betaAccessEnabled: req.body.betaAccessEnabled }],
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+  res.json(apiRow(result.rows[0]));
+}));
+
+app.post("/api/admin/subscription-plans", get(async (req, res) => {
+  assert(req.auth.role === "super_admin", "Forbidden", 403);
+  assert(postgresMode, "Subscription plans require PostgreSQL storage", 503);
+  const {
+    name, pricePaise, billingInterval, trialDurationDays, gracePeriodDays,
+    maxBranches, betaAccess, recurringEnabled = false, razorpayPlanId = null,
+    recurringTotalCount = 999,
+  } = req.body;
+  assert(typeof name === "string" && name.trim().length >= 2 && name.trim().length <= 80
+    && Number.isSafeInteger(pricePaise) && pricePaise >= 0 && pricePaise <= 999999999999
+    && ["month", "year"].includes(billingInterval)
+    && Number.isInteger(trialDurationDays) && trialDurationDays >= 0 && trialDurationDays <= 365
+    && Number.isInteger(gracePeriodDays) && gracePeriodDays >= 0 && gracePeriodDays <= 365
+    && (maxBranches === null || (Number.isInteger(maxBranches) && maxBranches > 0))
+    && typeof betaAccess === "boolean"
+    && typeof recurringEnabled === "boolean"
+    && (razorpayPlanId === null || typeof razorpayPlanId === "string")
+    && Number.isInteger(recurringTotalCount) && recurringTotalCount >= 1 && recurringTotalCount <= 999,
+  "Invalid subscription plan details", 400);
+  const normalizedRazorpayPlanId = typeof razorpayPlanId === "string" ? razorpayPlanId.trim() || null : null;
+  assert(recurringEnabled
+    ? pricePaise > 0 && !betaAccess && /^plan_[A-Za-z0-9]{6,64}$/.test(normalizedRazorpayPlanId || "")
+    : normalizedRazorpayPlanId === null,
+  "Recurring plans require a paid plan and a valid Razorpay plan ID", 400);
+  const result = await pgRepositories.pool.query(
+    `INSERT INTO subscription_plans(
+       name,price_inr,price_paise,billing_interval,trial_duration_days,grace_period_days,
+       max_branches,beta_access,active,recurring_enabled,recurring_total_count,razorpay_plan_id
+     ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,true,$9,$10,$11) RETURNING *`,
+    [name.trim(), (pricePaise / 100).toFixed(2), pricePaise, billingInterval,
+      trialDurationDays, gracePeriodDays, maxBranches, betaAccess,
+      recurringEnabled, recurringTotalCount, normalizedRazorpayPlanId],
+  );
+  await pgRepositories.pool.query(
+    `INSERT INTO audit_logs(id,actor_id,action,resource_type,resource_id,details)
+     VALUES(gen_random_uuid(),$1,'subscription_plan_created','subscription_plan',$2,$3)`,
+    [req.auth.id, result.rows[0].id, { name: name.trim(), pricePaise, billingInterval, recurringEnabled }],
+  );
+  res.status(201).json(apiRow(result.rows[0]));
+}));
+
+app.patch("/api/admin/subscription-plans/:id", get(async (req, res) => {
+  assert(req.auth.role === "super_admin", "Forbidden", 403);
+  assert(postgresMode, "Subscription plans require PostgreSQL storage", 503);
+  const {
+    name, pricePaise, billingInterval, trialDurationDays, gracePeriodDays,
+    maxBranches, betaAccess, active,
+  } = req.body;
+  assert(typeof name === "string" && name.trim().length >= 2 && name.trim().length <= 80
+    && Number.isSafeInteger(pricePaise) && pricePaise >= 0 && pricePaise <= 999999999999
+    && ["month", "year"].includes(billingInterval)
+    && Number.isInteger(trialDurationDays) && trialDurationDays >= 0 && trialDurationDays <= 365
+    && Number.isInteger(gracePeriodDays) && gracePeriodDays >= 0 && gracePeriodDays <= 365
+    && (maxBranches === null || (Number.isInteger(maxBranches) && maxBranches > 0))
+    && typeof betaAccess === "boolean" && typeof active === "boolean",
+  "Invalid subscription plan details", 400);
+  const currentPlan = await pgRepositories.pool.query(
+    "SELECT recurring_enabled,recurring_total_count,razorpay_plan_id FROM subscription_plans WHERE id=$1",
+    [req.params.id],
+  );
+  if (!currentPlan.rowCount) return res.status(404).json({ error: "Subscription plan not found" });
+  const recurringEnabled = Object.hasOwn(req.body, "recurringEnabled")
+    ? req.body.recurringEnabled : currentPlan.rows[0].recurring_enabled;
+  const razorpayPlanId = Object.hasOwn(req.body, "razorpayPlanId")
+    ? req.body.razorpayPlanId : currentPlan.rows[0].razorpay_plan_id;
+  const recurringTotalCount = Object.hasOwn(req.body, "recurringTotalCount")
+    ? req.body.recurringTotalCount : currentPlan.rows[0].recurring_total_count;
+  assert(typeof recurringEnabled === "boolean"
+    && (razorpayPlanId === null || typeof razorpayPlanId === "string")
+    && Number.isInteger(recurringTotalCount) && recurringTotalCount >= 1 && recurringTotalCount <= 999,
+  "Invalid recurring subscription plan details", 400);
+  const normalizedRazorpayPlanId = typeof razorpayPlanId === "string" ? razorpayPlanId.trim() || null : null;
+  assert(recurringEnabled
+    ? pricePaise > 0 && !betaAccess && /^plan_[A-Za-z0-9]{6,64}$/.test(normalizedRazorpayPlanId || "")
+    : normalizedRazorpayPlanId === null,
+  "Recurring plans require a paid plan and a valid Razorpay plan ID", 400);
+  const result = await pgRepositories.pool.query(
+    `UPDATE subscription_plans SET name=$2,price_inr=$3,price_paise=$4,billing_interval=$5,
+       trial_duration_days=$6,grace_period_days=$7,max_branches=$8,beta_access=$9,active=$10,
+       recurring_enabled=$11,recurring_total_count=$12,razorpay_plan_id=$13
+     WHERE id=$1 RETURNING *`,
+    [req.params.id, name.trim(), (pricePaise / 100).toFixed(2), pricePaise,
+      billingInterval, trialDurationDays, gracePeriodDays, maxBranches, betaAccess, active,
+      recurringEnabled, recurringTotalCount, normalizedRazorpayPlanId],
+  );
+  await pgRepositories.pool.query(
+    `INSERT INTO audit_logs(id,actor_id,action,resource_type,resource_id,details)
+     VALUES(gen_random_uuid(),$1,'subscription_plan_updated','subscription_plan',$2,$3)`,
+    [req.auth.id, req.params.id, { name: name.trim(), pricePaise, billingInterval, active, recurringEnabled }],
+  );
+  res.json(apiRow(result.rows[0]));
+}));
+
+app.get("/api/admin/payments", get(async (req, res) => {
+  assert(req.auth.role === "super_admin", "Forbidden", 403);
+  if (!postgresMode) return res.json({ attempts: [], transfers: [] });
+  const [attempts, transfers] = await Promise.all([
+    pgRepositories.pool.query(
+      `SELECT id,salon_id,branch_id,customer_id,purpose,amount_paise,currency,status,
+              provider_order_id,provider_payment_id,expires_at,created_at
+       FROM payment_attempts ORDER BY created_at DESC LIMIT 200`,
+    ),
+    pgRepositories.pool.query(
+      `SELECT id,payment_id,salon_id,provider_transfer_id,amount_paise,currency,status,
+              settlement_status,provider_settlement_id,failure_code,created_at,updated_at
+       FROM payment_transfers ORDER BY created_at DESC LIMIT 200`,
+    ),
+  ]);
+  res.json({ attempts: apiRows(attempts.rows), transfers: apiRows(transfers.rows) });
+}));
+
+app.get("/api/admin/payment-reconciliation", get(async (req, res) => {
+  assert(req.auth.role === "super_admin", "Forbidden", 403);
+  if (!postgresMode) return res.json([]);
+  const cases = await pgRepositories.pool.query(
+    `SELECT id,payment_attempt_id,salon_id,customer_id,amount_paise,provider_payment_id,
+            reason,status,attempt_count,refund_status,provider_refund_id,last_error_code,
+            created_at,updated_at,resolved_at
+     FROM payment_reconciliation_cases
+     WHERE status <> 'resolved'
+       AND (status IN ('pending','processing','refund_pending','manual_review')
+         OR refund_status IN ('pending','reconciliation_required'))
+     ORDER BY created_at DESC LIMIT 200`,
+  );
+  res.json(apiRows(cases.rows));
+}));
+
+app.post("/api/admin/payment-reconciliation/:id/reconcile", get(async (req, res) => {
+  assert(req.auth.role === "super_admin", "Forbidden", 403);
+  if (!paymentService) return res.status(503).json({ error: "Payment reconciliation is unavailable" });
+  res.json(await paymentService.reconcilePaymentCase({
+    caseId: req.params.id,
+    actorId: req.auth.id,
+  }));
+}));
+
+app.post("/api/admin/payment-reconciliation/:id/refund", get(async (req, res) => {
+  assert(req.auth.role === "super_admin", "Forbidden", 403);
+  if (!paymentService) return res.status(503).json({ error: "Payment refunds are unavailable" });
+  res.status(202).json(await paymentService.refundReconciliationCase({
+    caseId: req.params.id,
+    actorId: req.auth.id,
+  }));
+}));
+
 if (!postgresMode) {
   for (const collection of ["salons", "services", "barbers"]) {
     app.get(`/api/${collection}`, get(async (req,res)=>{
@@ -1609,6 +2442,7 @@ if (!postgresMode) {
       if (Object.hasOwn(updates,"categoryId")) service.categoryId=updates.categoryId;
       service.updatedAt=now();
       audit(data,req.auth.id,"service_updated","service",service.id,{changedFields:Object.keys(updates)});
+      refreshJsonSalonReadiness(data, service.salonId);
       await writeData(data);
       return service;
     });
@@ -1678,6 +2512,7 @@ if (!postgresMode) {
     const result=await pgRepositories.services.create(req.body);
     if (!result.rowCount) return res.status(409).json({error:"Duplicate service"});
     await pgRepositories.pool.query("INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'admin_service_created','service',$3,'{}')",[req.body.salonId,req.auth.id,result.rows[0].id]);
+    await refreshPgSalonReadiness(req.body.salonId);
     res.status(201).json(apiRow(result.rows[0]));
   }));
   app.patch("/api/services/:id",get(async(req,res)=>{
@@ -1685,6 +2520,7 @@ if (!postgresMode) {
     if (!found.rowCount) return res.status(404).json({error:"Service not found"});
     await authorizeSalon(req,found.rows[0].salon_id,["owner","staff"],found.rows[0].branch_id||null);
     const updated=await pgRepositories.services.update(req.params.id,normalizeServiceUpdate(req.body),req.auth.id);
+    await refreshPgSalonReadiness(found.rows[0].salon_id);
     res.json(apiRow(updated.rows[0]));
   }));
   app.post("/api/barbers", get(async (req,res) => {
@@ -1693,6 +2529,7 @@ if (!postgresMode) {
     const result=await pgRepositories.barbers.create(req.body);
     if (!result.rowCount) return res.status(409).json({error:"Duplicate barber"});
     await pgRepositories.pool.query("INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'admin_barber_created','barber',$3,'{}')",[req.body.salonId,req.auth.id,result.rows[0].id]);
+    await refreshPgSalonReadiness(req.body.salonId);
     res.status(201).json(apiRow(result.rows[0]));
   }));
   app.get("/api/visits", get(async (req,res) => res.json(apiRows(await listPgResource(req, "visits")))));
@@ -1734,7 +2571,25 @@ if (!postgresMode) {
     } else {
       await authorizeSalon(req, appointment.salon_id, ["owner", "staff", "barber"], appointment.branch_id || null);
     }
-    if (req.body.status === "cancelled") return res.json(apiRow(await pgRepositories.appointments.cancel(req.params.id,req.auth.id)));
+    if (req.body.status === "cancelled") {
+      if (postgresMode && appointment.status === "payment_pending") {
+        if (!paymentService) return res.status(503).json({ error: "The pending payment reservation cannot be safely cancelled" });
+        const pendingAttempt = await pgRepositories.pool.query(
+          "SELECT id,customer_id,purpose FROM payment_attempts WHERE appointment_id=$1",
+          [req.params.id],
+        );
+        if (pendingAttempt.rows[0]?.purpose === "booking") {
+          const cancelledPayment = await paymentService.cancelPaymentAttempt({
+            attemptId: pendingAttempt.rows[0].id,
+            customerId: pendingAttempt.rows[0].customer_id,
+          });
+          if (!cancelledPayment.cancelled) {
+            return res.status(409).json({ error: "Payment was already captured; the appointment cannot be cancelled from this screen" });
+          }
+        }
+      }
+      return res.json(apiRow(await pgRepositories.appointments.cancel(req.params.id,req.auth.id)));
+    }
     res.json(apiRow(await pgRepositories.appointments.setStatus(req.params.id,req.body.status,req.auth.id)));
   }));
   app.patch("/api/visits/:id/status", get(async (req,res) => {
@@ -2352,7 +3207,7 @@ if (postgresMode) {
          SELECT 'hybrid',30 WHERE NOT EXISTS(SELECT 1 FROM salon_policies WHERE salon_id=$1)
        ),
        queue_source AS (
-         SELECT v.*,q.position AS stored_position,
+         SELECT v.*,q.position AS stored_position,service_totals.service_ids,
            COALESCE(service_totals.minutes,30)+v.duration_extension_minutes AS service_minutes,
            CASE
              WHEN policy.type='appointment_priority' AND v.channel='appointment' THEN 0
@@ -2363,7 +3218,7 @@ if (postgresMode) {
            END AS priority_group
          FROM visits v JOIN queue_entries q ON q.visit_id=v.id
          LEFT JOIN LATERAL (
-           SELECT SUM(s.duration_minutes)::integer AS minutes
+           SELECT SUM(s.duration_minutes)::integer AS minutes, array_agg(vs.service_id ORDER BY vs.service_id) AS service_ids
            FROM visit_services vs JOIN services s ON s.id=vs.service_id
            WHERE vs.visit_id=v.id
          ) service_totals ON true
@@ -3376,6 +4231,7 @@ app.use((error, _req, res, _next) => {
 });
 
 export async function closePersistence() {
+  if (paymentExpiryTimer) clearInterval(paymentExpiryTimer);
   if (postgresMode) await Promise.all([pgRepositories.close(),pgScheduling.close()]);
 }
 
@@ -3384,5 +4240,6 @@ export { app };
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const port = process.env.PORT || 3001;
-  app.listen(port, runtimeConfig.isolated ? "127.0.0.1" : undefined, () => console.log(`TrimTime API listening on ${port}`));
+  const bindAddress = runtimeConfig.isolated || (developmentEnvironment && devAuth) ? "127.0.0.1" : undefined;
+  app.listen(port, bindAddress, () => console.log(`TrimTime API listening on ${port}`));
 }

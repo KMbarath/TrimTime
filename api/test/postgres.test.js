@@ -177,6 +177,29 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     const applicationResponse = submissions.find(response => response.status === 201);
     const application=await applicationResponse.json();
     assert.equal(application.status,"pending");
+    const applicationReadbackResponse=await fetch(`${base}/api/me/onboarding/application`,{
+      headers:{authorization:`Bearer ${applicantToken}`},
+    });
+    assert.equal(applicationReadbackResponse.status,200);
+    const applicationReadback=await applicationReadbackResponse.json();
+    assert.equal(applicationReadback.id,application.id);
+    assert.equal(applicationReadback.status,"pending");
+    const persistedApplication=await pool.query(
+      "SELECT status FROM owner_applications WHERE id=$1 AND applicant_user_id=(SELECT id FROM users WHERE phone=$2)",
+      [application.id,"+19990000812"],
+    );
+    assert.equal(persistedApplication.rowCount,1);
+    assert.equal(persistedApplication.rows[0].status,"pending");
+    const submittedAudit=await pool.query(
+      "SELECT count(*)::int AS count FROM audit_logs WHERE action='owner_application_submitted' AND resource_id=$1",
+      [application.id],
+    );
+    assert.equal(submittedAudit.rows[0].count,1);
+    const adminApplications=await fetch(`${base}/api/admin/onboarding/applications`,{
+      headers:{authorization:`Bearer ${applicationAdminToken}`},
+    });
+    assert.equal(adminApplications.status,200);
+    assert.ok((await adminApplications.json()).some(item=>item.id===application.id&&item.status==="pending"));
     const customerApproval=await fetch(`${base}/api/admin/onboarding/applications/${application.id}/status`,{
       method:"PATCH",headers:{"content-type":"application/json",authorization:`Bearer ${applicantToken}`},
       body:JSON.stringify({status:"approved"}),
@@ -190,11 +213,115 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     const approvedApplication=await approvalResponse.json();
     assert.equal(approvedApplication.status,"approved");
     assert.ok(approvedApplication.salonId);
-    const approvedOwnerToken=await devLogin("+19990000812","owner",approvedApplication.salonId);
+    const ownerIdentity=await fetch(`${base}/api/auth/me`,{
+      headers:{authorization:`Bearer ${applicantToken}`},
+    });
+    assert.equal(ownerIdentity.status,200);
+    assert.equal((await ownerIdentity.json()).role,"owner");
+    const approvedOwnerToken=applicantToken;
     const approvedOwnerSalons=await fetch(`${base}/api/me/salons`,{
       headers:{authorization:`Bearer ${approvedOwnerToken}`},
     }).then((response)=>response.json());
     assert.ok(approvedOwnerSalons.some((salon)=>salon.id===approvedApplication.salonId));
+    const selfOwnerToken=await devLogin("+19990000814","customer");
+    const selfSetup={
+      name:"PG Self Service Salon",
+      address:"14 Self Service Road",
+      locality:"QA Locality",
+      city:"Bengaluru",
+      pinCode:"560014",
+      latitude:12.95,
+      longitude:77.64,
+    };
+    const createSelfSalon=()=>fetch(`${base}/api/me/salons`,{
+      method:"POST",
+      headers:{"content-type":"application/json",authorization:`Bearer ${selfOwnerToken}`},
+      body:JSON.stringify(selfSetup),
+    });
+    const selfSalonRequests=await Promise.all([createSelfSalon(),createSelfSalon()]);
+    assert.deepEqual(selfSalonRequests.map(response=>response.status).sort(),[200,201]);
+    const selfSalonResponse=selfSalonRequests.find(response=>response.status===201);
+    const selfSalon=await selfSalonResponse.json();
+    const existingSelfSalon=await selfSalonRequests.find(response=>response.status===200).json();
+    assert.equal(selfSalon.created,true);
+    assert.equal(existingSelfSalon.created,false);
+    assert.equal(existingSelfSalon.salon.id,selfSalon.salon.id);
+    assert.equal(existingSelfSalon.branch.id,selfSalon.branch.id);
+    assert.equal(selfSalon.salon.status,"pending");
+    const selfOwnerIdentity=await fetch(`${base}/api/auth/me`,{
+      headers:{authorization:`Bearer ${selfOwnerToken}`,"X-TrimTime-Workspace":"owner"},
+    }).then(response=>response.json());
+    assert.equal(selfOwnerIdentity.role,"owner");
+    const selfCustomerIdentity=await fetch(`${base}/api/auth/me`,{
+      headers:{authorization:`Bearer ${selfOwnerToken}`},
+    }).then(response=>response.json());
+    assert.equal(selfCustomerIdentity.role,"customer");
+    const persistedSelfOwner=await pool.query(
+      `SELECT users.role,
+              (SELECT count(*)::int FROM salons WHERE id=$2) AS salons,
+              (SELECT count(*)::int FROM salon_branches WHERE salon_id=$2) AS branches,
+              (SELECT count(*)::int FROM salon_members WHERE salon_id=$2 AND user_id=users.id AND role='owner') AS memberships,
+              (SELECT count(*)::int FROM audit_logs WHERE salon_id=$2 AND action='salon_self_created') AS audits
+       FROM users WHERE phone=$1`,
+      ["+19990000814",selfSalon.salon.id],
+    );
+    assert.equal(persistedSelfOwner.rows[0].role,"customer");
+    assert.deepEqual(
+      [persistedSelfOwner.rows[0].salons,persistedSelfOwner.rows[0].branches,
+        persistedSelfOwner.rows[0].memberships,persistedSelfOwner.rows[0].audits],
+      [1,1,1,1],
+    );
+    const selfOwnerSalons=await fetch(`${base}/api/me/salons`,{
+      headers:{authorization:`Bearer ${selfOwnerToken}`,"X-TrimTime-Workspace":"owner"},
+    }).then(response=>response.json());
+    assert.ok(selfOwnerSalons.some(salon=>salon.id===selfSalon.salon.id&&salon.status==="pending"));
+    const selfAdminWorkspace=await fetch(`${base}/api/admin/workspace`,{
+      headers:{authorization:`Bearer ${applicationAdminToken}`},
+    });
+    assert.equal(selfAdminWorkspace.status,200);
+    assert.ok((await selfAdminWorkspace.json()).salons.some(salon=>salon.id===selfSalon.salon.id));
+    const selfService=await fetch(`${base}/api/services`,{
+      method:"POST",
+      headers:{"content-type":"application/json",authorization:`Bearer ${selfOwnerToken}`,"X-TrimTime-Workspace":"owner"},
+      body:JSON.stringify({
+        salonId:selfSalon.salon.id,branchId:selfSalon.branch.id,name:"Self Service Cut",duration:30,price:300,
+      }),
+    });
+    assert.equal(selfService.status,201);
+    const selfBarber=await fetch(`${base}/api/barbers`,{
+      method:"POST",
+      headers:{"content-type":"application/json",authorization:`Bearer ${selfOwnerToken}`,"X-TrimTime-Workspace":"owner"},
+      body:JSON.stringify({salonId:selfSalon.salon.id,branchId:selfSalon.branch.id,name:"Self Service Barber"}),
+    });
+    assert.equal(selfBarber.status,201);
+    const selfHours=await fetch(`${base}/api/me/salons/${selfSalon.salon.id}/branches/${selfSalon.branch.id}/working-hours`,{
+      method:"PUT",
+      headers:{"content-type":"application/json",authorization:`Bearer ${selfOwnerToken}`,"X-TrimTime-Workspace":"owner"},
+      body:JSON.stringify({hours:[{weekday:1,opensAt:"09:00",closesAt:"18:00"}]}),
+    });
+    assert.equal(selfHours.status,200);
+    const activatedSelfSalon=await pool.query("SELECT status FROM salons WHERE id=$1",[selfSalon.salon.id]);
+    assert.equal(activatedSelfSalon.rows[0].status,"active");
+    const poster = await fetch(base + "/api/me/salons/" + selfSalon.salon.id + "/public-token", {
+      method:"POST", headers:{authorization:"Bearer "+selfOwnerToken,"X-TrimTime-Workspace":"owner"}
+    });
+    assert.equal(poster.status,200);
+    const preview = await fetch(base + "/api/public/branch-preview", {
+      method:"POST",headers:{"content-type":"application/json"},
+      body:JSON.stringify({code:(await poster.json()).branchCode})
+    });
+    assert.equal(preview.status,200);
+    assert.deepEqual((await preview.json()).locations.map(row=>row.branchId),[selfSalon.branch.id]);
+    const changeStatus = (token,status) => fetch(base + "/api/admin/salons/" + selfSalon.salon.id + "/status", {
+      method:"PATCH",headers:{authorization:"Bearer "+token,"content-type":"application/json"},
+      body:JSON.stringify({status})
+    });
+    assert.equal((await changeStatus(ownerToken,"restricted")).status,403);
+    for (const status of ["restricted","active"]) {
+      const changed = await changeStatus(applicationAdminToken,status);
+      assert.equal(changed.status,200);
+      assert.equal((await changed.json()).status,status);
+    }
     const recordPayment=()=>fetch(`${base}/api/engine/visits/${paymentVisitId}/payment`,{
       method:"POST",headers:{"content-type":"application/json",authorization:`Bearer ${ownerToken}`},
       body:JSON.stringify({amount:300,method:"cash",salonId:otherSalonId,customerId:"forged"}),
@@ -291,12 +418,19 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     assert.deepEqual(ownerSalons.map((salon)=>salon.id),[salonId]);
     const savePin=await fetch(`${base}/api/me/salons/${salonId}/location`,{
       method:"PATCH",headers:{"content-type":"application/json",authorization:`Bearer ${ownerToken}`},
-      body:JSON.stringify({branchId,latitude:12.94,longitude:77.63}),
+      body:JSON.stringify({
+        branchId,latitude:12.94,longitude:77.63,address:"Branch Road",
+        locality:"Egmore",city:"Chennai",pinCode:"600008"
+      }),
     });
     assert.equal(savePin.status,200);
-    const savedPin=await pool.query("SELECT latitude,longitude FROM salon_branches WHERE id=$1",[branchId]);
+    const savedPin=await pool.query("SELECT latitude,longitude,address,locality,city,pin_code FROM salon_branches WHERE id=$1",[branchId]);
     assert.equal(Number(savedPin.rows[0].latitude),12.94);
     assert.equal(Number(savedPin.rows[0].longitude),77.63);
+    assert.equal(savedPin.rows[0].address,"Branch Road");
+    assert.equal(savedPin.rows[0].locality,"Egmore");
+    assert.equal(savedPin.rows[0].city,"Chennai");
+    assert.equal(savedPin.rows[0].pin_code,"600008");
     const createBranch=await fetch(`${base}/api/me/salons/${salonId}/branches`,{
       method:"POST",headers:{"content-type":"application/json",authorization:`Bearer ${ownerToken}`},
       body:JSON.stringify({name:"Downtown",address:"12 Main Road",latitude:12.94,longitude:77.63}),

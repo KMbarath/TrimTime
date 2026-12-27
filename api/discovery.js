@@ -151,7 +151,12 @@ export function pageDiscoveryLocations(locations, filters) {
         serviceFacets.set(key, facet);
       }
     }
-    const distanceKm = distanceInKilometers(filters.coordinates, location);
+    const storedDistance = Number(location.distanceKm);
+    const hasStoredDistance = location.distanceKm !== null && location.distanceKm !== undefined
+      && location.distanceKm !== "";
+    const distanceKm = filters.coordinates && hasStoredDistance && Number.isFinite(storedDistance) && storedDistance >= 0
+      ? storedDistance
+      : distanceInKilometers(filters.coordinates, location);
     if (filters.query) {
       const searchable = [
         location.name,
