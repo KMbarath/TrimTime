@@ -23,71 +23,74 @@ export function PhotoStrip({location,imageUrl}){
   </div>;
 }
 
-export function PhotoManager({salonId,done}){
+export function PhotoManager({salonId,branchId,done}){
   const path="/api/salons/"+salonId+"/photos";
-  const [config,configure]=useState(null), [items,set]=useState([]), [category,choose]=useState("Other");
-  const [error,report]=useState(""),[progress,show]=useState("");
-  const [previews,preview]=useState([]);
-  const lock=useRef(false);
+  const url=(suffix="",params={})=>path+suffix+"?"+new URLSearchParams({...params,...(branchId?{branchId}:{})});
+  const [config,configure]=useState(null),[items,set]=useState([]),[category,choose]=useState("Other");
+  const [error,report]=useState(""),[progress,show]=useState(""),[pending,stage]=useState([]);
+  const lock=useRef(false),urls=useRef(new Set());
   function load(){
     report("");
-    request(path).then(result=>{configure(result);set(result.items);}).catch(()=>report("Photo management unavailable. Check storage or try again later."));
+    request(url()).then(result=>{configure(result);set(result.items)}).catch(()=>report("Photo management unavailable. Check storage and try again."));
   }
-  useEffect(load,[path]);
+  useEffect(()=>{load();return()=>urls.current.forEach(u=>URL.revokeObjectURL(u))},[path,branchId]);
+  function drop(row){
+    URL.revokeObjectURL(row.src);urls.current.delete(row.src);stage(rows=>rows.filter(r=>r!==row));
+  }
+  function pick(e,replace){
+    const files=Array.from(e.target.files);e.target.value="";
+    if(!files.length)return;
+    if(files.some(f=>!f.size||f.size>config.bytes||!/^image\/(jpeg|png|webp)$/.test(f.type)))return report("Choose JPEG, PNG or WebP up to "+config.bytes/1048576+" MB.");
+    if(!replace&&items.length+pending.filter(r=>!r.replace).length+files.length>config.limit)return report("Maximum "+config.limit+" photos.");
+    report("");
+    if(replace)pending.filter(r=>r.replace===replace).forEach(drop);
+    const batch=files.map(file=>{
+      const src=URL.createObjectURL(file);urls.current.add(src);return {src,file,replace,category};
+    });
+    stage(rows=>[...rows,...batch]);
+  }
   async function run(fn){
     if(lock.current)return;
     lock.current=true;report("");show("Saving…");
-    try{await fn();}
-    catch(e){report(e.message);}
-    finally{lock.current=false;show("");}
+    try{await fn()}catch(e){report(e.message)}finally{lock.current=false;show("")}
   }
-  function upload(event,replace){
-    const files=Array.from(event.target.files);
-    event.target.value="";
-    if(!files.length)return;
+  function save(){
     run(async()=>{
-      if(!replace && files.length+items.length>config.limit)throw Error("Maximum "+config.limit+" photos.");
-      if(files.some(f=>f.size>config.bytes||!/^image\/(jpeg|png|webp)$/.test(f.type)))throw Error("Choose JPEG, PNG or WebP up to "+config.bytes/1048576+" MB each.");
-      const urls=files.map(f=>URL.createObjectURL(f));
-      preview(urls);
-      try{
-        for(const [i,file] of files.entries()){
-          show("Uploading "+(i+1)+" of "+files.length+"…");
-          const params=new URLSearchParams({category});
-          if(replace)params.set("replace",replace);
-          set(await request(path+"?"+params,{method:"POST",headers:{"Content-Type":"application/octet-stream"},body:file}));
-        }
-      }finally{urls.forEach(url=>URL.revokeObjectURL(url));preview([]);}
+      for(const [i,row] of pending.entries()){
+        show("Uploading "+(i+1)+" of "+pending.length+"…");
+        const params={category:row.category};
+        if(row.replace)params.replace=row.replace;
+        set(await request(url("",params),{method:"POST",headers:{"Content-Type":"application/octet-stream"},body:row.file}));
+        drop(row);
+      }
+      done();
     });
   }
-  const picker=(text,id,camera=false)=><label className="button button-quiet">{text}
+  const picker=(text,id,camera=false)=><label className="pick">{text}
     <input type="file" disabled={!config||!!progress} multiple={!id&&!camera} accept="image/jpeg,image/png,image/webp"
-      capture={camera?"environment":undefined} onChange={e=>upload(e,id)}/></label>;
-  return <section className="photo-manager owner-gallery">
-    {!items.length && <div className="cover-slot">{picker(<><b>+</b>Add cover photo<small>Front of salon or interior</small></>)}</div>}
-    <div className="op-title"><h2>Gallery</h2>{picker("Add photos")}</div>
-    {items.length<2 && <div className="gallery-slots">{[0,1].map(i=><React.Fragment key={i}>{picker(<><b>+</b>Upload photo</>)}</React.Fragment>)}</div>}
-    <small>Use clear, real photos. You can change them anytime.</small>
-    {config && <>
-      <label className="field">Category<select value={category} onChange={e=>choose(e.target.value)}>{config.categories.map(c=><option key={c}>{c}</option>)}</select></label>
-      <small>{items.length} / {config.limit} · JPEG, PNG or WebP · {config.bytes/1048576} MB each</small>
-      {picker("Camera",null,true)}
-      {previews.map(src=><img key={src} src={src} alt="Uploading"/>)}
-      {progress && <p role="status">{progress}</p>}
-      {items.map(({id,category},i)=>{
-        const change=position=>run(async()=>set(await request(path+"/"+id,position===null?{method:"DELETE"}:{method:"PATCH",body:JSON.stringify({position})})));
-        return <fieldset disabled={!!progress} key={id}>
-          <legend>{i?"Gallery":"Cover photo"} · {category}</legend>
-          <Cover src={photoUrl(id)}/>
-          <div>{i>0&&<button onClick={()=>change(0)}>Set as cover</button>}
-          {i>0&&<button onClick={()=>change(i-1)}>Earlier</button>}
-          {i<items.length-1&&<button onClick={()=>change(i+1)}>Later</button>}
-          {picker("Replace",id)}
-          <button onClick={()=>window.confirm("Delete this photo?")&&change(null)}>Delete</button></div>
-        </fieldset>;
-      })}
-    </>}
-    {error&&<><p role="alert">{error}</p><button className="button" onClick={load}>Reload photos</button></>}
-    <button className="op-primary" disabled={!!progress} onClick={done}>Done</button>
-  </section>;
+      capture={camera?"environment":undefined} onChange={e=>pick(e,id)}/></label>;
+  const rows=[...items.map(item=>({...item,preview:pending.find(r=>r.replace===item.id)})),...pending.filter(r=>!r.replace).map(preview=>({preview}))];
+  function tile({id,preview},i){
+    const change=position=>run(async()=>set(await request(url("/"+id),position===null?{method:"DELETE"}:{method:"PATCH",body:JSON.stringify({position})})));
+    return <div className="tile" key={id||preview.src}>
+      <Cover src={preview?.src||photoUrl(id)}/>
+      {preview?<button disabled={!!progress} onClick={()=>drop(preview)}>Remove preview</button>:<details><summary>Edit photo</summary>
+      <fieldset disabled={!!progress}>{picker("Replace",id)}
+        {i>0&&<button onClick={()=>change(0)}>Set as cover</button>}
+        {i>1&&<button onClick={()=>change(i-1)}>Earlier</button>}
+        {i<items.length-1&&<button onClick={()=>change(i+1)}>Later</button>}
+        <button onClick={()=>window.confirm("Delete this saved photo?")&&change(null)}>Remove</button>
+      </fieldset></details>}
+    </div>
+  }
+  return <div className="salon-media">
+    <h2>Cover photo</h2>{rows.length?tile(rows[0],0):picker("＋ Add cover photo")}
+    <small>This photo appears on your Explore listing.</small>
+    <div className="line"><strong>Salon gallery</strong><small>{Math.max(rows.length-1,0)} photos</small></div>
+    <div className="gallery">{rows.slice(1).map((r,i)=>tile(r,i+1))}{picker("＋ Add photos")}</div>
+    <div className="line">{picker("Camera",null,true)}<label>Category<select value={category} onChange={e=>choose(e.target.value)}>{config?.categories.map(c=><option key={c}>{c}</option>)}</select></label></div>
+    {progress&&<small role="status">{progress}</small>}
+    {error&&<><p role="alert">{error}</p><button disabled={!!progress} onClick={load}>Reload photos</button></>}
+    <button className="save" disabled={!config||!!progress} onClick={save}>{error&&pending.length?"Retry upload":"Save photos"}</button>
+  </div>
 }

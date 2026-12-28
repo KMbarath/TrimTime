@@ -1,3 +1,4 @@
+import {jsonCapacity} from "./capacity.js";
 import {
   ACTIVE_VISIT_STATUSES,
   APPOINTMENT_SLOT_INTERVAL_MINUTES,
@@ -91,11 +92,13 @@ export function buildJsonAppointmentAvailability(data, options) {
     fail("Service is not available at this branch");
   }
   const effectiveBranchId = branchId || serviceBranches[0] || null;
+  const room=jsonCapacity(data,salonId,effectiveBranchId,excludeAppointmentId);
   const effectiveBranch = branch || (data.branches || data.salonBranches || []).find((item) =>
     item.id === effectiveBranchId && item.salonId === salonId);
   const timeZone = effectiveBranch?.timezone || salon.timezone || "Asia/Kolkata";
+  const booked=excludeAppointmentId&&data.appointments?.find(a=>a.id===excludeAppointmentId&&a.salonId===salonId)?.serviceSnapshot;
   const durationMinutes = services.reduce((total, item) =>
-    total + Number(item.durationMinutes ?? item.duration ?? 30), 0);
+    total + Number(booked?.find?.(s=>s.id===item.id)?.durationMinutes ?? item.durationMinutes ?? item.duration ?? 30), 0);
   const weekday = new Date(`${date}T00:00:00.000Z`).getUTCDay();
   const allSalonHours = (data.salonWorkingHours || data.workingHours || []).filter((period) =>
     (period.salonId || period.salon_id) === salonId);
@@ -145,7 +148,7 @@ export function buildJsonAppointmentAvailability(data, options) {
           startMinute >= period.opensAt && endMinute <= period.closesAt)) continue;
         const start = localDateTimeToInstant(date, startMinute, timeZone);
         const end = start + durationMinutes * 60_000;
-        if (start < now) continue;
+        if (start < now || !room(start,end)) continue;
 
         const appointmentConflict = (data.appointments || []).some((appointment) => {
           if (appointment.id === excludeAppointmentId || appointment.salonId !== salonId || appointment.barberId !== barber.id

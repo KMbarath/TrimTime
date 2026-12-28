@@ -350,6 +350,7 @@ export function buildJsonDiscoveryLocations(data, at = new Date()) {
         && (!branchId || !barber.branchId || barber.branchId === branchId));
       const waitMinutes = estimatedWait(data, salon.id, branchId, at);
       locations.push({
+        photoIds:(data.salonPhotos||[]).filter(x=>x.salonId===salon.id&&(!x.branchId||x.branchId===branchId)).sort((a,b)=>Number(!!b.branchId)-Number(!!a.branchId)).map(x=>x.id),
         id: branchId || salon.id,
         salonId: salon.id,
         branchId,

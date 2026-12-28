@@ -1,0 +1,33 @@
+.owner-shell:has(.business-hours) .main-content{background:white;padding:0 0 calc(70px + env(safe-area-inset-bottom))}
+.business-hours{max-width:540px;margin:auto;padding:8px 16px 12px;color:#15151a;background:white;font-size:15px}
+.business-hours header,.business-hours h2{display:flex;align-items:center;gap:8px}
+.business-hours button{border:0;background:none;color:inherit;cursor:pointer;padding:0;font:inherit}
+.business-hours header button{display:grid;place-items:center;width:40px;height:42px;margin-left:-8px}
+.business-hours h1{font-size:21px;letter-spacing:-.5px;margin:0}
+.business-hours p{font-size:14px;color:#606069;margin:4px 0 12px}
+.business-hours fieldset{min-width:0;padding:0;margin:0;border:0}
+.business-hours h2{font-size:16px;margin:0;font-weight:700;letter-spacing:-.2px}
+.hours-common{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));padding:12px;gap:9px;background:#f0e8ff;border-radius:18px;margin-bottom:14px}
+.hours-common h2,.hours-common button{grid-column:1/-1}
+.hours-common label,.hours-label{font-size:13px;color:#605f67}
+.business-hours input[type=time]{display:block;width:100%;min-width:0;border-radius:24px;border:1px solid #dbdbe0;padding:0 8px;height:35px;font:inherit;font-size:14px;color:#17171b;background:white}
+.hours-common input[type=time]{margin-top:3px;background:transparent;border-color:#cec3df;font-size:16px;height:39px}
+.business-hours input[type=time]:disabled{opacity:.5}
+.business-hours input::-webkit-calendar-picker-indicator{margin:0;padding:0;cursor:pointer}
+.hours-common button{background:#101013;color:white;border-radius:24px;min-height:38px;font-weight:600;font-size:14px}
+.hours-line{display:grid;grid-template-columns:45px repeat(2,minmax(0,1fr)) 36px;align-items:center;gap:6px}
+.hours-label{margin:9px 0 1px}
+.hours-label span:last-child{text-align:right}
+.hours-day{border-bottom:1px solid #e7e6eb}
+.hours-day .hours-line{min-height:clamp(46px,6.5dvh,65px)}
+.hours-day button,.hours-toggle{height:44px}
+.hours-day .hours-name{text-align:left;font-weight:700}
+.hours-name sup{color:#7226d8;font-size:11px;margin-left:1px}
+.hours-name:disabled sup{visibility:hidden}
+.hours-toggle{display:flex;align-items:center;justify-content:flex-end}
+.hours-toggle input{appearance:none;border-radius:50%;width:21px;height:21px;border:1.5px solid #c6c5ca;background:white;cursor:pointer;margin:0;display:grid;place-items:center}
+.hours-toggle input:checked{background:#19191c;border-color:#19191c}
+.hours-toggle input:checked:after{content:"";border:solid white;border-width:0 2px 2px 0;width:5px;height:10px;transform:translateY(-1px) rotate(45deg)}
+.business-hours button[type=submit]{position:sticky;bottom:calc(80px + env(safe-area-inset-bottom));box-shadow:0 0 0 5px white;margin-top:15px;border-radius:13px;width:100%;min-height:48px;background:#ffda29;color:#141637;font-size:16px;font-weight:750}
+.business-hours [role=alert]{color:#a32834;font-size:14px;margin-top:10px}
+@media(max-width:375px){.business-hours{padding-inline:10px}.hours-line{grid-template-columns:42px repeat(2,minmax(0,1fr)) 32px;gap:3px}.hours-line input[type=time]{font-size:13px;padding-inline:3px}}

@@ -1,0 +1,136 @@
+import React,{useEffect,useState} from "react";
+import {request,API_BASE_URL} from "../api.js";
+import "./live-flow.css";
+
+const token=n=>n?"T-"+String(n).padStart(3,"0"):"Pending";
+export const clock=value=>value?new Date(value).toLocaleTimeString("en-US",{hour:"numeric",minute:"2-digit",timeZone:"Asia/Kolkata"}):"—";
+const eta=(data,n)=>n==null?"Pending":clock(data.at+n*60000);
+const wait=n=>n==null?"Pending":n+" min";
+function useQueue(salon,branch,ids=[],barber=""){
+  const [state,set]=useState({}),[version,reload]=useState(0);
+  const path=salon&&branch&&"/api/engine/salons/"+salon+"/live?"+new URLSearchParams({branchId:branch,services:ids.join(","),barber:barber||""});
+  useEffect(()=>{
+    if(!path)return;
+    let timer,stop=false,delay=8000,seq=0;
+    async function poll(){
+      clearTimeout(timer);
+      const key=++seq;
+      if(document.hidden)return;
+      try{
+        if(!navigator.onLine)throw Error();
+        const data=await request(path);
+        if(stop||key!==seq)return;
+        set({data,path});delay=8000;
+      }catch{
+        if(stop||key!==seq)return;
+        set(old=>({...old,failed:true}));delay=Math.min(60000,delay*2);
+      }
+      timer=setTimeout(poll,delay);
+    }
+    poll();
+    const events=["online","offline","focus","visibilitychange"];
+    events.forEach(e=>window.addEventListener(e,poll));
+    return()=>{stop=true;clearTimeout(timer);events.forEach(e=>window.removeEventListener(e,poll))};
+  },[path,version]);
+  return [state.path===path?state.data:null,!path||state.failed,()=>reload(v=>v+1)];
+}
+function Facts({rows}){return <div className="lf-facts">{rows.map(([k,v])=><div key={k}>{k}<b>{v}</b></div>)}</div>}
+export function Preview({salon,branch,ids,barber,customer=false,book,back}){
+  const [data,failed,reload]=useQueue(salon,branch,ids,barber);
+  if(!data)return <small>{failed?"Live estimate unavailable":"Checking queue…"}</small>;
+  if(!customer)return <div className="lf-preview"><strong>🎟 Next available token · Preview<br/><b>{token(data.preview)}</b></strong>
+    <small>Assigned automatically when saved</small>
+    {ids.length>0&&<small>{failed?"Last estimate": "Estimated wait"} · {wait(data.minutes)} · Start {eta(data,data.minutes)}</small>}</div>;
+  return <section className="lf">
+    <header><button type="button" aria-label="Back" onClick={back}>‹</button><h2>Live queue</h2><button type="button" aria-label="Refresh queue" onClick={reload}>↻</button></header>
+    <div><b>{data.name} · {data.branch}</b><small>{data.address&&data.address+" · "}{data.open?"Open now":"Closed"}</small></div>
+    <section className="lf-hero">Estimated waiting time<strong>{data.minutes==null?"Unavailable":"~"+wait(data.minutes)}</strong>
+      <div>{data.waiting.length} waiting · {data.serving.length} in service</div></section>
+    <b>Now serving · {failed?"Offline — last update":"Live"}</b>
+    <div className="lf-grid">{data.serving.map((r,i)=><b key={i}>{token(r.token)}<small>In service</small></b>)}{!data.serving.length&&"No active services"}</div>
+    <b>Upcoming tokens</b>
+    {data.waiting.slice(0,3).map((r,i)=><div className="lf-row" key={i}><b>{token(r.token)}</b><span>{i?"Waiting":"Up next"}<small>Est. {eta(data,r.minutes)}</small></span>{wait(r.minutes)}</div>)}
+    <button type="button" className="lf-yellow" onClick={e=>e.currentTarget.closest(".booking-card").querySelector("form").scrollIntoView({block:"start"})}>Join live queue ↓</button>
+    <button type="button" className="lf-light" onClick={book}>Book an appointment instead</button>
+    <small>Continue below to confirm. Estimates change as services progress.</small>
+  </section>
+}
+export function Ticket({visit,branch,salon,services,back}){
+  const [data,failed]=useQueue(visit.salonId,visit.branchId);
+  const [message,set]=useState("");
+  const n=data?.waiting.find(x=>x.token===visit.tokenNumber)?.minutes;
+  const number=token(visit.tokenNumber);
+  async function share(){
+    let text="Could not share this token. Please retry.";
+    try{
+    const result=await request("/api/engine/visits/"+visit.id+"/share",{method:"POST",body:"{}"});
+    text=[salon.name,branch?.name,number,"Joined "+clock(visit.createdAt),"Estimated start "+eta(data,n)].filter(Boolean).join(" · ")+"\n"+location.origin+"/#/track-token/"+result.token;
+    if(navigator.share)await navigator.share({text});else{await navigator.clipboard.writeText(text);set("Token copied.")}}
+    catch(e){if(e.name!=="AbortError")set(text)}
+  }
+  return <section className="lf lf-ticket"><strong>✓</strong><h1>Token generated!</h1><small>Customer added to the live queue.</small>
+    <section className="lf-panel"><b>TrimTime</b><small>{salon.name} · {branch?.name}</small><hr/>YOUR TOKEN NUMBER
+    <strong>{number}</strong><h2>{visit.customer||visit.customerName}</h2>{services.map(s=>s.name).join(", ")}
+    <div className="lf-grid"><div>Joined at<br/><b>{clock(visit.createdAt)}</b></div><div>Estimated start<br/><b>{eta(data,n)}</b></div></div>
+    <mark>{failed?"Offline · ":""}Estimated wait · {wait(n)}</mark></section>
+    <div className="lf-grid"><button onClick={share}>↗ Share token</button><button onClick={()=>window.print()}>▣ Print token</button></div>
+    {message&&<small>{message}</small>}<button className="lf-purple" onClick={back}>Back to live queue</button></section>
+}
+export function MyToken({visit,salon,services,close,travel,arrive,cancel,scan,busy,error,reschedule}){
+  const [data,failed,reload]=useQueue(visit.salonId,visit.branchId);
+  useEffect(()=>{reload()},[visit.status]);
+  const [leaving,confirmLeave]=useState(false);
+  const mine=data?.mine?.id===visit.id?data.mine:null;
+  const items=mine?.items?.filter(Boolean)||visit.serviceSnapshot||services.filter(s=>visit.serviceIds?.includes(s.id));
+  const status=mine?.status||visit.status;
+  const dest=data?.latitude!=null&&data?.longitude!=null?data.latitude+","+data.longitude:data?.address||salon?.address;
+  return <section className="lf lf-token">
+    <header><button onClick={close} aria-label="Close">‹</button><h2>My live token</h2></header>
+    <section className="lf-hero"><small>YOUR TOKEN NUMBER</small><strong>{token(visit.tokenNumber)}</strong>
+    <b>{visit.customer||visit.customerName}</b><p><mark>{mine?.delayed?"Delayed":mine?.called&&["checked_in","waiting"].includes(status)?"Called":label(status)}</mark></p>
+    <hr/>{data?.name||salon?.name} · {data?.branch}
+    <small>{items.map(s=>s.name).join(", ")} · {items.reduce((n,s)=>n+Number(s.durationMinutes??s.duration??0),0)} min · ₹{items.reduce((n,s)=>n+Number(s.priceInr??s.price),0)}</small></section>
+    <div className="lf-grid"><b><strong>{mine?.ahead??"—"}</strong>People ahead</b><b><strong>{wait(mine?.minutes)}</strong>Estimated wait</b></div>
+    <b>My queue progress · {failed?"Disconnected":mine?"Live":"Updating"}</b>
+    <progress max={Math.max(1,data?.waiting.length||1)} value={mine?Math.max(1,data.waiting.length-mine.ahead):0}/>
+    <Facts rows={[["Token generated",clock(visit.createdAt)],["Estimated start",eta(data,mine?.minutes)],["Now serving",data?.serving.map(s=>token(s.token)).join(", ")||"—"]]}/>
+    <small role="status">{mine?.minutes!=null&&mine.minutes<=10?"Your turn is close. Please be ready.":"Keep this page open for queue updates."}</small>
+    {error&&<p role="alert">{error}</p>}
+    {status==="requested"&&<button className="lf-yellow" disabled={busy} onClick={travel}>➤ I'm on my way</button>}
+    {["requested","on_the_way"].includes(status)&&<><button disabled={busy} className="lf-purple" onClick={arrive}>I've arrived</button><button onClick={scan}>Scan salon QR</button></>}
+    {dest&&<a className="lf-light" href={"https://www.google.com/maps/dir/?api=1&destination="+encodeURIComponent(dest)} target="_blank" rel="noreferrer">Get directions</a>}
+    {reschedule&&<button onClick={reschedule}>Reschedule appointment</button>}
+    {!["serving","paused"].includes(status)&&(leaving?<div role="group" aria-label="Confirm cancellation">
+      <p>Leave the queue and cancel this visit?</p>
+      <div className="lf-grid"><button onClick={()=>confirmLeave(false)}>Stay in queue</button>
+      <button className="lf-red" disabled={busy} onClick={cancel}>Confirm leaving</button></div></div>
+      :<button className="lf-red" disabled={busy} onClick={()=>confirmLeave(true)}>Leave queue</button>)}
+  </section>
+}
+
+function label(status){
+  return ({requested:"Waiting in queue",on_the_way:"On the way",checked_in:"Arrived",assigned:"Ready",serving:"In service"})[status]||status.replaceAll("_"," ");
+}
+export function SharedToken(){
+  const [data,set]=useState(null),[error,fail]=useState("");
+  useEffect(()=>{
+    const token=location.hash.split("/").pop();
+    let timer,stopped=false,delay=10000;
+    async function refresh(){
+      if(stopped||document.hidden)return;
+      try{
+        const response=await fetch(API_BASE_URL+"/api/public/visit-token",{method:"POST",credentials:"omit",headers:{"Content-Type":"application/json"},body:JSON.stringify({token})});
+        if([403,404].includes(response.status)){set(null);fail("Token unavailable or link expired.");return}
+        if(!response.ok)throw Error();
+        set(await response.json());fail("");delay=10000;
+      }catch{fail("Disconnected · retrying");delay=Math.min(delay*2,60000)}
+      if(!stopped)timer=setTimeout(refresh,delay);
+    }
+    function resume(){clearTimeout(timer);refresh()}
+    refresh();document.addEventListener("visibilitychange",resume);
+    return ()=>{stopped=true;clearTimeout(timer);document.removeEventListener("visibilitychange",resume)};
+  },[]);
+  return <main className="lf lf-token"><h2>TrimTime · Live token</h2>{error&&<p role="alert">{error}</p>}
+    {data?<section className="lf-hero"><strong>{token(data.token)}</strong>{label(data.status)}
+      {data.minutes!=null&&<p>Estimated start {eta(data,data.minutes)} · {wait(data.minutes)}</p>}</section>:!error&&"Checking token…"}</main>
+}

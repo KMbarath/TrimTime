@@ -1,3 +1,8 @@
+import {Preview,Ticket,MyToken,clock as queueClock} from "./LiveQueue.jsx";
+import "./live-owner.css";
+import {ServiceCard,ServiceEditor} from "./ServiceEditor.jsx";
+import {Setup,NewBarber,BranchList,BranchForm} from "./OwnerSetup.jsx";
+import BusinessHours from "./BusinessHours.jsx";
 import SmartServices from "./SmartServices.jsx";
 import { PhotoManager, photoUrl, Cover } from "./Photos.jsx";
 import SalonWizard from "./SalonWizard.jsx";
@@ -234,6 +239,9 @@ function CustomerVisitTracker({
     { title: "Completed", detail: completedAt ? formatDate(completedAt, { timeZone }) : "Waiting for salon confirmation", complete: isComplete, current: isComplete }
   ];
 
+  if(!isTerminal)return <dialog ref={dialogRef} className="customer-tracker-overlay" onCancel={e=>{e.preventDefault();onClose()}}>
+    <MyToken visit={visit} salon={salon} services={services} close={onClose} travel={onTheWay} arrive={onCheckIn} cancel={onCancel} scan={onScanQr} busy={busy} error={error||syncError} reschedule={onReschedule}/>
+  </dialog>;
   return (
     <dialog ref={dialogRef} className="customer-tracker-overlay" aria-label="Live visit tracker"
       onCancel={(event) => { event.preventDefault(); onClose(); }}>
@@ -1144,7 +1152,7 @@ function CustomerWorkspace({
             serviceId,
             serviceIds: selectedServiceIds,
             preferredBarberId: barberId || null,
-            channel: bookingChannel
+            remote:bookingChannel==="walk_in",channel: bookingChannel
           })
         });
         setSuccess("You're in the queue. Your visit status will update here.");
@@ -1153,7 +1161,7 @@ function CustomerWorkspace({
       setStartAt("");
       if (mode === "appointment") {
         setPage("bookings");
-      } else if (bookingChannel === "qr" && createdVisit?.id) {
+      } else if (createdVisit?.id) {
         setPage("bookings");
         openTracker(createdVisit.id);
       }
@@ -1895,19 +1903,20 @@ function CustomerWorkspace({
     if (!user.phone && user.email) return <SignIn onMobileVerified={onMobileVerified} />;
     return (
       <section className="workspace customer-booking">
-        <div className="page-intro compact-intro">
+        {(mode!=="walk_in"||!salonId)&&<div className="page-intro compact-intro">
           <button type="button" className="booking-back-button" aria-label="Back to explore" onClick={() => setPage("explore")}>
             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M19 12H5M12 19l-7-7 7-7" />
             </svg>
           </button>
           <div><h1>Plan your visit</h1><p>{selectedSalon ? `${selectedSalon.name}${selectedSalonLocation ? ` · ${selectedSalonLocation}` : ""}` : "Choose a salon to see real availability."}</p></div>
-        </div>
+        </div>}
         <Card className="booking-card">
-          <div className="booking-mode-switch" role="tablist" aria-label="Visit type">
+          {(mode!=="walk_in"||!salonId)&&<div className="booking-mode-switch" role="tablist" aria-label="Visit type">
             <button type="button" role="tab" aria-selected={mode === "appointment"} className={mode === "appointment" ? "selected" : ""} onClick={() => setMode("appointment")}>Appointment</button>
             <button type="button" role="tab" aria-selected={mode === "walk_in"} className={mode === "walk_in" ? "selected" : ""} onClick={() => setMode("walk_in")}>Join live queue</button>
-          </div>
+          </div>}
+          {mode==="walk_in"&&salonId&&<Preview customer back={()=>setPage("explore")} salon={salonId} branch={branchId||selectedSalon?.branchId} ids={selectedServiceIds} barber={barberId} book={()=>setMode("appointment")}/>}
           <form className="stack-form" onSubmit={submitBooking}>
             {!salonId && <SalonSelect salons={salons} value={salonId} onChange={(event) => {
               const nextSalonId = event.target.value;
@@ -3089,6 +3098,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     if (page !== "owner-reports") {setPaymentVisitId("");setOwnerReportTab("overview");setOwnerSubscriptionPlans([]);setOwnerSubscriptionData({subscription:null,transactions:[]});setOwnerPaymentRecords([]);}
   }, [page]);
   const [settingsEditor, editSettings] = useState("");
+
   useEffect(() => { editSettings(""); }, [page,salonId]);
   const [ownerReportTab, setOwnerReportTab] = useState("overview");
   const [financeRange,setFinanceRange] = useState("Today");
@@ -3125,16 +3135,19 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
   const [branchesLoading, setBranchesLoading] = useState(false);
   const [selectedBranchId, setSelectedBranchId] = useState("");
   const [branchHoursDraft, setBranchHoursDraft] = useState([]);
+  const [hoursBranch,setHoursBranch]=useState("");
   const [branchHoursLoading, setBranchHoursLoading] = useState(false);
   const [scheduleBarberId, setScheduleBarberId] = useState("");
   const [scheduleRows, setScheduleRows] = useState([]);
   const [scheduleLoading, setScheduleLoading] = useState(false);
   const [scheduleError, setScheduleError] = useState("");
   const [catalogSearch, setCatalogSearch] = useState("");
-  const [inactiveTab, setInactiveTab] = useState(false);
+  const [inactiveTab, setInactiveTab] = useState(null);
+  const [serviceDraft,setServiceDraft]=useState(null);
   const [ownerServiceSheetOpen, setOwnerServiceSheetOpen] = useState(false);
   const [editingServiceId, setEditingServiceId] = useState("");
   const [ownerCategorySheetOpen, setOwnerCategorySheetOpen] = useState(false);
+  const [queueStatus,statusFilter]=useState("all");
   const [ownerQueueTab, setOwnerQueueTab] = useState("waiting");
   const [ownerQueueSearch, setOwnerQueueSearch] = useState("");
   const [ownerQueueFilterOpen, setOwnerQueueFilterOpen] = useState(false);
@@ -3154,9 +3167,11 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
   const [ownerAvailabilityError, setOwnerAvailabilityError] = useState("");
   const [ownerIntakeCustomer, setOwnerIntakeCustomer] = useState("");
   const [walkInServices, setWalkInServices] = useState([]);
+  const [ticket,setTicket]=useState(null);
+  useEffect(()=>setTicket(null),[page,selectedBranchId]);
   const [walkInMobile, setWalkInMobile] = useState("");
   const walkInContacts = useRef(new Map());
-  const visitReference = visit => String(visit.publicReference || visit.reference || visit.id).slice(0, 8).toUpperCase();
+  const visitReference = visit => visit.tokenNumber?"T-"+String(visit.tokenNumber).padStart(3,"0"):String(visit.publicReference || visit.reference || visit.id).slice(0, 8).toUpperCase();
   const [ownerIntakeBarberId, setOwnerIntakeBarberId] = useState("");
   const queueBusyRef = useRef(false);
   const queueScopeRef = useRef("");
@@ -3173,6 +3188,8 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     || branches.find((item) => item.id === salon?.branchId)
     || null;
   const activeBranch=salon?.branchId||selectedBranch?.id;
+  const [sharedPhotos,setSharedPhotos]=useState(false);
+  useEffect(()=>setSharedPhotos(false),[page,salonId,activeBranch]);
   const branchResource=item=>salon?.branchId ? item.branchId===salon.branchId : !item.branchId||item.branchId===activeBranch;
   const services = data.services.filter((item) =>
     item.salonId === salonId && item.active !== false && branchResource(item));
@@ -3563,13 +3580,15 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
   useEffect(() => {
     if (!["owner-salons", "owner-setup"].includes(page) || !salonId || !selectedBranch) {
       setBranchHoursDraft([]);
+      setHoursBranch("");
       return undefined;
     }
     let active = true;
     setBranchHoursDraft([]);
+    setHoursBranch("");
     setBranchHoursLoading(true);
     request(`/api/me/salons/${salonId}/branches/${selectedBranch.id}/working-hours`)
-      .then((result) => { if (active) setBranchHoursDraft(Array.isArray(result) ? result : []); })
+      .then((result) => { if (active && Array.isArray(result)) { setBranchHoursDraft(result);setHoursBranch(selectedBranch.id); } })
       .catch((requestError) => { if (active) setError(requestError.message); })
       .finally(() => { if (active) setBranchHoursLoading(false); });
     return () => { active = false; };
@@ -3743,7 +3762,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
 
   const dashboardBranch = selectedBranch?.salonId === salonId ? selectedBranch : null;
   const dashboardBranchId = dashboardBranch?.id || salon?.branchId;
-  const queueBranchId = salon?.branchId || (branches.length > 1 ? dashboardBranchId : null);
+  const queueBranchId = salon?.branchId || (branches.length > 1 || page==="owner-queue" ? dashboardBranchId : null);
   async function loadQueue() {
     if (!salonId || queueBusyRef.current === queueScopeRef.current) return;
     const requestScope = `${salonId}:${queueBranchId || ""}`;
@@ -3751,12 +3770,11 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     queueController.current=controller;
     queueBusyRef.current = requestScope;
     setQueueBusy(true);
-    setQueueError("");
     try {
       const branch = queueBranchId ? `?branchId=${encodeURIComponent(queueBranchId)}` : "";
-      const result = await request(`/api/engine/salons/${salonId}/queue${branch}`,{signal:controller.signal});
+      const result = await request(`/api/engine/salons/${salonId}/queue${branch}${page==="owner-queue"?(branch?"&":"?")+"today=1":""}`,{signal:controller.signal});
       if (!controller.signal.aborted && queueScopeRef.current === requestScope) {
-        setQueue(result);
+        setQueueError("");setQueue(result);
         setQueueUpdated(new Date());
       }
     } catch (requestError) {
@@ -3778,11 +3796,18 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     if(page==="owner-queue") notificationTarget.current=null;
     queueScopeRef.current = `${salonId}:${queueBranchId || ""}`;
     setQueue([]);
-    void loadQueue();
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void loadQueue();
-    }, 15000);
-    return () => {window.clearInterval(timer);queueController.current?.abort();queueBusyRef.current=false;};
+    let timer,stopped=false,delay=5000;
+    async function tick(){
+      clearTimeout(timer);
+      if(stopped||document.hidden)return;
+      if(!navigator.onLine)setQueueError("Offline · showing last update");
+      else await loadQueue();
+      if(!stopped){clearTimeout(timer);timer=setTimeout(tick,delay);delay=navigator.onLine?5000:Math.min(60000,delay*2)}
+    }
+    tick();
+    document.addEventListener("visibilitychange",tick);
+    window.addEventListener("online",tick);window.addEventListener("offline",tick);
+    return ()=>{stopped=true;clearTimeout(timer);document.removeEventListener("visibilitychange",tick);window.removeEventListener("online",tick);window.removeEventListener("offline",tick);queueController.current?.abort();queueBusyRef.current=false;};
   }, [page, salonId, queueBranchId,dashboardBranchId]);
 
   useEffect(() => {
@@ -3917,34 +3942,35 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
       }
     }
 
-    async function searchSalonAddress() {
-      const query = salonAddressSearch.trim();
-      if (!query) return;
-      if (!geoapifyKey) {
-        setSalonAddressStatus("Address search is not configured. Enter the address or adjust the map pin.");
-        return;
-      }
-      setBusy(true);
-      setSalonAddressStatus("Searching address…");
-      try {
-        const place = await forwardGeocode(query, geoapifyKey);
-        if (!place) throw new Error("Address search unavailable.");
-        setSalonPin({ latitude: place.latitude, longitude: place.longitude });
-        setSalonPinAccuracy(null);
-        setSalonMapAddress({
-          address: place.address || place.formatted || query,
-          locality: place.locality || "",
-          city: place.city || "",
-          pinCode: place.pinCode || "",
-        });
-        setSalonAddressStatus("Address found. Adjust the pin and confirm the location.");
-      } catch (searchError) {
-        setSalonAddressStatus(searchError instanceof Error
-          ? `${searchError.message} Enter the address manually or adjust the pin.`
-          : "Address search unavailable. Enter the address manually or adjust the pin.");
-      } finally {
-        setBusy(false);
-      }
+  }
+
+  async function searchSalonAddress() {
+    const query = salonAddressSearch.trim();
+    if (!query) return;
+    if (!geoapifyKey) {
+      setSalonAddressStatus("Address search is not configured. Enter the address or adjust the map pin.");
+      return;
+    }
+    setBusy(true);
+    setSalonAddressStatus("Searching address…");
+    try {
+      const place = await forwardGeocode(query, geoapifyKey);
+      if (!place) throw new Error("Address search unavailable.");
+      setSalonPin({ latitude: place.latitude, longitude: place.longitude });
+      setSalonPinAccuracy(null);
+      setSalonMapAddress({
+        address: place.address || place.formatted || query,
+        locality: place.locality || "",
+        city: place.city || "",
+        pinCode: place.pinCode || "",
+      });
+      setSalonAddressStatus("Address found. Adjust the pin and confirm the location.");
+    } catch (searchError) {
+      setSalonAddressStatus(searchError instanceof Error
+        ? `${searchError.message} Enter the address manually or adjust the pin.`
+        : "Address search unavailable. Enter the address manually or adjust the pin.");
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -3972,26 +3998,16 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     }
   }
 
-  async function createBranch(event) {
-    event.preventDefault();
-    const formElement = event.currentTarget;
-    const form = new FormData(formElement);
-    await runAction(async () => {
-      const created = await request(`/api/me/salons/${salonId}/branches`, {
-        method: "POST",
-        body: JSON.stringify({
-          name: form.get("branchName"),
-          address: form.get("branchAddress"),
-          locality: form.get("branchLocality"),
-          city: form.get("branchCity"),
-          pinCode: form.get("branchPinCode"),
-          timezone: form.get("branchTimezone"),
-        })
-      });
-      setBranches((current) => [...current.filter((branch) => branch.id !== created.id), created]);
-      setSelectedBranchId(created.id);
-      formElement.reset();
-    }, "Branch created. Add its opening hours and map pin before publishing.");
+  function startBranch(){
+    salonAddressRequest.current?.abort();setSalonPin(null);setSalonMapAddress({address:"",city:"",locality:"",pinCode:""});
+    setSalonAddressSearch("");setSalonAddressStatus("");setError("");editSettings("new");
+  }
+  async function createBranch(body){
+    if(!salonPin)return setError("Confirm the branch location on the map.");
+    if(await runAction(async()=>{
+      const created=await request("/api/me/salons/"+salonId+"/branches",{method:"POST",body:JSON.stringify({...body,...salonMapAddress,latitude:salonPin.latitude,longitude:salonPin.longitude,timezone:salon.timezone||"Asia/Kolkata"})});
+      setBranches(rows=>[...rows.filter(b=>b.id!==created.id),created]);setSelectedBranchId(created.id);
+    },"Branch created.")){editSettings("");setPage("owner-branches")}
   }
 
   async function updateBranch(event) {
@@ -4013,29 +4029,15 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     }, "Branch details saved.");
   }
 
-  async function saveBranchHours(event) {
-    event.preventDefault();
-    if (!salon || !selectedBranch) return;
-    if (branchHoursDraft.some(period => !period.opensAt || !period.closesAt || period.opensAt >= period.closesAt)) {
-      setError("Closing time must be after opening time.");
-      return;
-    }
+  async function saveBranchHours(hours) {
+    if (busy || !salon || !selectedBranch || hoursBranch!==selectedBranch.id) return;
     if (!window.confirm("Save these weekly hours? Existing appointments will remain booked.")) return;
     await runAction(async () => {
       const saved = await request(`/api/me/salons/${salon.id}/branches/${selectedBranch.id}/working-hours`, {
-        method: "PUT",
-        body: JSON.stringify({ hours: branchHoursDraft })
+        method: "PUT", body: JSON.stringify({ hours })
       });
       setBranchHoursDraft(saved);
-    }, "Branch opening hours saved.");
-  }
-
-  function addBranchHour() {
-    setBranchHoursDraft((current) => [...current, {
-      weekday: 1,
-      opensAt: "09:00",
-      closesAt: "18:00"
-    }]);
+    }, "Business hours saved.");
   }
 
   async function createCategory(event) {
@@ -4062,40 +4064,11 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     }, "Service category updated.");
   }
 
-  async function updateService(service,event) {
-    event.preventDefault();
-    const form=new FormData(event.currentTarget);
+  async function createBarber(body) {
+    if(busy)return;
     const saved=await runAction(async()=>{
-      const active=form.has("active");
-      await request(`/api/services/${service.id}`,{
-        method:"PATCH",
-        body:JSON.stringify({
-          name:String(form.get("name")).trim(),
-          duration:Number(form.get("duration")) === Number(service.duration ?? service.durationMinutes) ? undefined : Number(form.get("duration")),
-          price:Number(form.get("price")),
-          categoryId:String(form.get("categoryId")||"")||null,
-          active,
-        }),
-      });
-    },`${service.name} updated.`);
-    if (saved) {
-      setOwnerServiceSheetOpen(false);
-      setInactiveTab(!form.has("active"));setServiceToast("Service saved.");
-    }
-  }
-
-  async function createBarber(event) {
-    event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    const name = form.get("name").trim();
-    if (!name || busy) return;
-    if (barbers.some(b=>b.name.trim().toLowerCase()===name.toLowerCase())) return setError("This barber is already listed.");
-    const serviceIds = form.getAll("skill");
-    const saved = await runAction(async () => {
-      await request("/api/barbers", {method:"POST",body:JSON.stringify({
-        salonId, branchId:activeBranch || services.find(item=>serviceIds.includes(item.id) && item.branchId)?.branchId || null,
-        name,serviceIds
-      })});
+      await request("/api/barbers",{method:"POST",body:JSON.stringify({...body,salonId})});
+      setSelectedBranchId(body.branchId);
     }, "Barber added to the team. Login access requires authorized account linking.");
     if (saved) {setTeamPage("list");setTeamFilter("All");}
   }
@@ -4136,6 +4109,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
           })
         });
         if (!visit?.id) throw new Error("Check the queue before trying again. No token was returned.");
+        setTicket({visit,services:selected});clearWalkIn();
         if (phone) walkInContacts.current.set(visit.id, phone);
         setOwnerQueueTab("waiting");
         setOwnerQueueSearch("");
@@ -4143,7 +4117,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
         setQueueBarber("all");
         setOwnerQueueFilterOpen(false);
         setVisitMode(null);
-        return "Walk-in added · Token " + visitReference(visit);
+        return true;
       }, "");
     } finally {
       manualPending.current = false;
@@ -4350,7 +4324,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     .filter(item => !queueBranchId || item.branchId === queueBranchId)
     .filter((visit) => ["serving", "paused"].includes(visit.status) && !liveQueueIds.has(visit.id))
     .sort((left, right) => new Date(left.createdAt) - new Date(right.createdAt));
-  const operationalVisits = [...inServiceVisits, ...queue];
+  const operationalVisits = page==="owner-queue"?queue:[...inServiceVisits, ...queue];
   const ownerBranchQrUrl = ownerPublicBranchCode
     ? `${window.location.origin}/#/qr?code=${encodeURIComponent(ownerPublicBranchCode)}`
     : "";
@@ -4463,9 +4437,10 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
       case "service":
         setOwnerCategorySheetOpen(false);setEditingServiceId("");setServiceToast("");setOwnerServiceSheetOpen(true);break;
       case "hours": editSettings("hours");break;
-      case "branch": editSettings("profile");break;
+      case "branch": startBranch();break;
+      case "chair": editSettings("chairs");break;
       case "barber": setTeamPage("add");setTimeAway("");break;
-      case "walk": setVisitMode("walk_in");break;
+      case "walk": setTicket(null);setVisitMode("walk_in");break;
       case "appointment":
         setOwnerAppointmentDate(dateAtTimezone(salon?.timezone||"Asia/Kolkata"));
         setOwnerAppointmentCustomer("");setOwnerAppointmentServiceId("");setOwnerAppointmentBarberId("");
@@ -4504,16 +4479,11 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
       })}
     </section>;
   }
-  if(page==="owner-branches")return <section className="owner-page tail-page">
-    <OwnerHeading title="Your branches" subtitle="Switch or manage a branch" back={()=>setPage("owner-home")}/>
-    <Feedback error={error}/>
-    {branches.map(b=><button className="op-row" aria-pressed={b.id===activeBranch} key={b.id} onClick={()=>{
+  if(page==="owner-branches"&&settingsEditor!=="new")return <BranchList branches={branches} data={data} back={()=>setPage("owner-home")}
+    add={salon?.membershipRole==="owner"&&!salon.branchId?startBranch:null} choose={(b,manage)=>{
       setSelectedBranchId(b.id);setQueue([]);setOwnerSnapshot(null);setSelectedVisitId("");setSelectedAppointmentId("");
-      setScheduleBarberId("");setOwnerAppointmentSlot(null);setVisitMode(null);setPage("owner-home");void refresh();
-    }}><span>{b.name}<small>{b.id===activeBranch?"Current branch":b.address||b.city||"Switch branch"}</small></span><b>{b.id===activeBranch?"✓":"›"}</b></button>)}
-    <small>Your dashboard, queue, staff and appointments follow the selected branch.</small>
-    <button className="op-secondary" style={{marginTop:"auto"}} onClick={()=>setPage("owner-salons")}>Manage branches</button>
-  </section>;
+      setScheduleBarberId("");setOwnerAppointmentSlot(null);setVisitMode(null);setPage(manage?"owner-salons":"owner-home");void refresh();
+    }}/>;
   if(page==="owner-help")return <OwnerHelp key={salonId} salon={salon} back={()=>setPage("owner-more")}/>;
   if (page === "owner-account") {
     return <AccountWorkspace user={user} data={data} refresh={refresh} setPage={setPage} onSignOut={signOut}
@@ -4707,12 +4677,13 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
 
   if (page === "owner-photos") {
     const done = () => setPage("owner-salons");
-    return <section className="owner-page">
-      <OwnerHeading title="Salon photos" subtitle="Show customers your shop" back={done}/>
-      {salon?.membershipRole === "owner" ? <PhotoManager key={salonId} salonId={salonId} done={done}/> : <p>Salon owner access required.</p>}
-    </section>;
+    return <Setup title="Salon photos" back={done}>
+      <p>Show customers what your salon looks like.</p>
+      {activeBranch&&salon?.membershipRole==="owner"&&!salon.branchId&&<select aria-label="Photo collection" value={sharedPhotos?"shared":"branch"} onChange={e=>setSharedPhotos(e.target.value==="shared")}><option value="branch">{selectedBranch?.name}</option><option value="shared">Shared salon photos</option></select>}
+      {salon?.membershipRole === "owner" ? <PhotoManager key={sharedPhotos?"shared":activeBranch} branchId={sharedPhotos&&!salon.branchId?null:activeBranch} salonId={salonId} done={done}/> : <p>Salon owner access required.</p>}
+    </Setup>;
   }
-  if (page === "owner-salons") {
+  if (page === "owner-salons" || page==="owner-branches") {
     const locationRecord = salon ? [{
       id: selectedBranch?.id || salon.id,
       salonId: salon.id,
@@ -4724,6 +4695,32 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     }] : [];
     const canManageBranches = salon?.membershipRole === "owner";
     const canCreateBranch = canManageBranches && !salon.branchId;
+    if(settingsEditor==="chairs"&&canManageBranches&&selectedBranch)return <BranchForm chairs={selectedBranch} busy={busy} error={error} back={()=>editSettings("")} save={async body=>{
+      if(await runAction(async()=>{
+        const updated=await request("/api/me/salons/"+salonId+"/branches/"+activeBranch+"/chairs",{method:"PUT",body:JSON.stringify(body)});
+        setBranches(rows=>rows.map(b=>b.id===updated.id?updated:b));
+      },"Chair capacity saved."))editSettings("");
+    }}/>;
+    if(settingsEditor==="new"&&canCreateBranch)return <BranchForm branches={branches} current={activeBranch} save={createBranch} busy={busy} error={error} back={()=>{editSettings("");setPage("owner-branches")}} location={<>
+      <button className="locate" type="button" disabled={busy} onClick={useCurrentSalonLocation}>◎ Use current location</button>
+      <label>Shop address<textarea required maxLength={200} value={salonMapAddress.address} placeholder="Address will be filled automatically" onChange={e=>setSalonMapAddress({...salonMapAddress,address:e.target.value})}/></label>
+      <small>{salonAddressStatus}</small>
+      <details><summary>Confirm your shop location · Change location</summary>
+      <input placeholder="Search address" value={salonAddressSearch} onChange={e=>setSalonAddressSearch(e.target.value)}/>
+      <button type="button" className="manage" disabled={busy} onClick={searchSalonAddress}>Search</button>
+      <Suspense fallback={<MapViewFallback/>}><MapView locations={[]} center={salonPin||locationRecord[0]} userLocation={salonPin} selectable onPick={p=>{setSalonPin(p);lookUpSalonAddress(p)}}/></Suspense></details>
+    </>}/>;
+    if(settingsEditor==="hours" && canManageBranches){
+      const back=()=>editSettings("");
+      if(branchHoursLoading || !selectedBranch || hoursBranch!==selectedBranch.id)
+        return <section className="owner-page"><OwnerHeading title="Business hours" back={back}/>
+          <p role="status">{branchHoursLoading?"Loading hours…":error||"Select a branch to set hours."}</p></section>;
+      return <>
+        <BusinessHours key={hoursBranch} initial={branchHoursDraft} busy={busy} branch={branches.length>1?selectedBranch.name:null}
+          onBack={back} onSave={saveBranchHours}/>
+        <Feedback error={error} success={success}/>
+      </>;
+    }
     const groups=[];
     for(const day of [1,2,3,4,5,6,0]){
       const label=["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"][day];
@@ -4737,6 +4734,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
       <Feedback error={error} success={success}/>
       {salons.length>1 && <SalonSelect salons={salons} value={salonId} onChange={e=>setSalonId(e.target.value)}/>}
       {branches.length>1 && <SelectField label="Branch" value={selectedBranchId} onChange={e=>setSelectedBranchId(e.target.value)}>{branches.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}</SelectField>}
+      {canManageBranches&&selectedBranch&&<button className="op-row" onClick={()=>editSettings("chairs")}>Manage chairs</button>}
       <button className="op-row" onClick={()=>editSettings("profile")}><span>Shop profile<small>{salon?.name} · Branch details</small></span><b>Edit</b></button>
       <button className="op-row" onClick={()=>editSettings("location")}><span>Location<small>{selectedBranch?.address||salon?.address||"Set map pin"}</small></span><b>Edit</b></button>
       <div className="op-title"><h2>Opening hours</h2>{canManageBranches&&selectedBranch&&<button className="op-link" onClick={()=>editSettings("hours")}>Edit</button>}</div>
@@ -4761,18 +4759,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
               {branches.map((branch) => <option value={branch.id} key={branch.id}>{branch.name}</option>)}
             </SelectField>
           ) : <EmptyState title="No branches found">Create the first branch for this salon.</EmptyState>}
-          {settingsEditor==="profile" && canCreateBranch && <form className="stack-form branch-form" onSubmit={createBranch}>
-            <h3>Add a branch</h3>
-            <Field label="Branch name" name="branchName" required />
-            <Field label="Street address" name="branchAddress" />
-            <div className="field-grid">
-              <Field label="Locality" name="branchLocality" />
-              <Field label="City" name="branchCity" />
-              <Field label="PIN code" name="branchPinCode" inputMode="numeric" />
-              <Field label="Time zone" name="branchTimezone" defaultValue="Asia/Kolkata" required />
-            </div>
-            <button type="submit" className="button" disabled={busy || !salonId}>{busy ? "Saving…" : "Create branch"}</button>
-          </form>}
+          {settingsEditor==="profile" && canCreateBranch && <button className="op-secondary" onClick={startBranch}>Add new branch</button>}
           {selectedBranch && canManageBranches && <>
             {settingsEditor==="profile" && <form className="stack-form branch-form" key={`branch-${selectedBranch.id}`} onSubmit={updateBranch}>
               <h3>Edit branch details</h3>
@@ -4784,30 +4771,6 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
                 <Field label="PIN code" name="branchPinCode" defaultValue={selectedBranch.pinCode || ""} inputMode="numeric" />
               </div>
               <button type="submit" className="button button-secondary" disabled={busy}>{busy ? "Saving…" : "Save branch details"}</button>
-            </form>}
-            {settingsEditor==="hours" && <form className="stack-form branch-form" onSubmit={saveBranchHours}>
-              <div><h3>Weekly opening hours</h3><p className="muted">Leave a day without a period to mark the branch closed. Split shifts are supported.</p></div>
-              {branchHoursLoading ? <div className="loading-inline" role="status">Loading opening hours…</div> : <>
-                {branchHoursDraft.map((period, index) => (
-                  <div className="branch-hours-row" key={`${period.weekday}-${period.opensAt}-${index}`}>
-                    <SelectField label="Day" value={period.weekday} onChange={(event) => setBranchHoursDraft((current) => current.map((item, itemIndex) =>
-                      itemIndex === index ? { ...item, weekday: Number(event.target.value) } : item))}>
-                      {["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
-                        .map((day, weekday) => <option value={weekday} key={day}>{day}</option>)}
-                    </SelectField>
-                    <Field label="Opens" type="time" value={period.opensAt} onChange={(event) => setBranchHoursDraft((current) => current.map((item, itemIndex) =>
-                      itemIndex === index ? { ...item, opensAt: event.target.value } : item))} />
-                    <Field label="Closes" type="time" value={period.closesAt} onChange={(event) => setBranchHoursDraft((current) => current.map((item, itemIndex) =>
-                      itemIndex === index ? { ...item, closesAt: event.target.value } : item))} />
-                    <button type="button" className="button button-secondary" aria-label="Remove opening period" onClick={() =>
-                      setBranchHoursDraft((current) => current.filter((_item, itemIndex) => itemIndex !== index))}>Remove</button>
-                  </div>
-                ))}
-                <div className="button-row">
-                  <button type="button" className="button button-secondary" onClick={addBranchHour}>Add opening period</button>
-                  <button type="submit" className="button" disabled={busy}>{busy ? "Saving…" : "Save opening hours"}</button>
-                </div>
-              </>}
             </form>}
           </>}
         </Card>}
@@ -4883,26 +4846,45 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
       .filter(time => time >= Date.now()).sort((a,b) => a-b)[0];
     const bookingTime = nextBooking && formatAppointmentSummary(new Date(nextBooking).toISOString(), dashboardTimezone);
     const protection = policy?.appointmentProtectedMinutes;
-    const waitingVisits = operationalVisits.filter((visit) =>
-      ["requested", "on_the_way", "checked_in", "waiting"].includes(visit.status));
-    const readyVisits = operationalVisits.filter((visit) => visit.status === "assigned");
-    const inServiceVisits = operationalVisits.filter((visit) =>
-      ["serving", "paused"].includes(visit.status));
-    const tabCounts = { waiting: waitingVisits.length, ready: readyVisits.length, service: inServiceVisits.length };
-    const tabVisits = ownerQueueTab === "ready"
-      ? readyVisits
-      : ownerQueueTab === "service" ? inServiceVisits : waitingVisits;
+    const tabs={waiting:"Waiting",service:"In service",completed:"Completed"};
+    const group=v=>v.status==="completed"?"completed":["serving","paused"].includes(v.status)?"service":"waiting";
+    const tabVisits=operationalVisits.filter(v=>group(v)===ownerQueueTab);
+    const clock=t=>t?new Date(t).toLocaleTimeString("en-IN",{timeZone:dashboardTimezone,hour:"numeric",minute:"2-digit"}):"—";
+    async function callNext(v){
+      if(busy||queueError)return;
+      setBusy(true);setError("");
+      try{
+        await request("/api/engine/salons/"+salonId+"/queue/call",{method:"POST",body:JSON.stringify({visitId:v.id,branchId:queueBranchId||null})});
+        setSuccess("Called "+token(v)+(v.customerId?"":". Announce this token at the salon."));
+      }catch(e){setError(e.message)}finally{await loadQueue();setBusy(false)}
+    }
+    const first=tabVisits.find(v=>["checked_in","waiting"].includes(v.status)&&!v.delayedAt&&v.estimatedWaitMinutes!=null);
+    async function scan(){
+      if(!window.BarcodeDetector){setOwnerQueueFilterOpen(false);setError("Camera scanning unavailable. Enter the token in search.");document.querySelector(".lq-search input")?.focus();return}
+      const file=document.createElement("input");file.type="file";file.accept="image/*";file.capture="environment";
+      file.onchange=async()=>{try{
+        const [code]=await new BarcodeDetector({formats:["qr_code"]}).detect(await createImageBitmap(file.files[0]));
+        const found=operationalVisits.find(v=>[v.id,token(v)].includes(code?.rawValue));
+        if(!found)throw Error();
+        setSelectedVisitId(found.id);
+      }catch{setError("No matching visit QR. Search by token instead.")}};
+      file.click();
+    }
     const query = ownerQueueSearch.trim().toLowerCase();
     const visibleQueueVisits = tabVisits.filter((visit) => {
       const reference = token(visit).toLowerCase();
       const customer = String(visit.customer || visit.customerName || "").toLowerCase();
       const channel = source(visit);
       return (!query || reference.includes(query) || customer.includes(query))
+        && (queueStatus==="all"||queueStatus===visit.status)
         && (ownerQueueSource === "all" || channel === ownerQueueSource)
         && (queueBarber === "all" || (visit.assignedBarberId || "none") === queueBarber);
     });
+    if(ticket)return <Ticket {...ticket} salon={salon} branch={dashboardBranch} back={()=>{setTicket(null);loadQueue()}}/>;
     if (selectedVisit) return (
-      <OwnerVisitDetails key={selectedVisit.id} visit={selectedVisit} reference={token(selectedVisit)}
+      <OwnerVisitDetails canCall={first?.id===selectedVisit.id&&!selectedVisit.calledAt} call={()=>callNext(selectedVisit)}
+        delay={()=>runAction(()=>request("/api/engine/visits/"+selectedVisit.id+"/delay",{method:"POST"}),"Marked delayed.")}
+        record={()=>{setPage("owner-reports");setPaymentVisitId(selectedVisit.id)}} key={selectedVisit.id} visit={selectedVisit} reference={token(selectedVisit)}
         source={source(selectedVisit)} services={queueServices} barbers={queueStaff}
         contact={walkInContacts.current.get(selectedVisit.id)}
         payment={data.payments?.find(item => (item.visitId || item.visit_id) === selectedVisit.id)}
@@ -4920,15 +4902,16 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
       });
       const preference = eligible.some(item => item.id === ownerIntakeBarberId) ? ownerIntakeBarberId : "";
       return (
-        <form className="walk-in-entry" onSubmit={event => createManualVisit(event, selected, preference)}>
+        <form className="walk-in-entry lf-entry" onSubmit={event => createManualVisit(event, selected, preference)}>
           <header>
             <button type="button" aria-label="Back to live queue" disabled={busy} onClick={() => { setVisitMode(null); setError(""); }}>
               <svg width="16" height="22" viewBox="0 0 16 22" aria-hidden="true"><path d="M12 4 5 11l7 7" fill="none" stroke="currentColor" strokeWidth="3.5"/></svg>
             </button>
-            <div><h1>Add walk-in</h1><p>No phone required for a walk-in.</p></div>
+            <div><h1>Add walk-in</h1><p>Add a customer to today’s queue.</p></div>
           </header>
-          <label>Customer name (optional)
-            <input value={ownerIntakeCustomer} onChange={event => setOwnerIntakeCustomer(event.target.value)} autoComplete="off" placeholder="Guest"/>
+          <Preview salon={salonId} branch={dashboardBranchId} ids={walkInServices} barber={preference}/>
+          <label>Customer name *
+            <input required pattern=".*[^ ].*" value={ownerIntakeCustomer} onChange={event => setOwnerIntakeCustomer(event.target.value)} autoComplete="off" placeholder="Enter name"/>
           </label>
           <label>Mobile (optional)
             <input type="tel" value={walkInMobile} onChange={event => setWalkInMobile(event.target.value)} autoComplete="off" placeholder="Enter mobile number"/>
@@ -4949,7 +4932,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
                 <span>{formatCurrency(item.priceInr ?? item.price)} {checked ? "✓" : "+"}</span>
               </button>;
             })}
-          <label>Barber
+          <label>Preferred barber (optional)
             <select value={preference} onChange={event => setOwnerIntakeBarberId(event.target.value)}>
               <option value="">Any available barber</option>
               {eligible.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
@@ -4961,33 +4944,24 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
           <div className="walk-submit">
             <strong aria-live="polite">Total {formatCurrency(total)} · {minutes} min</strong>
             <button disabled={busy || dataLoading || branchesLoading || !selected.length || selected.length !== walkInServices.length}>
-              {busy ? "Adding…" : "Add to queue"}
-            </button>
+              {busy ? "Adding…" : "Generate token & add to queue"}
+            </button><small>No customer account or smartphone required.</small>
           </div>
         </form>
       );
     }
     return (
-      <section className="workspace owner-queue-workspace o07">
-        <div className="owner-queue-heading">
-          <div><h1>Live queue</h1><p>{dashboardBranch?.name || salon?.branchName || salon?.name} · {queueUpdated ? "Updated " + queueUpdated.toLocaleTimeString("en-IN",{timeZone:"Asia/Kolkata",hour:"numeric",minute:"2-digit"}) : queueError ? "Unavailable" : "Updating…"}</p></div>
-        </div>
-        <div className="owner-queue-tabs" role="tablist" aria-label="Queue lifecycle">
-          {[
-            ["waiting", "Waiting", tabCounts.waiting],
-            ["ready", "Ready", tabCounts.ready],
-            ["service", "In service", tabCounts.service],
-          ].map(([tab, label, count]) => (
-            <button type="button" role="tab" aria-selected={ownerQueueTab === tab} className={ownerQueueTab === tab ? "selected" : ""} key={tab}
-              onClick={() => setOwnerQueueTab(tab)}>{label} {count}</button>
-          ))}
-        </div>
-        <div className="owner-queue-search">
-          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m15.5 15.5 5 5" /></svg>
-          <input type="search" value={ownerQueueSearch} onChange={(event) => setOwnerQueueSearch(event.target.value)} aria-label="Token or customer" placeholder="Token or customer" />
-          <button type="button" onClick={() => setOwnerQueueFilterOpen((open) => !open)} aria-expanded={ownerQueueFilterOpen}>Filters</button>
-        </div>
+      <section className="lq">
+        <header><div><h1>Live queue</h1><select aria-label="Branch" value={activeBranch||""} onChange={e=>{setQueue([]);setSelectedBranchId(e.target.value);setOwnerQueueSearch("");statusFilter("all");setOwnerQueueSource("all")}}>
+          {branches.map(b=><option key={b.id} value={b.id}>{b.name===salon.name?b.name:salon.name+" · "+b.name}</option>)}</select></div>
+          <button aria-label="Salon alerts" onClick={()=>setPage("owner-alerts")}><svg viewBox="0 0 24 24"><path d="M3 18h18l-2-5V9a7 7 0 0 0-14 0v4zM9 20q3 5 6 0"/></svg></button></header>
+        <div className="lq-sync"><span className={queueError?"bad":""}>◉ {queueError?"Updates interrupted":queueUpdated?"Live updates connected":"Connecting…"}</span><button onClick={loadQueue}>{queueUpdated?"Updated "+clock(queueUpdated):"Refresh"}</button></div>
+        <div className="lq-stats">{Object.entries(tabs).map(([id,title])=><button key={id} onClick={()=>{setOwnerQueueTab(id);statusFilter("all")}}><b>{queueUpdated?operationalVisits.filter(v=>group(v)===id).length:"—"}</b>{title}</button>)}</div>
+        <div className="lq-actions"><button onClick={()=>{setError("");setVisitMode("walk_in")}}>＋ Add walk-in</button><button onClick={scan}>⛶ Scan QR</button></div>
+        <div className="lq-search"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input type="search" aria-label="Search name or token" placeholder="Search name or token" value={ownerQueueSearch} onChange={e=>setOwnerQueueSearch(e.target.value)}/><button aria-label="Filters" aria-expanded={ownerQueueFilterOpen} onClick={()=>setOwnerQueueFilterOpen(!ownerQueueFilterOpen)}><svg viewBox="0 0 24 24"><path d="M2 5h20M2 12h20M2 19h20M7 2v6m10 1v6M9 16v6"/></svg></button></div>
+        <nav>{Object.entries(tabs).map(([id,title])=><button key={id} aria-pressed={ownerQueueTab===id} onClick={()=>{setOwnerQueueTab(id);statusFilter("all")}}>{title}</button>)}</nav>
         {ownerQueueFilterOpen && <div className="queue-options">
+          <SelectField label="Status" value={queueStatus} onChange={e=>statusFilter(e.target.value)}><option value="all">All statuses</option>{[...new Set(tabVisits.map(v=>v.status))].map(st=><option key={st} value={st}>{st.replaceAll("_"," ")}</option>)}</SelectField>
           <SelectField label="Source" value={ownerQueueSource} onChange={event => setOwnerQueueSource(event.target.value)}>
             <option value="all">All sources</option>
             {["App","Manual","QR","Appointment"].map(label => <option key={label}>{label}</option>)}
@@ -5009,25 +4983,23 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
             <Feedback error={error}/>{appointmentForm()}
           </BottomSheet>
         )}
-        <div className="live-rows">
-          {!visibleQueueVisits.length && <p role="status">{queueError ? "Queue unavailable" : !queueUpdated ? "Loading queue…" :
-            tabVisits.length ? "No matching visits" : "No visits in this tab"}</p>}
-          {visibleQueueVisits.map(visit => (
-            <button type="button" key={visit.id} onClick={() => { setError(""); setSuccess(""); setSelectedVisitId(visit.id); window.scrollTo(0,0); }}>
-              <span><b>{token(visit)} {visit.customer || visit.customerName || "Guest"}</b>
-                <small>{source(visit)} · <ServiceName serviceIds={visit.serviceIds} serviceId={visit.serviceId} services={data.services}/>
-                {visit.estimatedWaitMinutes != null && ownerQueueTab === "waiting" ? " · " + visit.estimatedWaitMinutes + " min" : ""}</small>
-              </span>
-              <span className={"queue-badge " + ownerQueueTab}>{
-                ({ assigned:"Ready", serving:"Active", paused:"Paused", on_the_way:"On the way" })[visit.status] || "Waiting"}</span>
-            </button>
-          ))}
-        </div>
-        <div className="queue-links">
-          <button onClick={() => { setOwnerQueueFilterOpen(true); requestAnimationFrame(() => document.querySelectorAll(".queue-options select")[1]?.focus()); }}>Filter barber</button>
-          {user.role === "owner" && <button onClick={() => { setPage("owner-qr"); }}>Queue display</button>}
-        </div>
-        {salonId && <button type="button" className="owner-queue-add-button" onClick={() => { setError(""); setVisitMode("walk_in"); }}>+ Add walk-in</button>}
+        <div className="lq-title"><b>{tabs[ownerQueueTab]} customers</b><span>{ownerQueueTab==="waiting"?"Estimated start":"Started"}</span></div>
+        {!visibleQueueVisits.length&&<p>{!queueUpdated?"Waiting for queue data…":tabVisits.length?"No matching visits":"No visits in this tab"}</p>}
+        {visibleQueueVisits.map(v=>{
+          const minutes=v.estimatedWaitMinutes;
+          const active=group(v)!=="waiting";
+          const openVisit=()=>{setError("");setSuccess("");setSelectedVisitId(v.id);window.scrollTo(0,0)};
+          return <article key={v.id}><button className="lq-row" onClick={openVisit}>
+            <span>Token<b>{token(v)}</b></span>
+            <span><strong>{v.customer||v.customerName||"Guest"}</strong>
+            <small>{v.serviceSnapshot?.filter(Boolean).map(s=>s.name).join(", ")||<ServiceName serviceIds={v.serviceIds} services={data.services}/>} · {source(v)==="App"?"Online":source(v)==="Manual"?"Walk-in":source(v)}</small>
+            <small>Joined {clock(v.createdAt)} · {v.delayedAt&&!active?"Delayed":v.calledAt&&!active?"Called":v.status.replaceAll("_"," ")}</small></span>
+            <span>{active?clock(v.startedAt):minutes!=null&&queueUpdated?clock(+queueUpdated+minutes*60000):"Pending"}
+            <small>{active?"View details":minutes!=null?minutes+" min wait":"Check arrival"}</small></span></button>
+            {first===v&&<button className="lq-next" disabled={busy||!!queueError} onClick={v.calledAt?openVisit:()=>callNext(v)}>{v.calledAt?"Open visit controls":"Call next customer"}</button>}
+          </article>
+        })}
+        {user.role==="owner"&&<button onClick={()=>setPage("owner-qr")}>Queue display</button>}
       </section>
     );
   }
@@ -5109,7 +5081,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
           const barberId = readField(selectedAppointment, "barberId", "barber_id");
           const barber = barbers.find((item) => item.id === barberId);
           const serviceIds = selectedAppointment.serviceIds || (selectedAppointment.serviceId ? [selectedAppointment.serviceId] : []);
-          const selectedServices = services.filter((service) => serviceIds.includes(service.id));
+          const selectedServices = selectedAppointment.serviceSnapshot?.length?selectedAppointment.serviceSnapshot:services.filter((service) => serviceIds.includes(service.id));
           const linked = scopedVisits.find(v=>v.appointmentId===selectedAppointment.id);
           const arrived = linked?.physicalCheckedIn || ["checked_in","serving","assigned","paused","waiting"].includes(linked?.status);
           const closed = terminalStatuses.includes(selectedAppointment.status) || terminalStatuses.includes(linked?.status);
@@ -5172,46 +5144,33 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     const catalog = data.services.filter(item=>item.salonId===salonId && branchResource(item));
     const editing = catalog.find(item=>item.id===editingServiceId);
     const matches = catalog.filter(item=>item.name.toLowerCase().includes(catalogSearch.trim().toLowerCase()));
-    const visible = matches.filter(item=>(item.active===false)===inactiveTab);
+    const visible = matches.filter(item=>inactiveTab===null||(item.active===false)===inactiveTab);
+    const scope=salonId+":"+activeBranch;
+    async function saved(result,rows){
+      if(rows)setServiceDraft({scope,rows});
+      await refresh();
+      setCatalogSearch("");setInactiveTab(null);setOwnerServiceSheetOpen(false);
+      setServiceToast(result.active===false?"Saved to Inactive.":"Service saved.");
+      window.scrollTo(0,0);
+    }
     const open = id=>{ setError("");setServiceToast("");setEditingServiceId(id);setOwnerServiceSheetOpen(true);window.scrollTo(0,0); };
     if(ownerServiceSheetOpen&&!editingServiceId&&salon)return <SmartServices
-      key={salonId+":"+activeBranch} salon={salon} branchId={activeBranch} catalog={catalog}
+      key={scope} draft={serviceDraft?.scope===scope?serviceDraft.rows:null} onCustomSaved={saved} salon={salon} branchId={activeBranch} catalog={catalog}
       categories={categories} refresh={refresh} back={()=>setOwnerServiceSheetOpen(false)}
-      heading={(back,action)=><OwnerHeading title="Add services" subtitle={selectedBranch?.name||salon.name} back={back} action={action}/>}
       finish={count=>{
-        setOwnerServiceSheetOpen(false);setInactiveTab(false);setCatalogSearch("");
+        setServiceDraft(null);setOwnerServiceSheetOpen(false);setInactiveTab(null);setCatalogSearch("");
         setServiceToast(count===1?"Service added.":count+" services added.");window.scrollTo(0,0);
       }}/>;
-    if (ownerServiceSheetOpen) return <form className="owner-page owner-edit" onSubmit={event=>{
-      event.preventDefault();
-      if (busy || (editingServiceId && !editing)) return;
-      if (editing && editing.active!==false && !event.currentTarget.elements.active.checked && !window.confirm("Hide this service from new bookings?")) return;
-      if (editing) updateService(editing,event);
-    }}>
-      <OwnerHeading title="Edit service" subtitle="Price and duration" back={()=>setOwnerServiceSheetOpen(false)}/>
-      <Field label="Service name" name="name" pattern=".*[^ ].*" required defaultValue={editing?.name || ""}/>
-      <Field label="Price (₹)" type="number" min="0" step="0.01" inputMode="decimal" name="price" defaultValue={editing?.priceInr ?? editing?.price ?? ""} required/>
-      <Field label="Duration (minutes)" type="number" min="1" step="1" inputMode="numeric" name="duration" defaultValue={editing?.durationMinutes ?? editing?.duration ?? ""} required/>
-      <SelectField label="Category (optional)" name="categoryId" defaultValue={editing?.categoryId || ""}>
-        <option value="">Uncategorized</option>{categories.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}
-      </SelectField>
-      <label className="op-row"><span>Available for booking<small>Customers can select this service</small></span><input type="checkbox" role="switch" name="active" defaultChecked={editing?.active!==false}/></label>
-      <Feedback error={error}/>
-      <button className="op-primary" disabled={busy || !salonId || Boolean(editingServiceId && !editing)}>{busy?"Saving…":"Save service"}</button>
-    </form>;
-    return <section className="owner-page">
-      <OwnerHeading title="Services" subtitle="Manage prices and service time" back={()=>setPage("owner-more")} action={<button onClick={()=>setOwnerCategorySheetOpen(true)}>Categories</button>}/>
+    if(ownerServiceSheetOpen&&editing)return <ServiceEditor key={editing.id} item={editing} categories={categories} catalog={catalog} back={()=>setOwnerServiceSheetOpen(false)} saved={saved}/>;
+    return <section className="owner-page service-ui">
+      <header><button aria-label="Back" onClick={()=>setPage("owner-more")}>‹</button><h1>Services</h1><small className="svc-on">{services.length} active</small></header>
       <input type="search" aria-label="Search services" placeholder="Search services" value={catalogSearch} onChange={e=>setCatalogSearch(e.target.value)}/>
-      <div className="op-tabs">{[false,true].map(flag=><button key={String(flag)} aria-pressed={inactiveTab===flag} onClick={()=>setInactiveTab(flag)}>
-        {flag?"Inactive":"Active"} {matches.filter(item=>(item.active===false)===flag).length}
-      </button>)}</div>
-      <Feedback error={error} success={serviceToast}/>
-      {visible.map(item=><button key={item.id} className="op-row" onClick={()=>open(item.id)}>
-        <span>{item.name}<small>{item.durationMinutes ?? item.duration} min · {serviceCategoryName(item.categoryId)}</small></span><b>{formatCurrency(item.priceInr ?? item.price)}</b>
-      </button>)}
+      <div className="svc-tabs">{[null,false,true].map(flag=><button key={String(flag)} aria-pressed={inactiveTab===flag} onClick={()=>setInactiveTab(flag)}>{flag===null?"All":flag?"Inactive":"Active"}</button>)}
+        <button onClick={()=>setOwnerCategorySheetOpen(true)}>Categories</button></div>
+      <Feedback error={error}/>{serviceToast&&<p className="svc-saved" role="status">{serviceToast}</p>}
+      {visible.map(item=><ServiceCard key={item.id} item={item} category={serviceCategoryName(item.categoryId)} edit={()=>open(item.id)}/>)}
       {!visible.length && <small>{dataLoading?"Loading services…":"No matching services"}</small>}
-      <small>Inactive services are hidden from customers.</small>
-      <button className="op-primary" disabled={!salonId} onClick={()=>open("")}>+ Add services</button>
+      <button className="svc-save" disabled={!salonId} onClick={()=>open("")}>＋ Add services</button>
             {ownerCategorySheetOpen && <BottomSheet title="Manage categories" className="owner-category-sheet" onClose={() => setOwnerCategorySheetOpen(false)}>
               <div className="owner-category-form">
                 <form className="stack-form" onSubmit={createCategory}>
@@ -5328,7 +5287,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
              publicQueue.some(v=>v.status==="serving")?publicQueue.filter(v=>v.status==="serving").map(v=><strong key={v.id}>{v.reference}</strong>):<p>No active service</p>}
           </div>
           <h2>Up next</h2>
-          {publicQueue.filter(v=>v.status!=="serving").map(v=><div className="op-row" key={v.id}><span>{v.reference}<small>{v.status.replaceAll("_"," ")}</small></span></div>)}
+          {publicQueue.filter(v=>v.status!=="serving").map(v=><div className="op-row" key={v.id}><span>{v.reference}<small>{v.delayedAt&&!active?"Delayed":v.calledAt&&!active?"Called":v.status.replaceAll("_"," ")}</small></span></div>)}
           {!ownerPublicError&&<small>Updates automatically every 15 seconds.</small>}
           <button className="op-secondary" style={{marginTop:"auto"}} onClick={()=>boardRef.current.close()}>Exit display</button>
         </div>
@@ -5343,16 +5302,8 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     const status = item => ({free:"Available",break:"Break",busy:"Busy",unknown:"Unavailable"})[teamAvailability[item.id]] || "Checking…";
     const change = next=>{setError("");setSuccess("");setTeamPage(next);setTimeAway("");window.scrollTo(0,0)};
     const feedback=<Feedback error={error || scheduleError} success={success}/>;
-    if(teamPage==="add" && user.role==="owner") return <form className="owner-page" onSubmit={createBarber}>
-      <OwnerHeading title="Add barber" subtitle="Set up staff access" back={()=>change("list")}/>
-      <Field label="Barber name" name="name" required pattern=".*[^ ].*" autoComplete="off"/>
-      <small>This adds a team member only. Mobile login requires a separately verified staff account.</small>
-      <h2>Skills</h2>
-      {services.map(item=><label key={item.id} className="op-row">{item.name}<input type="checkbox" name="skill" value={item.id}/></label>)}
-      <small>Leave all unchecked to allow all services.</small>
-      <h2>Working schedule</h2><small>Open the barber’s schedule after saving to set appointment hours.</small>
-      {feedback}<button className="op-primary" disabled={busy}>Add barber</button>
-    </form>;
+    if(teamPage==="add" && user.role==="owner")return <NewBarber key={salonId} save={createBarber} branches={branches} current={activeBranch}
+      services={data.services.filter(x=>x.salonId===salonId&&x.active!==false)} back={()=>change("list")} busy={busy} feedback={feedback}/>;
     if(teamPage==="schedule" && staff) {
       const zone=salon.timezone || "Asia/Kolkata";
       const day=new Date(dateAtTimezone(zone)+"T12:00Z").getUTCDay();
@@ -5408,7 +5359,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
       {feedback}
       {barbers.filter(item=>teamFilter==="All" || status(item)===teamFilter).map(item=>{
         const skills=item.serviceIds||item.skills||[];
-        const photo=safeImageSource(item.photoUrl || item.imageUrl);
+        const photo=item.avatar?.startsWith("data:image/webp;base64,")?item.avatar:safeImageSource(item.photoUrl || item.imageUrl);
         return <button className="op-row staff-row" key={item.id} onClick={()=>{setScheduleBarberId(item.id);setPeriods([]);setShiftTab("Today");change("schedule")}}>
           {photo?<img src={photo} alt=""/>:<i>{item.name.slice(0,1).toUpperCase()}</i>}
           <span>{item.name}<small>{skills.length?services.filter(s=>skills.includes(s.id)).map(s=>s.name).join(", ")||"No active skills":"All services"}</small>
@@ -5790,7 +5741,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
   );
 }
 
-function OwnerVisitDetails({visit, reference, source, services, barbers, contact, payment,
+function OwnerVisitDetails({record,delay,call,canCall,visit, reference, source, services, barbers, contact, payment,
   busy, error, success, onBack, onCheckIn, onAssign, onUpdate, onExtend, onAddService}) {
   const confirmation = useRef(null);
   const [intent, setIntent] = useState(null);
@@ -5831,7 +5782,7 @@ function OwnerVisitDetails({visit, reference, source, services, barbers, contact
     return () => { current = false; clearInterval(timer); };
   }, [waiting,staffKey,error]);
   const canAssign = item => availability[item.id] === "free" && ids.every(id => compatible(item,id));
-  const selected = staff.find(item => item.id === choice && canAssign(item));
+  const selected = staff.find(item => item.id === choice && canAssign(item)) || staff.find(canAssign);
   const extras = services.filter(item => !ids.includes(item.id) && compatible(assigned,item.id)
     && (!item.branchId || item.branchId === visit.branchId));
   const received = visit.checkedInAt || (visit.physicalCheckedIn && visit.channel !== "appointment" && visit.createdAt);
@@ -5902,17 +5853,17 @@ function OwnerVisitDetails({visit, reference, source, services, barbers, contact
     </section>
   );
   return (
-    <section className="owner-visit">
+    <section className="owner-visit lf-details">
       <header>
         <button aria-label="Back to queue" onClick={onBack}>
           <svg width="16" height="22" viewBox="0 0 16 22" aria-hidden="true"><path d="M12 4 5 11l7 7" fill="none" stroke="currentColor" strokeWidth="3.5"/></svg>
         </button>
-        <div><h1>Visit details</h1><small>{reference} · {source === "App" ? "App booking" : source}</small></div>
+        <h1>Visit details</h1>
       </header>
-      <div className="ov-card ov-person">
+      <div className="ov-card ov-person lf-person"><strong>{reference}</strong><small>{source} · Joined {queueClock(visit.createdAt)}</small>
         <h2>{visit.customer || visit.customerName || "Guest"}</h2>
         <span className={"queue-badge " + (active || status === "assigned" ? "ready" : "")}>
-          {({assigned:"Ready",serving:"Active",paused:"Paused",on_the_way:"On the way",requested:"Requested"})[status] || "Waiting"}
+          {({assigned:"Ready",serving:"Active",paused:"Paused",on_the_way:"On the way",requested:"Requested"})[status] || (visit.delayedAt?"Delayed":visit.calledAt?"Called":status==="checked_in"?"Arrived":status.replaceAll("_"," "))}
         </span>
         {time && <small>Arrived at {time}</small>}
         {!time && visit.appointmentAt && <small>{formatAppointmentSummary(visit.appointmentAt)}</small>}
@@ -5920,7 +5871,7 @@ function OwnerVisitDetails({visit, reference, source, services, barbers, contact
       </div>
       <h3>Services</h3>
       {ids.map(id => {
-        const item = services.find(service => service.id === id);
+        const item = visit.serviceSnapshot?.find(s=>s.id===id) || services.find(service => service.id === id);
         return <div key={id} className="ov-card ov-line">
           <div>{item?.name || "Service unavailable"}{item && <small>{item.durationMinutes ?? item.duration} min</small>}</div>
           {item && <span>{formatCurrency(item.priceInr ?? item.price)}</span>}
@@ -5929,27 +5880,20 @@ function OwnerVisitDetails({visit, reference, source, services, barbers, contact
       {waiting && <>
         <h3>Assign barber</h3>
         {!staff.length && <small>No active barbers at this location.</small>}
-        {staff.map(item => {
-          const eligible = canAssign(item);
-          const reason = !ids.every(id => compatible(item,id)) ? "Service not supported" :
-            ({busy:"Busy · Not available",break:"On break",unknown:"Availability unavailable",free:"Available"})[availability[item.id]] || "Checking availability…";
-          return <button key={item.id} className="ov-card ov-line" disabled={busy || !eligible}
-            aria-pressed={selected?.id === item.id} onClick={() => setChoice(item.id)}>
-            <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><circle cx="8" cy="7" r="3"/><circle cx="17" cy="8" r="2.5"/><path d="M2 20v-3a6 5 0 0 1 12 0v3ZM16 13a5 4 0 0 1 6 4v3h-5"/></svg>
-            <span>{item.name}<small>{reason}{eligible && ids.length === 1 ? " · " + (services.find(s => s.id === ids[0])?.name || "Service") : ""}</small></span>
-            {eligible && <b>{selected?.id === item.id ? "Selected" : "Select"}</b>}
-          </button>;
-        })}
+        <select aria-label="Assign barber" disabled={busy} value={selected?.id||""} onChange={e=>setChoice(e.target.value)}>
+          {!selected&&<option value="">No available barber</option>}
+          {staff.map(item=><option key={item.id} value={item.id} disabled={!canAssign(item)}>{item.name} — {canAssign(item)?"Available":availability[item.id]==="free"?"Service unsupported":availability[item.id]||"Checking"}</option>)}
+        </select>
       </>}
       {!waiting && assigned && <div className="ov-card">Assigned to {assigned.name}</div>}
       {active && <ServiceTimer visit={visit} services={services}/>}
-      {waiting && visit.estimatedWaitMinutes != null && <p className="ov-wait">Estimated wait: {visit.estimatedWaitMinutes} min</p>}
+      {waiting && visit.estimatedWaitMinutes != null && <p className="ov-wait">Estimated start {queueClock(Date.now()+visit.estimatedWaitMinutes*60000)} · {visit.estimatedWaitMinutes} min wait</p>}
       <details>
         <summary>More actions</summary>
         {(active || status === "assigned") && <VisitAdjustments visit={visit} services={extras} busy={busy}
           onExtend={(v,n)=>perform(()=>onExtend(v,n))} onAddService={(v,id)=>perform(()=>onAddService(v,id))}/>}
         {status === "serving" && <button className="button button-secondary" disabled={busy} onClick={()=>perform(()=>onUpdate(visit,"paused"))}>Pause service</button>}
-        <p>Total {formatCurrency(services.filter(item=>ids.includes(item.id)).reduce((sum,item)=>sum+Number(item.priceInr ?? item.price),0))} · {payment?.status === "paid" ? "Paid" : "Payment due at salon"}</p>
+        <p>Total {formatCurrency((visit.serviceSnapshot?.length?visit.serviceSnapshot:services).filter(item=>ids.includes(item.id)).reduce((sum,item)=>sum+Number(item.priceInr ?? item.price),0))} · {payment?.status === "paid" ? "Paid" : "Payment due at salon"}</p>
         <button className="ov-cancel" disabled={busy} onClick={()=>{
           confirmChange("cancelled");
         }}>Cancel visit</button>
@@ -5964,7 +5908,13 @@ function OwnerVisitDetails({visit, reference, source, services, barbers, contact
           perform(() => onUpdate(visit,intent.next));
         }}>{intent?.next === "completed" ? "Complete visit" : "Cancel visit"}</button>
       </dialog>
-      <button className="ov-primary" disabled={busy || (waiting && !selected)} onClick={proceed}>{busy ? "Saving…" : title}</button>
+      {canCall&&<button className="lf-call" disabled={busy} onClick={call}>Call customer</button>}
+      {(arrival||waiting||status==="assigned")&&<div className="ov-line">
+        {!visit.delayedAt&&<button className="op-link" disabled={busy} onClick={delay}>Mark delayed</button>}
+        <button className="ov-cancel" disabled={busy} onClick={()=>confirmChange("cancelled")}>Cancel token</button>
+        <button className="op-link" disabled={busy} onClick={()=>window.confirm("Mark this visit as a no-show?")&&onUpdate(visit,"no_show")}>No-show</button>
+      </div>}
+      {status==="completed"?<button className="ov-primary" onClick={payment?onBack:record}>{payment?"Back to queue":"Record payment"}</button>:!(canCall&&!selected)&&<button className="ov-primary" disabled={busy || (waiting && !selected)} onClick={proceed}>{busy ? "Saving…" : title}</button>}
     </section>
   );
 }
@@ -5999,7 +5949,7 @@ function ServiceTimer({ visit, services, ownerDisplay = false }) {
   }, [status, startedAt]);
 
   const serviceIds = visit.serviceIds || (visit.serviceId ? [visit.serviceId] : []);
-  const selectedServices = services.filter((service) => serviceIds.includes(service.id));
+  const selectedServices = visit.serviceSnapshot?.length?visit.serviceSnapshot:services.filter((service) => serviceIds.includes(service.id));
   const serviceMinutes = selectedServices.reduce((total, service) =>
     total + Number(service.duration ?? service.durationMinutes ?? 0), 0);
   const durationMinutes = serviceMinutes
@@ -6072,7 +6022,7 @@ function ServiceTimer({ visit, services, ownerDisplay = false }) {
 
 function VisitOperationsSheet({ visit, services, barbers, payment, busy, onClose, onExtend, onAddService, onComplete, role = "owner" }) {
   const serviceIds = visit.serviceIds || (visit.serviceId ? [visit.serviceId] : []);
-  const selectedServices = services.filter((service) => serviceIds.includes(service.id));
+  const selectedServices = visit.serviceSnapshot?.length?visit.serviceSnapshot:services.filter((service) => serviceIds.includes(service.id));
   const totalPrice = selectedServices.reduce((total, service) =>
     total + Number(service.price ?? service.priceInr ?? 0), 0);
   const assignedBarber = barbers.find((barber) => barber.id === visit.assignedBarberId);

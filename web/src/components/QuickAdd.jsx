@@ -5,7 +5,7 @@ const setup = [
   ["service","Add service","owner-team","M8 8l12 12M8 16 20 4M9 6a3 3 0 1 1-6 0 3 3 0 1 1 6 0M9 18a3 3 0 1 1-6 0 3 3 0 1 1 6 0"],
   ["hours","Business hours","owner-salons","M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 6v6l-3 3"],
   ["barber","Add barber","owner-schedules","M14 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M2 21a8 8 0 0 1 11-7M18 14v7m-3.5-3.5h7"],
-  ["chair","Add chair",null,"M5 10V6q0-3 3-3h8q3 0 3 3v4M5 19v2m14-2v2M3 17v-5a2 2 0 0 1 4 0v2h10v-2a2 2 0 0 1 4 0v5q0 2-2 2H5q-2 0-2-2Z"],
+  ["chair","Add chair","owner-salons","M5 10V6q0-3 3-3h8q3 0 3 3v4M5 19v2m14-2v2M3 17v-5a2 2 0 0 1 4 0v2h10v-2a2 2 0 0 1 4 0v5q0 2-2 2H5q-2 0-2-2Z"],
   ["photos","Salon photos","owner-photos","M13 3H5Q2 3 2 6v13q0 3 3 3h13q3 0 3-3v-7M5 22l10-10 6 6M10 9a2 2 0 1 1-4 0 2 2 0 1 1 4 0M19 2v6m-3-3h6"],
   ["branch","Add branch","owner-salons","M2 8l4-5h12l4 5v2a3.3 3.3 0 0 1-6.7 0 3.3 3.3 0 0 1-6.6 0A3.3 3.3 0 0 1 2 10ZM2 8h20M4 13v7q0 2 2 2h12q2 0 2-2v-7M10 22v-6h4v6"]
 ];

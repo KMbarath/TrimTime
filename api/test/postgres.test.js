@@ -106,7 +106,7 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
   assert.equal(tenantVisits.rowCount, 3);
   assert.equal((await repositories.visits.listBySalon(otherSalonId)).rowCount,0);
 
-  await t.test("Express routes read and mutate PostgreSQL while preserving response shape and tenant filtering",async()=>{
+  await t.test("Express routes read and mutate PostgreSQL while preserving response shape and tenant filtering",async(routeTest)=>{
     process.env.NODE_ENV="test";
     process.env.TRIMTIME_STORAGE="postgres";
     process.env.DATABASE_URL=databaseUrl;
@@ -500,6 +500,50 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
       const end=localClock(slot.endAt);
       return (start>="09:00"&&end<="12:00")||(start>="13:00"&&end<="18:00");
     }));
+    await routeTest.test("independent branch copy, inherited shifts and concurrent last-chair reservations",async()=>{
+      const headers={"content-type":"application/json",authorization:"Bearer "+ownerToken};
+      const url=base+"/api/me/salons/"+salonId+"/branches";
+      const body=JSON.stringify({name:"East Studio",chairCount:1,copyServicesFrom:createdBranch.id,copyHoursFrom:createdBranch.id});
+      const response=await fetch(url,{method:"POST",headers,body});
+      assert.equal(response.status,201);
+      const target=await response.json();
+      assert.equal(target.chairCount,1);
+      assert.equal((await fetch(url,{method:"POST",headers,body})).status,409);
+      const copied=(await pool.query("SELECT id FROM services WHERE branch_id=$1",[target.id])).rows;
+      assert.equal(copied.length,1);
+      assert.notEqual(copied[0].id,branchServiceId);
+      assert.equal((await pool.query("SELECT id FROM barbers WHERE branch_id=$1",[target.id])).rowCount,0);
+      const staff=[];
+      for(const name of ["First","Second"]){
+        const added=await repositories.barbers.create({salonId,branchId:target.id,name,useBusinessHours:true,serviceIds:[copied[0].id]});
+        staff.push(added.rows[0].id);
+      }
+      const opts={salonId,branchId:target.id,serviceIds:[copied[0].id],date:"2030-01-07"};
+      const slots=(await repositories.appointments.availableSlots(opts)).slots;
+      assert.equal(new Set(slots.map(x=>x.barberId)).size,2);
+      const startAt=slots[0].startAt;
+      const race=await Promise.allSettled(staff.map((barberId,i)=>repositories.appointments.create({...opts,barberId,customer:"Seat "+i,serviceId:copied[0].id,startAt})));
+      assert.equal(race.filter(x=>x.status==="fulfilled").length,1);
+      assert.match(race.find(x=>x.status==="rejected").reason.message,/slot is unavailable/);
+      const history=async()=>(await pool.query(`SELECT a.service_snapshot,a.ends_at,vs.booked_service FROM appointments a
+        JOIN visits v ON v.appointment_id=a.id JOIN visit_services vs ON vs.visit_id=v.id WHERE a.branch_id=$1`,[target.id])).rows[0];
+      const before=await history();
+      assert.equal(before.service_snapshot[0].id,copied[0].id);
+      assert.deepEqual(before.booked_service,before.service_snapshot[0]);
+      const edit=body=>fetch(base+"/api/services/"+copied[0].id,{method:"PATCH",headers,body:JSON.stringify(body)});
+      const change=await edit({price:415,duration:25,description:"Trim and finish"});
+      assert.equal(change.status,200);
+      assert.equal((await change.json()).description,"Trim and finish");
+      assert.equal((await repositories.appointments.availableSlots(opts)).durationMinutes,25);
+      assert.equal((await edit({active:false})).status,200);
+      await assert.rejects(repositories.appointments.availableSlots(opts),/inactive/);
+      assert.deepEqual(await history(),before);
+      assert.equal((await pool.query("SELECT * FROM barber_services WHERE service_id=$1",[copied[0].id])).rowCount,2);
+      assert.equal((await edit({active:true})).status,200);
+      const chairs=url+"/"+target.id+"/chairs";
+      assert.equal((await fetch(chairs,{method:"PUT",headers,body:JSON.stringify({chairCount:1,unavailableChairs:[1]})})).status,409);
+      assert.equal((await fetch(chairs,{method:"PUT",headers,body:JSON.stringify({chairCount:2})})).status,200);
+    });
     const closedDaySlots=await fetch(
       `${base}/api/availability?salonId=${salonId}&branchId=${createdBranch.id}&serviceIds=${branchServiceId}&date=2030-01-06`,
     ).then((response)=>response.json());

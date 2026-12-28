@@ -1,3 +1,4 @@
+import {SharedToken} from "./components/LiveQueue.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { refreshSession, request, endSession, setWorkspaceMode as setApiWorkspaceMode } from "./api.js";
@@ -247,6 +248,7 @@ function App() {
     }
 
     const operation = (async () => {
+      let connected;
       do {
         refreshAgain.current = false;
         try {
@@ -314,19 +316,22 @@ function App() {
             setOverview(admin.overview);
             setData({ ...emptyData, admin });
           }
+          connected=true;
           setLastRefreshAt(Date.now());
           setError("");
         } catch (requestError) {
+          connected=false;
           if (workspaceScope.current === scope) setError(requestError.message);
         } finally {
           if (workspaceScope.current === scope) setDataLoaded(true);
         }
       } while (refreshAgain.current);
+      return connected;
     })();
 
     refreshPromise.current = operation;
     try {
-      await operation;
+      return await operation;
     } finally {
       if (refreshPromise.current === operation) refreshPromise.current = null;
     }
@@ -466,10 +471,24 @@ function App() {
     const shouldPoll = user?.role === "customer" && page === "bookings"
       || user?.role === "barber" && page === "barber-queue";
     if (!shouldPoll) return undefined;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void refresh();
-    }, 15000);
-    return () => window.clearInterval(timer);
+    let delay=15000, timer, stopped=false, running=false;
+    async function poll(){
+      clearTimeout(timer);
+      if(stopped||running||document.hidden||!navigator.onLine)return;
+      running=true;
+      const connected=await refresh();
+      running=false;
+      delay=connected?15000:Math.min(60000,delay*2);
+      if(!stopped)timer=setTimeout(poll,delay);
+    }
+    timer=setTimeout(poll,delay);
+    document.addEventListener("visibilitychange",poll);
+    window.addEventListener("online",poll);
+    return ()=>{
+      stopped=true;clearTimeout(timer);
+      document.removeEventListener("visibilitychange",poll);
+      window.removeEventListener("online",poll);
+    };
   }, [page, user]);
 
   useEffect(() => {
@@ -648,16 +667,6 @@ function App() {
             <span className="customer-floating-mark" aria-hidden="true">T</span>
           </header>
         )}
-        {!["owner","staff"].includes(activeRole) && <header className="topbar">
-          <div className="mobile-brand"><span className="brand-mark">T</span><strong>TrimTime</strong></div>
-          <div className="topbar-context"><span className="status-dot" /> Connected workspace</div>
-          <div className="topbar-actions">
-            {hasOwnerAccess && <button type="button" className="button button-quiet" onClick={() => switchWorkspace(activeRole === "owner" ? "customer" : "owner")}>
-              {activeRole === "owner" ? "Customer Mode" : "Salon Owner Mode"}
-            </button>}
-            <span>{roleLabel(activeRole)}</span>
-          </div>
-        </header>}
         <Feedback error={error} onDismiss={() => setError("")} />
         <main className="main-content" inert={quickSalon?true:undefined}>
           {workspace}
@@ -689,6 +698,6 @@ function App() {
 
 createRoot(document.getElementById("root")).render(
   <FeedbackProvider>
-    <App />
+    {location.hash.startsWith("#/track-token/")?<SharedToken />:<App />}
   </FeedbackProvider>
 );

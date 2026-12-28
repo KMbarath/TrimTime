@@ -1,0 +1,49 @@
+.owner-page.service-ui{display:flex;flex-direction:column;gap:13px;background:#fff;padding:14px 17px calc(110px + env(safe-area-inset-bottom));color:#121212;min-height:100dvh}
+.service-ui :is(header,.svc-pair,.svc-toggle,.svc-summary,.svc-card,.svc-tabs,.svc-times){display:flex;gap:10px;align-items:center}
+.service-ui h1{font-size:20px;margin:0;flex:1;letter-spacing:-.5px}
+.service-ui button{font:inherit;cursor:pointer;border:none;background:none;color:#7128e7;padding:0}
+.service-ui header button:first-child{font:32px/1 Arial;width:22px;color:#111}
+.service-ui svg{stroke:#7128e7;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;fill:none;width:40px;height:40px;padding:9px;background:#f1e8ff;border-radius:12px;flex:none}
+.service-ui>svg{width:57px;height:57px;padding:13px;align-self:center;border-radius:16px}
+.service-ui :is(label,span,small){color:#606063;font-size:14px;font-weight:500}
+.service-ui small{display:block;font-size:13px;font-weight:400;margin-top:5px}
+.service-ui :is(label,strong){min-width:0;flex:1;overflow-wrap:anywhere}
+.owner-page.service-ui :is(input:not([type=checkbox]),select,textarea){display:block;font:inherit;font-size:16px;width:100%;min-width:0;min-height:40px;padding:8px 14px;border:1px solid #ddd;border-radius:24px;background:#fff;color:#141318;margin-top:6px}
+.owner-page.service-ui textarea{border-radius:9px;min-height:55px;resize:vertical}
+.service-ui .svc-times,.service-ui .svc-tabs{flex-wrap:wrap;gap:6px}
+.service-ui span+.svc-times{margin:6px 0}
+.svc-times button,.svc-tabs button{font-size:14px;padding:9px 10px;background:#f1e8ff;border-radius:12px}
+.svc-times button[aria-pressed=true]{background:#7026df;color:white}
+.svc-tabs button{background:white;color:#777;border-radius:22px}
+.svc-tabs button[aria-pressed=true]{color:#111;background:#f3f3f3}
+.svc-tabs button:last-child{margin-left:auto;color:#7128e7}
+.service-ui .svc-toggle{border-top:1px solid #eee;padding-top:13px;color:#141414;font-size:16px}
+.svc-toggle input{appearance:none;width:21px;height:21px;border-radius:50%;border:1px solid #ccc;display:grid;place-items:center}
+.svc-toggle input:checked{background:#161616;border-color:#161616}
+.svc-toggle input:checked:after{content:"✓";color:white;font-weight:700}
+.service-ui .svc-note{background:#fff4d7;color:#805400;border-radius:12px;padding:10px 14px;margin:0}
+.service-ui .svc-save{background:#ffda28;min-height:48px;color:#171337;font-weight:650;border-radius:12px}
+.service-ui .svc-remove,.service-ui [role=alert]{color:#cf2233}
+.service-ui button:disabled{opacity:.6}
+.service-ui .svc-card,.service-ui .svc-summary{border:1px solid #ddd;border-radius:13px;padding:13px;color:#141414;text-align:left;flex-shrink:0}
+.service-ui .svc-summary{border:none;background:#f1e8ff}
+.svc-summary svg{background:white}
+.svc-summary b,.svc-card b{text-align:right}
+.svc-summary b{color:#7128e7}
+.service-ui .svc-card svg:last-child{width:20px;height:20px;background:none;padding:0;border-radius:0}
+.service-ui :is(.svc-off,.svc-on){font-size:12px;border-radius:20px;background:#f1f1f1;color:#555;padding:3px 8px;width:max-content;margin-left:auto}
+.service-ui .svc-on{background:#e1f8e7;color:#087532}
+.owner-page.service-ui .svc-saved{color:#087532;font-size:14px;margin:0}
+.owner-page.service-ui .svc-tabs{gap:4px}
+.owner-page.service-ui .svc-tabs button{padding:8px 10px}
+.owner-page.service-ui .svc-tabs button:last-child{color:#7026df;margin-left:auto}
+.owner-page.service-ui .svc-tabs button[aria-pressed=true]{background:#f3f3f3;color:#111}
+.owner-page.service-ui .svc-times button{font-size:14px;padding:9px 10px;border-radius:12px;background:#f1e8ff}
+.owner-page.service-ui .svc-times button[aria-pressed=true]{background:#7026df;color:white}
+.owner-page.service-ui .svc-remove{color:#cf2233;min-height:32px}
+@media(max-width:480px){
+  form.owner-page.service-ui{gap:9px;padding-top:10px}
+  form.owner-page.service-ui .svc-note{padding:8px 12px}
+  form.owner-page.service-ui label textarea{border-radius:9px}
+  form.owner-page.service-ui .svc-toggle{padding-top:9px}
+}

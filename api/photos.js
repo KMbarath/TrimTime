@@ -50,16 +50,22 @@ export function photoRoutes(app,pool,wrap,store,env={}) {
   const path="/api/salons/:salon/photos";
   async function authorize(db,req,lock=false) {
     const id=req.params.salon;
+    let branch=req.query.branchId;
+    if(branch===undefined&&req.auth.role==="owner"&&uuid.test(id)){
+      branch=(await db.query("SELECT branch_id FROM salon_members WHERE salon_id=$1 AND user_id=$2 AND role='owner'",[id,req.auth.id])).rows[0]?.branch_id||undefined;
+    }
+    req.photoBranch=branch;
+    if(branch!==undefined&&!uuid.test(branch))fail("Invalid branch");
     if(!uuid.test(id) || !["owner","super_admin"].includes(req.auth.role)) fail("Forbidden",403);
     const result=await db.query(`SELECT s.id FROM salons s WHERE s.id=$1 AND s.status='active'
       AND ($3 OR EXISTS(SELECT 1 FROM salon_members m WHERE m.salon_id=s.id AND m.user_id=$2
-        AND m.role='owner')) ${lock?"FOR UPDATE":""}`,
-      [id,req.auth.id,req.auth.role==="super_admin"]);
+        AND m.role='owner' AND (m.branch_id IS NULL OR m.branch_id=$4))) AND ($4::uuid IS NULL OR EXISTS(SELECT 1 FROM salon_branches WHERE id=$4 AND salon_id=s.id)) ${lock?"FOR UPDATE":""}`,
+      [id,req.auth.id,req.auth.role==="super_admin",branch||null]);
     if(!result.rowCount)fail("Forbidden",403);
     if(!store)fail("Photo storage unavailable",503);
     return id;
   }
-  const list=async(db,id)=>(await db.query("SELECT id,category FROM salon_photos WHERE salon_id=$1 ORDER BY position,id",[id])).rows;
+  const list=async(db,id,branch)=>(await db.query("SELECT id,category FROM salon_photos WHERE salon_id=$1 AND branch_id IS NOT DISTINCT FROM $2 ORDER BY position,id",[id,branch||null])).rows;
   app.get("/api/photos/:id",wrap(async(req,res)=>{
     const id=req.params.id;
     if(!store || !uuid.test(id) || !(await pool.query(`SELECT 1 FROM salon_photos p JOIN salons s ON s.id=p.salon_id
@@ -68,7 +74,7 @@ export function photoRoutes(app,pool,wrap,store,env={}) {
   }));
   app.get(path,wrap(async(req,res)=>{
     const id=await authorize(pool,req);
-    res.json({limit,bytes,categories,items:await list(pool,id)});
+    res.json({limit,bytes,categories,items:await list(pool,id,req.photoBranch)});
   }));
   async function change(req,res){
     const salon=await authorize(pool,req);
@@ -82,7 +88,7 @@ export function photoRoutes(app,pool,wrap,store,env={}) {
       if(upload) await db.query("INSERT INTO photo_cleanup(id,due_at) VALUES ($1,now()+interval '1 hour')",[id]);
       await db.query("BEGIN");
       await authorize(db,req,true);
-      const items=await list(db,salon);
+      const items=await list(db,salon,req.photoBranch);
       if(upload){
         const target=req.query.replace;
         const index=target===undefined?items.length:items.findIndex(p=>p.id===target);
@@ -90,7 +96,7 @@ export function photoRoutes(app,pool,wrap,store,env={}) {
         if(index>=limit) fail("Photo limit reached",409);
         await store("PUT",id,photo);
         if(target) await db.query("DELETE FROM salon_photos WHERE id=$1 AND salon_id=$2",[target,salon]);
-        await db.query("INSERT INTO salon_photos(id,salon_id,position,category) VALUES($1,$2,$3,$4)",[id,salon,index,category]);
+        await db.query("INSERT INTO salon_photos(id,salon_id,position,category,branch_id) VALUES($1,$2,$3,$4,$5)",[id,salon,index,category,req.photoBranch||null]);
         await db.query("DELETE FROM photo_cleanup WHERE id=$1",[id]);
       } else {
         const index=items.findIndex(p=>p.id===req.params.id);
@@ -102,9 +108,9 @@ export function photoRoutes(app,pool,wrap,store,env={}) {
           if(!Number.isInteger(pos)||pos<0||pos>items.length)fail("Invalid position");
           items.splice(pos,0,item);
         }
-        await db.query("UPDATE salon_photos SET position=array_position($2::uuid[],id)-1 WHERE salon_id=$1",[salon,items.map(p=>p.id)]);
+        await db.query("UPDATE salon_photos SET position=array_position($2::uuid[],id)-1 WHERE salon_id=$1 AND id=ANY($2::uuid[])",[salon,items.map(p=>p.id)]);
       }
-      const result=await list(db,salon);
+      const result=await list(db,salon,req.photoBranch);
       await db.query("COMMIT");
       res.json(result);
     }catch(error){
@@ -121,4 +127,45 @@ export function photoRoutes(app,pool,wrap,store,env={}) {
   },wrap(change));
   app.patch(path+"/:id",wrap(change));
   app.delete(path+"/:id",wrap(change));
+}
+
+export function localPhotos(app,wrap,{authorizeSalon,mutate,readData,writeData}){
+  const path="/api/salons/:salon/photos",limit=10,bytes=5242880;
+  app.get("/api/photos/:id",wrap(async(req,res)=>{
+    const data=await readData(),item=data.salonPhotos?.find(p=>p.id===req.params.id);
+    if(!item||!data.salons.some(s=>s.id===item.salonId&&s.status==="active"))fail("Photo unavailable",404);
+    res.type("image/webp").send(Buffer.from(item.image,"base64"));
+  }));
+  const handle=wrap(async(req,res)=>{
+    const salonId=req.params.salon,branchId=req.query.branchId||null;
+    await authorizeSalon(req,salonId,["owner"],branchId);
+    return mutate(async()=>{
+      const data=await readData();
+      if(branchId&&!data.branches.some(b=>b.id===branchId&&b.salonId===salonId))fail("Invalid branch",403);
+      const match=p=>p.branchId===branchId&&p.salonId===salonId;
+      const all=data.salonPhotos||[],items=all.filter(match);
+      const list=()=>items.map(({id,category})=>({id,category}));
+      if(req.method==="GET")return res.json({limit,bytes,categories,items:list()});
+      const target=req.params.id||req.query.replace,index=target?items.findIndex(p=>p.id===target):items.length;
+      if(index<0)fail("Photo not found",404);
+      if(req.method==="POST"){
+        const category=req.query.category||"Other";
+        if(!categories.includes(category)||index>=limit)fail("Invalid category or limit");
+        const image=(await compress(req.body,bytes)).toString("base64");
+        items.splice(index,target?1:0,{salonId,branchId,id:randomUUID(),category,image});
+      }else{
+        const [item]=items.splice(index,1);
+        if(req.method==="PATCH"){
+          const pos=req.body?.position;
+          if(!Number.isInteger(pos)||pos<0||pos>items.length)fail("Invalid position");
+          items.splice(pos,0,item);
+        }
+      }
+      data.salonPhotos=[...all.filter(p=>!match(p)),...items];await writeData(data);res.json(list());
+    });
+  });
+  app.get(path,handle);
+  app.post(path,express.raw({type:"application/octet-stream",limit:bytes}),handle);
+  app.patch(path+"/:id",handle);
+  app.delete(path+"/:id",handle);
 }

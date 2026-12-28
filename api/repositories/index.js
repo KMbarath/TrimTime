@@ -1,3 +1,4 @@
+import {pgCapacity,checkPgVisit} from "../capacity.js";
 import {APPOINTMENT_SLOT_INTERVAL_MINUTES,validateTransition} from "../scheduling.js";
 import pg from "pg";
 import { databasePoolOptions } from "../config.js";
@@ -37,7 +38,7 @@ export function createRepositories(databaseUrl, options = {}) {
   }
 
   async function availableAppointmentSlots(executor, {
-    salonId, branchId = null, serviceIds, barberId = null, date, excludeAppointmentId = null,
+    salonId, branchId = null, serviceIds, barberId = null, date, excludeAppointmentId = null, booked = [],
   }) {
     const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
     const parsedDate = new Date(`${date || ""}T00:00:00.000Z`);
@@ -99,7 +100,7 @@ export function createRepositories(databaseUrl, options = {}) {
       error.status = 404;
       throw error;
     }
-    const durationMinutes = services.rows.reduce((total, service) => total + Number(service.duration_minutes), 0);
+    const durationMinutes = services.rows.reduce((total, service) => total + Number(booked.find(x=>x.id===service.id)?.durationMinutes??service.duration_minutes), 0);
     const result = await executor.query(
       `WITH request AS (
          SELECT $1::uuid AS salon_id,$2::uuid AS branch_id,$3::date AS booking_date,
@@ -185,7 +186,7 @@ export function createRepositories(databaseUrl, options = {}) {
              AND visit.status IN ('assigned','serving','paused')
              AND COALESCE(visit.started_at,visit.appointment_at,visit.created_at)<slots.end_at
              AND COALESCE(visit.started_at,visit.appointment_at,visit.created_at)
-                 +(COALESCE((SELECT SUM(service.duration_minutes)
+                 +(COALESCE((SELECT SUM(COALESCE((link.booked_service->>'durationMinutes')::int,service.duration_minutes))
                              FROM visit_services link
                              JOIN services service ON service.id=link.service_id
                              WHERE link.visit_id=visit.id),30)
@@ -204,12 +205,13 @@ export function createRepositories(databaseUrl, options = {}) {
        ORDER BY slots.start_at,slots.barber_name`,
       [salonId, effectiveBranchId, date, serviceIds, durationMinutes, barberId, context.rows[0].timezone, excludeAppointmentId, APPOINTMENT_SLOT_INTERVAL_MINUTES],
     );
+    const room=await pgCapacity(executor,salonId,effectiveBranchId,excludeAppointmentId);
     return {
       salonId,
       branchId: effectiveBranchId,
       date,
       durationMinutes,
-      slots: result.rows.map((slot) => ({
+      slots: result.rows.filter(row=>room(+new Date(row.start_at),+new Date(row.end_at))).map((slot) => ({
         barberId: slot.barber_id,
         barberName: slot.barber_name,
         startAt: new Date(slot.start_at).toISOString(),
@@ -263,9 +265,6 @@ export function createRepositories(databaseUrl, options = {}) {
         "DELETE FROM saved_salons WHERE user_id=$1 AND salon_id=$2",
         [userId, salonId],
       ),
-    },
-    branches: {
-      listBySalon: (salonId) => pool.query("SELECT * FROM salon_branches WHERE salon_id=$1 ORDER BY name", [salonId]),
     },
     discovery: {
       list: async ({ coordinates = null, radiusKm = null, includeDemo = false } = {}) => {
@@ -321,7 +320,7 @@ export function createRepositories(databaseUrl, options = {}) {
                 COALESCE(b.longitude,s.longitude) AS longitude,
                 ${distance} AS "distanceKm",
                 COALESCE(b.image_url,s.image_url) AS "imageUrl",
-                ARRAY(SELECT p.id FROM salon_photos p WHERE p.salon_id=s.id ORDER BY p.position,p.id) AS "photoIds",
+                ARRAY(SELECT p.id FROM salon_photos p WHERE p.salon_id=s.id AND (p.branch_id=b.id OR p.branch_id IS NULL) ORDER BY p.branch_id NULLS LAST,p.position,p.id) AS "photoIds",
                 COALESCE((
                   SELECT jsonb_agg(jsonb_build_object(
                     'id',service.id::text,
@@ -426,7 +425,7 @@ export function createRepositories(databaseUrl, options = {}) {
                   FROM queue_entries queue
                   JOIN visits visit ON visit.id=queue.visit_id
                   LEFT JOIN LATERAL (
-                    SELECT SUM(service.duration_minutes)::integer AS minutes
+                    SELECT SUM(COALESCE((visit_service.booked_service->>'durationMinutes')::int,service.duration_minutes))::integer AS minutes
                     FROM visit_services visit_service
                     JOIN services service ON service.id=visit_service.service_id
                     WHERE visit_service.visit_id=visit.id
@@ -454,33 +453,25 @@ export function createRepositories(databaseUrl, options = {}) {
       create: (record) => transaction(async client=>{
         await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",["service-create:"+record.salonId]);
         return client.query(
-        `INSERT INTO services(id,salon_id,branch_id,category_id,name,duration_minutes,price_inr,active)
-        SELECT COALESCE(NULLIF($1,'')::uuid,gen_random_uuid()),$2,$3,$4,$5,$6,$7,$8
+        `INSERT INTO services(id,salon_id,branch_id,category_id,name,duration_minutes,price_inr,active,description)
+        SELECT COALESCE(NULLIF($1,'')::uuid,gen_random_uuid()),$2,$3,$4,$5,$6,$7,$8,$9
         WHERE ($3::uuid IS NULL OR EXISTS(SELECT 1 FROM salon_branches WHERE id=$3 AND salon_id=$2))
           AND NOT EXISTS (SELECT 1 FROM services WHERE salon_id=$2 AND ($3 IS NULL OR branch_id IS NULL OR branch_id=$3)
             AND lower(trim(regexp_replace(name,'[[:space:]]+',' ','g')))=lower(trim(regexp_replace($5,'[[:space:]]+',' ','g'))))
         ON CONFLICT(id) DO NOTHING RETURNING *`,
-        [record.id || "",record.salonId,record.branchId||null,record.categoryId||null,record.name,Number(record.duration || record.durationMinutes || 30),Number(record.price || record.priceInr || 0),record.active !== false]);
+        [record.id || "",record.salonId,record.branchId||null,record.categoryId||null,record.name,Number(record.duration || record.durationMinutes || 30),Number(record.price || record.priceInr || 0),record.active !== false,record.description||null]);
       }),
       update: (serviceId,updates,actorId) => transaction(async (client) => {
         const service=await client.query("SELECT salon_id FROM services WHERE id=$1 FOR UPDATE",[serviceId]);
         if (!service.rowCount) { const error=new Error("Service not found"); error.status=404; throw error; }
         const salonId=service.rows[0].salon_id;
         await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",[`salon:${salonId}:queue`]);
-        if (updates.durationMinutes!==undefined) {
-          const futureBookings=await client.query(
-            `SELECT id FROM appointments
-             WHERE $1::uuid=ANY(service_ids)
-               AND starts_at>=now()
-               AND status NOT IN ('cancelled','no_show','completed')
-             LIMIT 1`,
-            [serviceId],
-          );
-          if (futureBookings.rowCount) {
-            const error=new Error("Service duration cannot change while it is used by a future appointment");
-            error.status=409;
-            throw error;
-          }
+        if(updates.name){
+          await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",["service-create:"+salonId]);
+          const duplicate=await client.query(`SELECT 1 FROM services s JOIN services current_service ON current_service.id=$1
+            WHERE s.salon_id=$2 AND s.id<>$1 AND (s.branch_id IS NULL OR current_service.branch_id IS NULL OR s.branch_id=current_service.branch_id)
+            AND lower(trim(regexp_replace(s.name,'[[:space:]]+',' ','g')))=lower(trim(regexp_replace($3,'[[:space:]]+',' ','g')))`,[serviceId,salonId,updates.name]);
+          if(duplicate.rowCount)throw Object.assign(Error("Service already exists"),{status:409});
         }
         const result=await client.query(
           `UPDATE services SET
@@ -488,11 +479,12 @@ export function createRepositories(databaseUrl, options = {}) {
              duration_minutes=COALESCE($3,duration_minutes),
              price_inr=COALESCE($4,price_inr),
              active=COALESCE($5,active),
+             description=COALESCE($8,description),
              category_id=CASE WHEN $6 THEN $7::uuid ELSE category_id END,
              updated_at=now()
            WHERE id=$1 RETURNING *`,
           [serviceId,updates.name??null,updates.durationMinutes??null,updates.priceInr??null,updates.active??null,
-            Object.hasOwn(updates,"categoryId"),updates.categoryId??null],
+            Object.hasOwn(updates,"categoryId"),updates.categoryId??null,updates.description??null],
         );
         await client.query(
           "INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'service_updated','service',$3,$4)",
@@ -507,7 +499,7 @@ export function createRepositories(databaseUrl, options = {}) {
       create: (record) => transaction(async client=>{
         await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",["team:"+record.salonId]);
         const existing=await client.query("SELECT id FROM barbers WHERE salon_id=$1 AND branch_id IS NOT DISTINCT FROM $2 AND lower(trim(name))=lower(trim($3::text))",[record.salonId,record.branchId||null,record.name]);
-        if(existing.rowCount) return {rowCount:0,rows:[]};
+        if(existing.rowCount || (record.contactPhone&&(await client.query("SELECT 1 FROM barbers WHERE salon_id=$1 AND contact_phone=$2",[record.salonId,record.contactPhone])).rowCount)) return {rowCount:0,rows:[]};
         const saved=await client.query(
         `INSERT INTO barbers(id,salon_id,branch_id,user_id,name,active)
          SELECT COALESCE(NULLIF($1,'')::uuid,gen_random_uuid()),$2,$3,$4,$5,true
@@ -517,6 +509,12 @@ export function createRepositories(databaseUrl, options = {}) {
         if(saved.rowCount && record.serviceIds?.length){
           const skills=await client.query("INSERT INTO barber_services(barber_id,service_id) SELECT $1,id FROM services WHERE id=ANY($2::uuid[]) AND salon_id=$3 AND active AND (branch_id IS NULL OR branch_id=$4)",[saved.rows[0].id,record.serviceIds,record.salonId,record.branchId||null]);
           if(skills.rowCount!==record.serviceIds.length) throw Object.assign(new Error("Invalid service for barber"),{status:400});
+        }
+        if(saved.rowCount){
+          const barber=saved.rows[0].id;
+          await client.query("UPDATE barbers SET contact_phone=$2,avatar=$3 WHERE id=$1",[barber,record.contactPhone,record.avatar]);
+          if(record.useBusinessHours)await client.query("INSERT INTO barber_schedules(barber_id,weekday,starts_at,ends_at) SELECT $1,weekday,opens_at,closes_at FROM salon_working_hours WHERE salon_id=$2 AND branch_id=$3",[barber,record.salonId,record.branchId]);
+          else for(const h of record.schedules||[])await client.query("INSERT INTO barber_schedules(barber_id,weekday,starts_at,ends_at) VALUES($1,$2,$3,$4)",[barber,h.weekday,h.startsAt,h.endsAt]);
         }
         return saved;
       }),
@@ -598,6 +596,13 @@ export function createRepositories(databaseUrl, options = {}) {
         [salonId,policy]),
     },
     branches: {
+      chairs:(salon,branch,actor,config)=>transaction(async db=>{
+        await requireBranchOwner(db,salon,actor,branch);
+        await db.query("SELECT pg_advisory_xact_lock(hashtext($1))",["salon:"+salon+":queue"]);
+        const room=await pgCapacity(db,salon,branch,null,null,config);
+        if(!room(Date.now(),Infinity,0))throw Object.assign(Error("Existing reservations need more chairs"),{status:409});
+        return db.query("UPDATE salon_branches SET chair_count=$3,unavailable_chairs=$4 WHERE salon_id=$1 AND id=$2 RETURNING *",[salon,branch,config.chairCount,config.unavailableChairs]);
+      }),
       listBySalon: (salonId, branchId = null) => pool.query(
         `SELECT * FROM salon_branches
          WHERE salon_id=$1 AND ($2::uuid IS NULL OR id=$2)
@@ -612,14 +617,19 @@ export function createRepositories(databaseUrl, options = {}) {
           error.status = 404;
           throw error;
         }
+        if((await client.query("SELECT 1 FROM salon_branches WHERE salon_id=$1 AND lower(trim(name))=lower($2)",[salonId,branch.name])).rowCount)throw Object.assign(Error("Duplicate branch name"),{status:409});
+        for(const source of [branch.copyServicesFrom,branch.copyHoursFrom])if(source&&!(await client.query("SELECT 1 FROM salon_branches WHERE id=$1 AND salon_id=$2",[source,salonId])).rowCount)throw Object.assign(Error("Invalid source branch"),{status:403});
         const created = await client.query(
           `INSERT INTO salon_branches(
-             id,salon_id,name,address,timezone,latitude,longitude,locality,city,pin_code
-           ) VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+             id,salon_id,name,address,timezone,latitude,longitude,locality,city,pin_code,chair_count
+           ) VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
           [salonId, branch.name, branch.address || null, branch.timezone,
             branch.latitude ?? null, branch.longitude ?? null, branch.locality || null,
-            branch.city || null, branch.pinCode || null],
+            branch.city || null, branch.pinCode || null,branch.chairCount],
         );
+        const dest=created.rows[0].id;
+        if(branch.copyServicesFrom)await client.query("INSERT INTO services(id,salon_id,branch_id,category_id,name,duration_minutes,price_inr,active,description) SELECT gen_random_uuid(),salon_id,$1,category_id,name,duration_minutes,price_inr,true,description FROM services WHERE branch_id=$2 AND salon_id=$3 AND active",[dest,branch.copyServicesFrom,salonId]);
+        if(branch.copyHoursFrom)await client.query("INSERT INTO salon_working_hours(id,salon_id,branch_id,weekday,opens_at,closes_at) SELECT gen_random_uuid(),salon_id,$1,weekday,opens_at,closes_at FROM salon_working_hours WHERE branch_id=$2 AND salon_id=$3",[dest,branch.copyHoursFrom,salonId]);
         await client.query(
           `INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details)
            VALUES(gen_random_uuid(),$1,$2,'salon_branch_created','branch',$3,$4)`,
@@ -833,7 +843,7 @@ export function createRepositories(databaseUrl, options = {}) {
         );
         if (!bookingDate.rowCount) { const error=new Error("Salon not found"); error.status=404; throw error; }
         const availability=await availableAppointmentSlots(client,{
-          salonId:appointment.salon_id,branchId,serviceIds,barberId,date:bookingDate.rows[0].date,excludeAppointmentId:id,
+          salonId:appointment.salon_id,branchId,serviceIds,barberId,date:bookingDate.rows[0].date,excludeAppointmentId:id,booked:appointment.service_snapshot||[],
         });
         const requestedStart=new Date(start).getTime();
         const slot=availability.slots.find((item)=>new Date(item.startAt).getTime()===requestedStart);
@@ -931,6 +941,7 @@ export function createRepositories(databaseUrl, options = {}) {
            FOR SHARE`,[ids,row.salon_id,row.branch_id,row.assigned_barber_id]);
         if (valid.rowCount!==ids.length) throw Object.assign(new Error("Service unavailable for this visit"),{status:400});
         await client.query("INSERT INTO visit_services(visit_id,service_id) SELECT $1,unnest($2::uuid[]) ON CONFLICT DO NOTHING",[id,ids]);
+        await checkPgVisit(client,row);
         await client.query("INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'services_added','visit',$3,$4)",[visit.rows[0].salon_id,actorId,id,{serviceIds}]);
         return (await client.query("SELECT * FROM visits WHERE id=$1",[id])).rows[0];
       }),

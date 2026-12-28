@@ -57,8 +57,8 @@ export function barberHasConflict(data, barberId, start, end) {
 
 export function visitDuration(data, visit) {
   const serviceIds = visit.serviceIds?.length ? visit.serviceIds : (visit.serviceId ? [visit.serviceId] : []);
-  const services = (data.services || []).filter((service) => serviceIds.includes(service.id));
-  const base = services.reduce((total, service) => total + Number(service.duration || 30), 0);
+  const services = (visit.serviceSnapshot?.length?visit.serviceSnapshot:data.services||[]).filter((service) => serviceIds.includes(service.id));
+  const base = services.reduce((total, service) => total + Number(service.durationMinutes ?? service.duration ?? 30), 0);
   return Number(visit.durationExtensionMinutes || 0) + (base || Number(visit.durationMinutes || 30));
 }
 
