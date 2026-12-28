@@ -3062,7 +3062,7 @@ function OwnerHelp({salon,back}){
   </form>;
 }
 
-function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoading, onSwitchWorkspace }) {
+function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, user, refresh, setPage, signOut, dataLoading, onSwitchWorkspace }) {
   const [salonId, setSalonId] = useState("");
   const [queue, setQueue] = useState([]);
   const [ownerSnapshot, setOwnerSnapshot] = useState(null);
@@ -4449,6 +4449,30 @@ function OwnerWorkspace({ page, data, user, refresh, setPage, signOut, dataLoadi
   }).join(" ");
   const greeting = greetingHour < 12 ? "Good morning" : greetingHour < 17 ? "Good afternoon" : "Good evening";
   const greetingName = (user?.displayName || user?.name || "").trim().split(/\s+/)[0];
+
+  useLayoutEffect(()=>{
+    ownerContext.current=salon?{...salon,isOpen:ownerSnapshot?.isOpen}:null;
+    return ()=>{ownerContext.current=null;};
+  },[salon,ownerSnapshot,ownerContext]);
+  useEffect(()=>{
+    if(!quickAction||quickAction.page!==page||user.role!=="owner")return;
+    clearQuickAction(null);
+    setError("");setSuccess("");setSelectedVisitId("");setSelectedAppointmentId("");
+    setVisitMode(null);setOwnerReschedulingAppointmentId("");
+    switch(quickAction.id){
+      case "service":
+        setOwnerCategorySheetOpen(false);setEditingServiceId("");setServiceToast("");setOwnerServiceSheetOpen(true);break;
+      case "hours": editSettings("hours");break;
+      case "branch": editSettings("profile");break;
+      case "barber": setTeamPage("add");setTimeAway("");break;
+      case "walk": setVisitMode("walk_in");break;
+      case "appointment":
+        setOwnerAppointmentDate(dateAtTimezone(salon?.timezone||"Asia/Kolkata"));
+        setOwnerAppointmentCustomer("");setOwnerAppointmentServiceId("");setOwnerAppointmentBarberId("");
+        setOwnerAppointmentSlot(null);setVisitMode("appointment");break;
+    }
+    window.scrollTo(0,0);
+  },[page,quickAction,clearQuickAction,user.role,salon?.timezone]);
 
   if (salonId && (branchesLoading || branches.some(b=>b.salonId!==salonId)) && page!=="owner-account") return <section className="owner-page" role="status">Loading branches…</section>;
   if(page==="owner-alerts"){

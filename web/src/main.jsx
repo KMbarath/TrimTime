@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { refreshSession, request, endSession, setWorkspaceMode as setApiWorkspaceMode } from "./api.js";
+import QuickAdd from "./components/QuickAdd.jsx";
 import SignIn from "./components/SignIn.jsx";
 import {
   AccountWorkspace,
@@ -180,6 +181,10 @@ function App() {
   const [data, setData] = useState(emptyData);
   const [dataLoaded, setDataLoaded] = useState(false);
   const [overview, setOverview] = useState(null);
+  const [quickSalon,setQuickSalon]=useState(null);
+  const [quickAction,setQuickAction]=useState(null);
+  const ownerContext=useRef(null);
+  const closeQuick=React.useCallback(()=>setQuickSalon(null),[]);
   const [page, setPage] = useState("discover");
   const [qrLaunchCode, setQrLaunchCode] = useState("");
   const restoreScroll = useRef(0);
@@ -194,6 +199,7 @@ function App() {
     try { return localStorage.getItem("trimtime.locale") === "ta" ? "ta" : "en"; }
     catch { return "en"; }
   });
+  useEffect(closeQuick,[page,user?.id,workspaceMode,closeQuick]);
   const refreshPromise = useRef(null);
   const refreshAgain = useRef(false);
   const workspaceScope = useRef(null);
@@ -596,7 +602,7 @@ function App() {
   if (activeRole === "customer") {
     workspace = <CustomerWorkspace onMobileVerified={phone => setUser(current => current?.id === user.id ? { ...current, phone } : current)} page={currentPage} data={data} user={workspaceUser} refresh={refresh} setPage={navigatePage} signOut={signOut} dataLoading={!dataLoaded} syncError={error} lastRefreshAt={lastRefreshAt} qrLaunchCode={qrLaunchCode} setQrLaunchCode={setQrLaunchCode} hasOwnerAccess={hasOwnerAccess} onSwitchWorkspace={switchWorkspace} onSalonCreated={enterOwnerWorkspaceAfterCreation} />;
   } else if (activeRole === "owner" || activeRole === "staff") {
-    workspace = <OwnerWorkspace page={currentPage} data={activeRole === "owner" ? { ...data, salons: ownerSalons } : data} user={workspaceUser} refresh={refresh} setPage={navigatePage} signOut={signOut} dataLoading={!dataLoaded} onSwitchWorkspace={switchWorkspace} />;
+    workspace = <OwnerWorkspace ownerContext={ownerContext} quickAction={quickAction} clearQuickAction={setQuickAction} page={currentPage} data={activeRole === "owner" ? { ...data, salons: ownerSalons } : data} user={workspaceUser} refresh={refresh} setPage={navigatePage} signOut={signOut} dataLoading={!dataLoaded} onSwitchWorkspace={switchWorkspace} />;
   } else if (activeRole === "barber") {
     workspace = <BarberWorkspace page={currentPage} data={data} user={workspaceUser} refresh={refresh} setPage={navigatePage} signOut={signOut} dataLoading={!dataLoaded} />;
   } else if (activeRole === "super_admin") {
@@ -653,20 +659,27 @@ function App() {
           </div>
         </header>}
         <Feedback error={error} onDismiss={() => setError("")} />
-        <main className="main-content">
+        <main className="main-content" inert={quickSalon?true:undefined}>
           {workspace}
         </main>
-        <nav className={`mobile-nav ${activeRole === "customer" ? "customer-bottom-nav" : ""}`} aria-label="Mobile navigation">
-          {navigation.map((item, index) => (
+        {activeRole==="owner"&&quickSalon&&<QuickAdd salon={quickSalon} onClose={closeQuick} onChoose={action=>{
+          closeQuick();setQuickAction(action);navigatePage(action.page);
+        }}/>}
+        <nav className={`mobile-nav ${activeRole==="owner"?"owner-quick-nav":""} ${activeRole === "customer" ? "customer-bottom-nav" : ""}`} aria-label="Mobile navigation">
+          {navigation.map((item, index) => <React.Fragment key={item.id}>
+            {activeRole==="owner"&&index===2&&<button type="button" className="quick-trigger" aria-expanded={!!quickSalon} aria-controls="quick-add" aria-haspopup="dialog"
+              disabled={!ownerSalons.length} onClick={()=>setQuickSalon(quickSalon?null:ownerContext.current)}>
+              <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><path d="M3 12h18M12 3v18"/></svg></span>Add
+            </button>}
             <button
               className={activeNavigationPage === item.id ? "active" : ""}
               key={item.id}
-              onClick={() => navigatePage(item.id)}
+              onClick={() => {closeQuick();navigatePage(item.id)}}
               aria-current={activeNavigationPage === item.id ? "page" : undefined}
             >
               <span>{["customer", "owner", "staff"].includes(activeRole) ? <NavigationIcon id={item.id} /> : String(index + 1).padStart(2, "0")}</span>{activeRole === "customer" ? translate(customerLocale, item.label) : ["owner-setup", "owner-home", "owner-queue", "owner-appointments","owner-team","owner-schedules","owner-photos","owner-salons","owner-qr","owner-reports","owner-more","owner-alerts","owner-branches","owner-help"].includes(currentPage) && item.id === "owner-home" ? "Home" : item.label}
             </button>
-          ))}
+          </React.Fragment>)}
         </nav>
       </div>
     </div>
