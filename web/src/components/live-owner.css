@@ -1,29 +1,29 @@
-.lq{background:#f6f5fa;min-height:100dvh;padding:17px 16px calc(105px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:11px;color:#18182f;font-size:14px}
+.lq{background:var(--cream);min-height:100dvh;padding:17px 16px calc(105px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:11px;color:var(--navy);font-size:14px}
 .lq button{background:none;border:0;padding:0;font:inherit;color:inherit;cursor:pointer}
 .lq :is(header,.lq-sync,.lq-stats,.lq-actions,.lq-search,nav,.lq-title){display:flex;align-items:center;justify-content:space-between;gap:8px}
 .lq h1{font-size:22px;letter-spacing:-.7px;margin:0 0 5px}
-.lq header select{background:none;border:none;color:#585765;font:inherit;max-width:75vw;padding:0}
+.lq header select{background:none;border:none;color:var(--muted);font:inherit;max-width:75vw;padding:0}
 .lq svg{width:25px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
-.lq-sync,.lq-title{color:#636273;font-size:13px}
-.lq-sync span{color:#00874b}.lq-sync .bad{color:#ac382b}
-.lq-stats button{background:#ede1ff;border-radius:14px;flex:1;text-align:left;padding:12px 10px;white-space:nowrap;font-size:clamp(12px,3.6vw,15px)}
-.lq-stats b{display:block;color:#7527e9;font-size:23px;margin-bottom:4px}
-.lq-stats button:nth-child(2){background:#dfeaff}.lq-stats button:nth-child(2) b{color:#235cff}
-.lq-stats button:last-child{background:#dcf5e6}.lq-stats button:last-child b{color:#00864b}
-.lq-actions button{flex:1;height:48px;border:1px solid #ddd;border-radius:12px;background:white;font-weight:650;font-size:16px}
-.lq-actions button:first-child{background:#ffda23;border:none}
-.lq-search{background:white;padding:0 10px;border-radius:12px;color:#77788c}
+.lq-sync,.lq-title{color:var(--muted);font-size:13px}
+.lq-sync span{color:var(--success)}.lq-sync .bad{color:var(--danger)}
+.lq-stats button{background:var(--sandal);border-radius:14px;flex:1;text-align:left;padding:12px 10px;white-space:nowrap;font-size:clamp(12px,3.6vw,15px)}
+.lq-stats b{display:block;color:var(--navy);font-size:23px;margin-bottom:4px}
+.lq-stats button:nth-child(2){background:var(--sandal)}.lq-stats button:nth-child(2) b{color:var(--navy)}
+.lq-stats button:last-child{background:var(--available)}.lq-stats button:last-child b{color:var(--success)}
+.lq-actions button{flex:1;height:48px;border:1px solid var(--line);border-radius:12px;background:white;font-weight:650;font-size:16px}
+.lq-actions button:first-child{background:var(--orange);border:none}
+.lq-search{background:white;padding:0 10px;border-radius:12px;color:var(--muted)}
 .lq-search input{min-width:0;flex:1;border:0;background:white;font:inherit;font-size:16px;height:44px}
-.lq-search button{color:#7926df}
+.lq-search button{color:var(--navy)}
 .lq nav button{flex:auto;padding:10px 5px;border-radius:24px}
-.lq nav button[aria-pressed=true],.lq .lq-next{background:#7628e4;color:white}
-.lq-title b{font-size:16px;color:#17162c}
+.lq nav button[aria-pressed=true],.lq .lq-next{background:var(--navy);color:white}
+.lq-title b{font-size:16px;color:var(--navy)}
 .lq article{background:white;border-radius:16px;padding:13px}
 .lq .lq-row{display:grid;grid-template-columns:67px 1fr auto;align-items:center;gap:10px;text-align:left;width:100%;font-size:16px}
-.lq-row span:first-child{font-size:13px;text-align:center;border-radius:10px;background:#f1e8ff;padding:10px 2px;color:#626071;overflow-wrap:anywhere}
-.lq-row b{display:block;color:#7628e4;font-size:17px;margin-top:4px}
+.lq-row span:first-child{font-size:13px;text-align:center;border-radius:10px;background:var(--sandal);padding:10px 2px;color:var(--muted);overflow-wrap:anywhere}
+.lq-row b{display:block;color:var(--navy);font-size:17px;margin-top:4px}
 .lq-row span:nth-child(2){min-width:0;overflow-wrap:anywhere}
-.lq-row small{display:block;color:#656375;margin-top:4px;font-size:13px}
+.lq-row small{display:block;color:var(--muted);margin-top:4px;font-size:13px}
 .lq-row span:last-child{text-align:right;font-weight:600;font-size:14px}
-.lq-row span:last-child small{color:#7927e8;font-weight:500}
+.lq-row span:last-child small{color:var(--navy);font-weight:500}
 .lq .lq-next{width:100%;height:42px;border-radius:10px;margin-top:12px;font-weight:650}

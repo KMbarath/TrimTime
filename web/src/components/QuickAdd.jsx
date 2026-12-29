@@ -39,7 +39,7 @@ export default function QuickAdd({salon,onChoose,onClose}){
   return <div className="quick-overlay" onClick={e=>{if(e.target===e.currentTarget)onClose()}}>
     <div className="quick-brand" aria-hidden="true">
       <svg viewBox="0 0 24 24" width="26" height="26" stroke="currentColor" strokeWidth="2" fill="none" strokeLinecap="round"><path d={setup[0][3]}/></svg>
-      <strong>Trim<span>Time</span></strong>
+      <strong>BYS</strong>
       {typeof salon.isOpen==="boolean"&&<small data-open={salon.isOpen}>{salon.isOpen?"Open":"Closed"}</small>}
     </div>
     <section id="quick-add" role="dialog" aria-labelledby="quick-title">

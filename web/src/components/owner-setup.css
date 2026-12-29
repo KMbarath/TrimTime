@@ -1,44 +1,44 @@
-.owner-page.setup{background:white;color:#141318;padding:16px 17px calc(116px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:14px;min-height:100dvh}
+.owner-page.setup{background:white;color:var(--navy);padding:16px 17px calc(116px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:14px;min-height:100dvh}
 .setup :is(form,aside){display:grid;gap:13px;min-width:0}
 .setup :is(header,.line,.stats,.skills){display:flex;align-items:center;gap:9px;width:100%}
 .setup :is(h1,h2,strong,small){margin:0;line-height:1.35}
 .setup h1{font-size:20px}.setup h2,.setup strong{font-size:16px;font-weight:650}
-.setup label,.setup small,.setup p{font-size:14px;color:#626067;display:block;margin:0}
+.setup label,.setup small,.setup p{font-size:14px;color:var(--muted);display:block;margin:0}
 .setup small{font-size:13px;font-weight:400}
-.setup :is(input:not([type=checkbox],[type=file]),select,textarea){width:100%;min-width:0;border:1px solid #dedce2;background:white;padding:8px 14px;min-height:41px;border-radius:24px;font:inherit;color:#17141e;margin-top:6px}
+.setup :is(input:not([type=checkbox],[type=file]),select,textarea){width:100%;min-width:0;border:1px solid var(--line);background:white;padding:8px 14px;min-height:41px;border-radius:24px;font:inherit;color:var(--navy);margin-top:6px}
 .setup :is(textarea,select){border-radius:12px}
 .setup button{border:0;background:none;padding:0;color:inherit;font:inherit;cursor:pointer}
 .setup header button{font:32px/1 Arial;width:24px}
-.setup :is(.save,.manage,.locate){width:100%;min-height:48px;border-radius:13px;font-size:16px;font-weight:650;background:#ffda28;color:#181339}
-.setup .locate{background:#6c2be6;color:white}.setup .manage,.setup aside,.setup svg{background:#f1e8ff;color:#7025ef}
-.setup aside{padding:14px;color:#141318;border-radius:18px}
+.setup :is(.save,.manage,.locate){width:100%;min-height:48px;border-radius:13px;font-size:16px;font-weight:650;background:var(--orange);color:var(--navy)}
+.setup .locate{background:var(--navy);color:white}.setup .manage,.setup aside,.setup svg{background:var(--sandal);color:var(--navy)}
+.setup aside{padding:14px;color:var(--navy);border-radius:18px}
 .setup .line strong{flex:1;text-align:left;overflow-wrap:anywhere}
-.setup .line button{border:1px solid #ddd;border-radius:50%;width:36px;height:36px}
+.setup .line button{border:1px solid var(--line);border-radius:50%;width:36px;height:36px}
 .setup svg{width:43px;height:43px;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round;fill:none;padding:10px;border-radius:12px}
 .setup .portrait{text-align:center;cursor:pointer}
 .setup .portrait :is(svg,img){display:block;margin:0 auto 5px;width:70px;height:70px;border-radius:50%;padding:18px}
 .setup .portrait img{padding:0}
 .setup .skills{flex-wrap:wrap;gap:7px}
-.setup .skills label{display:flex;align-items:center;padding:9px;background:#f7f6fa;border-radius:22px;color:#141318;cursor:pointer}
-.setup .skills label:has(:checked){background:#eee1ff}
-.setup input[type=checkbox]{accent-color:#141318;width:19px;height:19px;flex-shrink:0;margin:0}
+.setup .skills label{display:flex;align-items:center;padding:9px;background:var(--cream);border-radius:22px;color:var(--navy);cursor:pointer}
+.setup .skills label:has(:checked){background:var(--sandal)}
+.setup input[type=checkbox]{accent-color:var(--navy);width:19px;height:19px;flex-shrink:0;margin:0}
 .setup .skills input{appearance:none;width:0;height:18px}
 .setup .skills input:checked{width:19px}
-.setup .skills input:checked:after{content:"✓";color:#7225ff;font-size:17px}
+.setup .skills input:checked:after{content:"✓";color:var(--navy);font-size:17px}
 .setup .skills label:focus-within{outline:2px solid purple}
-.setup article{border:1px solid #dedce2;border-radius:17px;padding:13px}
-.setup .stats{justify-content:space-around;border-top:1px solid #eee;margin:14px 0;padding-top:14px;text-align:center}
+.setup article{border:1px solid var(--line);border-radius:17px;padding:13px}
+.setup .stats{justify-content:space-around;border-top:1px solid var(--line);margin:14px 0;padding-top:14px;text-align:center}
 .setup .stats strong{font-size:20px}
-.setup .open{color:green;background:#dcfbe7;padding:3px 7px;border-radius:16px}
-.setup [role=alert]{color:#aa1834}
+.setup .open{color:green;background:var(--available);padding:3px 7px;border-radius:16px}
+.setup [role=alert]{color:var(--danger)}
 .setup button:disabled{opacity:.6}
 .setup .salon-media{display:grid;gap:12px}
 .salon-media .gallery{display:grid;gap:9px;grid-template-columns:repeat(2,minmax(0,1fr))}
-.salon-media .pick{position:relative;display:grid;place-items:center;background:#f3ecff;color:#6b26e6;border-radius:14px;border:1px solid #cfb7ff;min-height:105px;font-weight:600}
+.salon-media .pick{position:relative;display:grid;place-items:center;background:var(--sandal);color:var(--navy);border-radius:14px;border:1px solid var(--line);min-height:105px;font-weight:600}
 .salon-media .pick input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
 .salon-media .tile img{width:100%;height:148px;object-fit:cover;border-radius:14px}
 .salon-media .gallery img{height:114px}
-.salon-media :is(summary,button:not(.save)){font-size:13px;padding:6px;color:#6825d9}
+.salon-media :is(summary,button:not(.save)){font-size:13px;padding:6px;color:var(--navy)}
 .salon-media fieldset{min-width:0;border:none;padding:0}
 .salon-media .line .pick,.salon-media fieldset .pick{min-height:42px;flex:1}
 .owner-page.setup form label input:is([type=tel],[name=name], [name=phone]){border-radius:24px;min-height:40px}
@@ -51,7 +51,7 @@
   .setup .salon-media .line label:has(select){display:flex;align-items:center;gap:5px;max-width:68%}
   .setup .salon-media select{margin:0;padding:5px}
   .setup .salon-media summary{padding:3px}
-  .setup form label input[type=checkbox]:not([name=skill]){appearance:none;border:1px solid #ccc;border-radius:50%;display:grid;place-content:center}
-  .setup form label input[type=checkbox]:not([name=skill]):checked{background:#151515;border-color:#151515}
+  .setup form label input[type=checkbox]:not([name=skill]){appearance:none;border:1px solid var(--line);border-radius:50%;display:grid;place-content:center}
+  .setup form label input[type=checkbox]:not([name=skill]):checked{background:var(--navy);border-color:var(--navy)}
   .setup form label input[type=checkbox]:not([name=skill]):checked:after{content:"✓";color:white;font-weight:bold}
 }

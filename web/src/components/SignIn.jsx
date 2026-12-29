@@ -213,19 +213,19 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
     <main className={`auth-page auth-page--${mode}${stage === "verify" ? " auth-stage-verify" : ""}`}>
       {mode === "signin" ? (
         <div className="auth-hero">
-          <div className="auth-brand"><span className="auth-scissors" aria-hidden="true">✂</span><strong>Trim<span>Time</span></strong></div>
+          <div className="auth-brand"><span className="auth-scissors" aria-hidden="true">✂</span><strong>BYS</strong></div>
           <span className="auth-hero-clock" aria-hidden="true"><span>✂</span></span>
           <h1>{locale === "ta" ? <>உங்கள் மிடுக்கு.<br />உங்கள் நடை.</> : <>Your time.<br />Your style.</>}</h1>
         </div>
       ) : (
         <>
           <header className="auth-signup-header">
-            <div className="auth-brand auth-brand-compact"><span className="auth-scissors" aria-hidden="true">✂</span><strong>Trim<span>Time</span></strong></div>
+            <div className="auth-brand auth-brand-compact"><span className="auth-scissors" aria-hidden="true">✂</span><strong>BYS</strong></div>
           </header>
           {stage === "details" && <div className="auth-signup-heading">
             <span className="auth-signup-icon" aria-hidden="true">✂</span>
             <h1><span>Good hair.</span><br /><strong>Great timing.</strong></h1>
-            <p>Get started with TrimTime.</p>
+            <p>Book Your Saloon</p>
           </div>}
         </>
       )}
@@ -239,7 +239,7 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
             ? `Enter the 6-digit code sent to ${identifier}`
             : linking ? "Verify your mobile before booking or joining a queue."
             : mode === "signup"
-              ? "Create your TrimTime account."
+              ? "Create your BYS account."
             : locale === "ta" ? "உங்கள் அடுத்த சேவையை முன்பதிவு செய்ய உள்நுழைக." : "Sign in to book your next look."}
         </p>
 
@@ -401,7 +401,7 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
         {import.meta.env.DEV && developmentCode && <p className="dev-code">Development code: <strong>{developmentCode}</strong></p>}
         {!linking && (stage === "details" || error) && (
           <p className="auth-mode-switch">
-            {mode === "signup" ? "Already registered?" : locale === "ta" ? "TrimTime-க்கு புதியவரா?" : "New to TrimTime?"}{" "}
+            {mode === "signup" ? "Already registered?" : locale === "ta" ? "BYS-க்கு புதியவரா?" : "New to BYS?"}{" "}
             <button type="button" disabled={busy} onClick={() => chooseMode(mode === "signup" ? "signin" : "signup")}>
               {mode === "signup" ? "Sign in" : "Create account"}
             </button>
@@ -415,23 +415,23 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
               : "By continuing, you agree to our Terms of Service and Privacy Policy."}
         </p>
         {customerTermsOpen && (
-          <BottomSheet title="TrimTime Customer Terms & Conditions" className="customer-terms-sheet" onClose={() => setCustomerTermsOpen(false)}>
+          <BottomSheet title="BYS Customer Terms & Conditions" className="customer-terms-sheet" onClose={() => setCustomerTermsOpen(false)}>
             <article className="customer-terms-content" ref={customerTermsContentRef} onScroll={(event) => {
               const element = event.currentTarget;
               if (element.scrollHeight - element.scrollTop - element.clientHeight < 24) setCustomerTermsReachedEnd(true);
             }}>
-              <p><strong>Welcome to TrimTime!</strong></p>
-              <p>TrimTime is an online platform that allows customers to discover nearby barber shops, explore services, check availability, book appointments and manage bookings.</p>
-              <p>By creating an account or using TrimTime, you agree to the following Terms &amp; Conditions.</p>
+              <p><strong>Welcome to BYS!</strong></p>
+              <p>BYS is an online platform that allows customers to discover nearby barber shops, explore services, check availability, book appointments and manage bookings.</p>
+              <p>By creating an account or using BYS, you agree to the following Terms &amp; Conditions.</p>
 
               <h3>1. Acceptance of Terms</h3>
-              <p>By registering or using TrimTime, you confirm that you have read and understood these terms, agree to comply with applicable policies, are legally capable of entering an agreement, and will provide accurate information.</p>
+              <p>By registering or using BYS, you confirm that you have read and understood these terms, agree to comply with applicable policies, are legally capable of entering an agreement, and will provide accurate information.</p>
 
               <h3>2. Account Registration</h3>
-              <ul><li>Provide accurate registration information.</li><li>Protect login credentials and report suspected unauthorized access.</li><li>Do not create accounts using another person's identity without authorization.</li><li>TrimTime may suspend misuse or false-account activity.</li></ul>
+              <ul><li>Provide accurate registration information.</li><li>Protect login credentials and report suspected unauthorized access.</li><li>Do not create accounts using another person's identity without authorization.</li><li>BYS may suspend misuse or false-account activity.</li></ul>
 
               <h3>3. Booking Appointments</h3>
-              <p>Availability depends on schedules supplied by registered barber shops. Confirmation is displayed or communicated through TrimTime. Review service, price, barber and appointment details before confirming.</p>
+              <p>Availability depends on schedules supplied by registered barber shops. Confirmation is displayed or communicated through BYS. Review service, price, barber and appointment details before confirming.</p>
 
               <h3>4. Cancellation and Rescheduling</h3>
               <p>Cancellation and rescheduling follow the applicable shop policy. Repeated no-shows or misuse may lead to booking restrictions. Refund eligibility depends on the disclosed payment and cancellation policy.</p>
@@ -440,7 +440,7 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
               <p>Pay at the shop or through supported online methods. Advance payments and deposits must be disclosed before payment. Refund processing time depends on providers and banks.</p>
 
               <h3>6. Barber Shop Services</h3>
-              <p>Registered shops independently provide services. TrimTime connects customers and shops but does not guarantee service quality or outcomes.</p>
+              <p>Registered shops independently provide services. BYS connects customers and shops but does not guarantee service quality or outcomes.</p>
 
               <h3>7. Customer Responsibilities</h3>
               <ul><li>Do not provide false information or make fraudulent bookings.</li><li>Do not misuse offers, threaten staff or customers, access another account, damage systems or use the platform unlawfully.</li></ul>
@@ -449,25 +449,25 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
               <p>Location permission helps identify nearby shops and directions. You may disable it and search manually.</p>
 
               <h3>9. Notifications and Communication</h3>
-              <p>TrimTime may send confirmations, reminders, cancellations and account notices. Promotional messages follow applicable consent and preference settings.</p>
+              <p>BYS may send confirmations, reminders, cancellations and account notices. Promotional messages follow applicable consent and preference settings.</p>
 
               <h3>10. Account Suspension and Termination</h3>
-              <p>TrimTime may suspend or terminate an account for violations, fraud, abuse, unlawful use or security threats. Account deletion requests may be submitted through settings or support.</p>
+              <p>BYS may suspend or terminate an account for violations, fraud, abuse, unlawful use or security threats. Account deletion requests may be submitted through settings or support.</p>
 
               <h3>11. Limitation of Liability</h3>
-              <p>To the extent permitted by law, TrimTime is not responsible for service disputes, shop cancellations, service quality, inaccurate shop information or technical interruptions. Mandatory liability cannot be excluded.</p>
+              <p>To the extent permitted by law, BYS is not responsible for service disputes, shop cancellations, service quality, inaccurate shop information or technical interruptions. Mandatory liability cannot be excluded.</p>
 
               <h3>12. Privacy and Personal Information</h3>
-              <p>Customer information is handled according to the TrimTime Privacy Policy and applicable Indian data protection laws.</p>
+              <p>Customer information is handled according to the BYS Privacy Policy and applicable Indian data protection laws.</p>
 
               <h3>13. Changes to These Terms</h3>
-              <p>TrimTime may update these terms and communicate important changes through the app or registered channels. Continued use is subject to applicable law and required acceptance.</p>
+              <p>BYS may update these terms and communicate important changes through the app or registered channels. Continued use is subject to applicable law and required acceptance.</p>
 
               <h3>14. Governing Law and Jurisdiction</h3>
               <p>These terms are governed by Indian law. Subject to mandatory consumer and jurisdictional requirements, disputes are subject to competent courts in Tamil Nadu, India.</p>
 
               <h3>15. Contact Information</h3>
-              <p>Platform: TrimTime. Questions or complaints may be sent through TrimTime support.</p>
+              <p>Platform: BYS. Questions or complaints may be sent through BYS support.</p>
 
               <p className="customer-terms-confirmation">By selecting “I Agree”, you confirm that you have read and accepted these Customer Terms &amp; Conditions.</p>
               {customerTermsReachedEnd && <button type="button" className="auth-primary-button customer-terms-agree" onClick={() => { setCustomerTermsAgreed(true); setCustomerTermsReachedEnd(false); setCustomerTermsOpen(false); }}>

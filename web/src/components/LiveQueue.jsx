@@ -34,14 +34,13 @@ function useQueue(salon,branch,ids=[],barber=""){
   },[path,version]);
   return [state.path===path?state.data:null,!path||state.failed,()=>reload(v=>v+1)];
 }
-function Facts({rows}){return <div className="lf-facts">{rows.map(([k,v])=><div key={k}>{k}<b>{v}</b></div>)}</div>}
 export function Preview({salon,branch,ids,barber,customer=false,book,back}){
   const [data,failed,reload]=useQueue(salon,branch,ids,barber);
   if(!data)return <small>{failed?"Live estimate unavailable":"Checking queue…"}</small>;
   if(!customer)return <div className="lf-preview"><strong>🎟 Next available token · Preview<br/><b>{token(data.preview)}</b></strong>
     <small>Assigned automatically when saved</small>
     {ids.length>0&&<small>{failed?"Last estimate": "Estimated wait"} · {wait(data.minutes)} · Start {eta(data,data.minutes)}</small>}</div>;
-  return <section className="lf">
+  return <section className="lf queue-preview">
     <header><button type="button" aria-label="Back" onClick={back}>‹</button><h2>Live queue</h2><button type="button" aria-label="Refresh queue" onClick={reload}>↻</button></header>
     <div><b>{data.name} · {data.branch}</b><small>{data.address&&data.address+" · "}{data.open?"Open now":"Closed"}</small></div>
     <section className="lf-hero">Estimated waiting time<strong>{data.minutes==null?"Unavailable":"~"+wait(data.minutes)}</strong>
@@ -69,14 +68,14 @@ export function Ticket({visit,branch,salon,services,back}){
     catch(e){if(e.name!=="AbortError")set(text)}
   }
   return <section className="lf lf-ticket"><strong>✓</strong><h1>Token generated!</h1><small>Customer added to the live queue.</small>
-    <section className="lf-panel"><b>TrimTime</b><small>{salon.name} · {branch?.name}</small><hr/>YOUR TOKEN NUMBER
+    <section className="lf-panel"><b>BYS</b><small>{salon.name} · {branch?.name}</small><hr/>YOUR TOKEN NUMBER
     <strong>{number}</strong><h2>{visit.customer||visit.customerName}</h2>{services.map(s=>s.name).join(", ")}
     <div className="lf-grid"><div>Joined at<br/><b>{clock(visit.createdAt)}</b></div><div>Estimated start<br/><b>{eta(data,n)}</b></div></div>
     <mark>{failed?"Offline · ":""}Estimated wait · {wait(n)}</mark></section>
     <div className="lf-grid"><button onClick={share}>↗ Share token</button><button onClick={()=>window.print()}>▣ Print token</button></div>
     {message&&<small>{message}</small>}<button className="lf-purple" onClick={back}>Back to live queue</button></section>
 }
-export function MyToken({visit,salon,services,close,travel,arrive,cancel,scan,busy,error,reschedule}){
+export function MyToken({cover,visit,salon,services,close,travel,arrive,cancel,scan,busy,error,reschedule}){
   const [data,failed,reload]=useQueue(visit.salonId,visit.branchId);
   useEffect(()=>{reload()},[visit.status]);
   const [leaving,confirmLeave]=useState(false);
@@ -84,21 +83,43 @@ export function MyToken({visit,salon,services,close,travel,arrive,cancel,scan,bu
   const items=mine?.items?.filter(Boolean)||visit.serviceSnapshot||services.filter(s=>visit.serviceIds?.includes(s.id));
   const status=mine?.status||visit.status;
   const dest=data?.latitude!=null&&data?.longitude!=null?data.latitude+","+data.longitude:data?.address||salon?.address;
-  return <section className="lf lf-token">
-    <header><button onClick={close} aria-label="Close">‹</button><h2>My live token</h2></header>
-    <section className="lf-hero"><small>YOUR TOKEN NUMBER</small><strong>{token(visit.tokenNumber)}</strong>
-    <b>{visit.customer||visit.customerName}</b><p><mark>{mine?.delayed?"Delayed":mine?.called&&["checked_in","waiting"].includes(status)?"Called":label(status)}</mark></p>
-    <hr/>{data?.name||salon?.name} · {data?.branch}
-    <small>{items.map(s=>s.name).join(", ")} · {items.reduce((n,s)=>n+Number(s.durationMinutes??s.duration??0),0)} min · ₹{items.reduce((n,s)=>n+Number(s.priceInr??s.price),0)}</small></section>
-    <div className="lf-grid"><b><strong>{mine?.ahead??"—"}</strong>People ahead</b><b><strong>{wait(mine?.minutes)}</strong>Estimated wait</b></div>
-    <b>My queue progress · {failed?"Disconnected":mine?"Live":"Updating"}</b>
-    <progress max={Math.max(1,data?.waiting.length||1)} value={mine?Math.max(1,data.waiting.length-mine.ahead):0}/>
-    <Facts rows={[["Token generated",clock(visit.createdAt)],["Estimated start",eta(data,mine?.minutes)],["Now serving",data?.serving.map(s=>token(s.token)).join(", ")||"—"]]}/>
-    <small role="status">{mine?.minutes!=null&&mine.minutes<=10?"Your turn is close. Please be ready.":"Keep this page open for queue updates."}</small>
+  const ahead=mine?data.waiting.slice(0,mine.ahead):[];
+  const [expanded,setExpanded]=useState(false);
+  const active=["serving","paused"].includes(status);
+  return <section className="lf lf-token customer-token">
+    <header><button onClick={close} aria-label="Back to bookings">‹</button><h2>Live queue</h2>
+      <small role="status">{failed?"Disconnected":mine?"Live":"Updating"}</small></header>
+    <div className="token-salon">
+      <div className="token-cover">{cover&&<img alt="" src={cover}/>}</div>
+      <div><b>{data?.name||salon?.name}</b>
+      <small>{data?.branch||data?.address||salon?.address}</small>
+      <small>{items.map(s=>s.name).join(", ")} · {items.reduce((n,s)=>n+Number(s.durationMinutes??s.duration??0),0)} min · ₹{items.reduce((n,s)=>n+Number(s.priceInr??s.price),0)}</small></div>
+    </div>
+    <section className="lf-hero">
+      <b>Your token</b><strong>{token(visit.tokenNumber)}</strong>
+      <span>{visit.customer||visit.customerName} · {mine?.delayed?"Delayed":mine?.called&&["checked_in","waiting"].includes(status)?"Called":label(status)}</span>
+      <div className="token-stats">
+        <span><b>{mine?.ahead??"—"}</b> ahead of you</span>
+        <span>{active?"Started":"Est. wait"}<b>{active?clock(visit.startedAt):wait(mine?.minutes)}</b></span>
+      </div>
+      {!active&&<small>Estimated start · {eta(data,mine?.minutes)}</small>}
+    </section>
+    <div className="token-serving">Now serving <b>{data?.serving.map(s=>token(s.token)).join(", ")||"—"}</b></div>
+    {!active&&mine&&<section className="token-line">
+      <h3>Queue ahead of you</h3>
+      <progress aria-label="Queue progress" max={Math.max(1,data.waiting.length)} value={Math.max(1,data.waiting.length-mine.ahead)}/>
+      {ahead.slice(0,expanded?ahead.length:3).map((r,i)=><div className="lf-row" key={i}>
+        <b>{token(r.token)}</b><small>Waiting · {eta(data,r.minutes)}</small>
+      </div>)}
+      {!ahead.length&&<small>No waiting customers ahead of you.</small>}
+      {ahead.length>3&&<button aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?"Show fewer":"Show "+(ahead.length-3)+" more"}</button>}
+    </section>}
+    <small role="status">{failed?"Disconnected · Last known estimates":!active&&mine?.minutes!=null&&mine.minutes<=10?"Your turn is close. Please be ready.":"Keep this page open for queue updates."}</small>
     {error&&<p role="alert">{error}</p>}
-    {status==="requested"&&<button className="lf-yellow" disabled={busy} onClick={travel}>➤ I'm on my way</button>}
-    {["requested","on_the_way"].includes(status)&&<><button disabled={busy} className="lf-purple" onClick={arrive}>I've arrived</button><button onClick={scan}>Scan salon QR</button></>}
+    {status==="requested"&&<button className="lf-yellow" disabled={busy} onClick={travel}>I’m on my way</button>}
+    {["requested","on_the_way"].includes(status)&&<div className="lf-grid"><button disabled={busy} className="lf-purple" onClick={arrive}>I've arrived</button><button onClick={scan}>Scan salon QR</button></div>}
     {dest&&<a className="lf-light" href={"https://www.google.com/maps/dir/?api=1&destination="+encodeURIComponent(dest)} target="_blank" rel="noreferrer">Get directions</a>}
+    <small>Token generated · {clock(visit.createdAt)}</small>
     {reschedule&&<button onClick={reschedule}>Reschedule appointment</button>}
     {!["serving","paused"].includes(status)&&(leaving?<div role="group" aria-label="Confirm cancellation">
       <p>Leave the queue and cancel this visit?</p>
@@ -130,7 +151,7 @@ export function SharedToken(){
     refresh();document.addEventListener("visibilitychange",resume);
     return ()=>{stopped=true;clearTimeout(timer);document.removeEventListener("visibilitychange",resume)};
   },[]);
-  return <main className="lf lf-token"><h2>TrimTime · Live token</h2>{error&&<p role="alert">{error}</p>}
+  return <main className="lf lf-token"><h2>BYS · Live token</h2>{error&&<p role="alert">{error}</p>}
     {data?<section className="lf-hero"><strong>{token(data.token)}</strong>{label(data.status)}
       {data.minutes!=null&&<p>Estimated start {eta(data,data.minutes)} · {wait(data.minutes)}</p>}</section>:!error&&"Checking token…"}</main>
 }

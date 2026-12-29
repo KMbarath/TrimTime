@@ -2,43 +2,43 @@
   .owner-shell .mobile-nav.owner-quick-nav{
     grid-template-columns:repeat(5,minmax(0,1fr));position:fixed;inset:auto 0 0;
     padding:4px 6px calc(5px + env(safe-area-inset-bottom));background:white;
-    gap:0;box-shadow:none;border-top:1px solid #e3e2e9;overflow:visible
+    gap:0;box-shadow:none;border-top:1px solid var(--line);overflow:visible
   }
-  .owner-shell .owner-quick-nav.mobile-nav button{min-height:56px;padding:0;gap:4px;font-size:12px;font-weight:520;color:#76768c}
+  .owner-shell .owner-quick-nav.mobile-nav button{min-height:56px;padding:0;gap:4px;font-size:12px;font-weight:520;color:var(--muted)}
   .owner-shell .owner-quick-nav.mobile-nav button span svg{height:23px;width:23px}
   .owner-shell .main-column .owner-quick-nav.mobile-nav button.active span{background:none;padding:0}
   .owner-shell .owner-quick-nav.mobile-nav button.active::after{display:none}
-  .owner-shell .owner-quick-nav.mobile-nav button.active,.owner-shell .owner-quick-nav.mobile-nav .quick-trigger{color:#7025df;font-weight:650}
+  .owner-shell .owner-quick-nav.mobile-nav button.active,.owner-shell .owner-quick-nav.mobile-nav .quick-trigger{color:var(--navy);font-weight:650}
   .owner-shell .owner-quick-nav.mobile-nav .quick-trigger{gap:3px}
-  .owner-shell .owner-quick-nav.mobile-nav .quick-trigger span{display:grid;place-items:center;width:50px;height:50px;background:#6925da;color:white;border-radius:50%;margin-top:-12px;box-shadow:0 0 0 4px white}
+  .owner-shell .owner-quick-nav.mobile-nav .quick-trigger span{display:grid;place-items:center;width:50px;height:50px;background:var(--navy);color:white;border-radius:50%;margin-top:-12px;box-shadow:0 0 0 4px white}
   .owner-shell .owner-quick-nav.mobile-nav .quick-trigger svg{transition:transform .18s ease}
   .quick-trigger[aria-expanded=true] svg{transform:rotate(45deg)}
   .owner-shell .quick-overlay+.mobile-nav.owner-quick-nav{z-index:1201;padding:14px 6px calc(13px + env(safe-area-inset-bottom))}
   .owner-shell .quick-overlay+.mobile-nav.owner-quick-nav .quick-trigger span{margin-top:0;box-shadow:none}
 }
 .quick-overlay{
-  position:fixed;inset:0;z-index:1200;background:#fff;display:flex;flex-direction:column;
-  justify-content:flex-end;align-items:center;gap:12px;color:#17172f;
+  position:fixed;inset:0;z-index:1200;background:var(--paper);display:flex;flex-direction:column;
+  justify-content:flex-end;align-items:center;gap:12px;color:var(--navy);
   padding:calc(12px + env(safe-area-inset-top)) 16px calc(116px + env(safe-area-inset-bottom))
 }
-.quick-brand{width:min(100%,430px);display:flex;align-items:center;gap:8px;pointer-events:none;font-size:21px;letter-spacing:-.8px;color:#101019}
-.quick-brand span,.quick-brand svg{color:#7025df}
-.quick-brand small{margin-left:auto;letter-spacing:0;font-size:13px;background:#eeedf3;padding:3px 8px;border-radius:16px}
-.quick-brand small[data-open=true]{color:#087530;background:#def7e6}
-#quick-add{background:#f7f7fb;overflow:auto;overscroll-behavior:contain;border-radius:18px;width:min(100%,430px);padding:12px;scrollbar-width:none}
-#quick-add::before{content:"";display:block;background:#c6c6d1;width:40px;height:4px;border-radius:5px;margin:auto auto 10px}
-.quick-top{display:flex;align-items:center;justify-content:space-between;color:#101017}
+.quick-brand{width:min(100%,430px);display:flex;align-items:center;gap:8px;pointer-events:none;font-size:21px;letter-spacing:-.8px;color:var(--navy)}
+.quick-brand span,.quick-brand svg{color:var(--navy)}
+.quick-brand small{margin-left:auto;letter-spacing:0;font-size:13px;background:var(--sandal);padding:3px 8px;border-radius:16px}
+.quick-brand small[data-open=true]{color:var(--success);background:var(--available)}
+#quick-add{background:var(--cream);overflow:auto;overscroll-behavior:contain;border-radius:18px;width:min(100%,430px);padding:12px;scrollbar-width:none}
+#quick-add::before{content:"";display:block;background:var(--line);width:40px;height:4px;border-radius:5px;margin:auto auto 10px}
+.quick-top{display:flex;align-items:center;justify-content:space-between;color:var(--navy)}
 .quick-top h2{font-size:23px;letter-spacing:-.85px;margin:0}
 .quick-top button{width:44px;height:44px;margin-right:-9px;background:none;border:0;color:inherit;font-size:30px;line-height:1}
-#quick-add p{font-size:14px;color:#62616a;margin:7px 0 18px}
+#quick-add p{font-size:14px;color:var(--muted);margin:7px 0 18px}
 #quick-add h3{font-size:16px;letter-spacing:0;margin:0 0 16px;font-weight:650}
 .quick-add-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
-.quick-add-grid:not(.daily){border-bottom:1px solid #dedde6;margin-bottom:24px;padding-bottom:24px}
-.quick-add-grid .quick-tile{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:9px;text-align:center;min-height:clamp(88px,11.7dvh,108px);border:1px solid #e5daf9;border-radius:13px;padding:7px 4px;background:#fff;color:#191936;font:inherit;font-weight:550;font-size:clamp(11px,3.4vw,14px);line-height:1.23}
-.quick-tile span{display:grid;place-items:center;width:41px;height:41px;border-radius:12px;background:#efe5ff;color:#7526ed}
-.daily .quick-tile span{background:#fff0b7;color:#7b5603}
-.quick-add-grid button:active{background:#f1eaff;transform:scale(.98)}
-.quick-add-grid .quick-pending{gap:3px;color:#66657c}
+.quick-add-grid:not(.daily){border-bottom:1px solid var(--line);margin-bottom:24px;padding-bottom:24px}
+.quick-add-grid .quick-tile{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:9px;text-align:center;min-height:clamp(88px,11.7dvh,108px);border:1px solid var(--line);border-radius:13px;padding:7px 4px;background:var(--paper);color:var(--navy);font:inherit;font-weight:550;font-size:clamp(11px,3.4vw,14px);line-height:1.23}
+.quick-tile span{display:grid;place-items:center;width:41px;height:41px;border-radius:12px;background:var(--sandal);color:var(--navy)}
+.daily .quick-tile span{background:var(--sandal);color:var(--navy)}
+.quick-add-grid button:active{background:var(--sandal);transform:scale(.98)}
+.quick-add-grid .quick-pending{gap:3px;color:var(--muted)}
 .quick-pending small{font-size:10px}
 @media(max-height:720px){
   .quick-overlay{gap:8px;padding-bottom:calc(104px + env(safe-area-inset-bottom))}

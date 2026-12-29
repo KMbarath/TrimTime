@@ -65,7 +65,7 @@ export default function BusinessHours({initial,onSave,onBack,busy,branch}){
     <p>{branch||"When is your salon open?"}</p>
     <fieldset disabled={busy}>
       <div className="hours-common">
-        <h2><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="#7425dc" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l-3 3"/></svg>Set common hours</h2>
+        <h2><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l-3 3"/></svg>Set common hours</h2>
         <TimePair label="Common" common period={common} change={setCommon}/>
         <button type="button" onClick={apply}>Apply to all days</button>
       </div>

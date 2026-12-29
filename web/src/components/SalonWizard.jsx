@@ -253,18 +253,18 @@ export default function SalonWizard({ application, user, submit, busy, onBack })
         const element = event.currentTarget;
         if (element.scrollHeight - element.scrollTop - element.clientHeight < 24) ownerTermsReachedEndSet(true);
       }}>
-        <p><strong>Welcome to TrimTime for Business!</strong></p>
-        <p>TrimTime provides barber shop owners with a digital platform to register businesses, manage services, staff schedules, appointments and bookings.</p>
-        <p>By registering or using TrimTime business services, you agree to the following Terms &amp; Conditions.</p>
+        <p><strong>Welcome to BYS for Business!</strong></p>
+        <p>BYS provides barber shop owners with a digital platform to register businesses, manage services, staff schedules, appointments and bookings.</p>
+        <p>By registering or using BYS business services, you agree to the following Terms &amp; Conditions.</p>
 
         <h3>1. Acceptance of Terms</h3>
         <p>You confirm that you are authorized to register and manage the barber shop, the submitted information is accurate, and you agree to applicable Indian laws and regulations.</p>
 
         <h3>2. Shop Registration and Verification</h3>
-        <ul><li>Provide accurate business name, address, contact, location, hours and services.</li><li>TrimTime may request verification information.</li><li>Do not register businesses you do not own or are not authorized to manage.</li><li>TrimTime may reject, suspend or remove misleading or fraudulent listings.</li></ul>
+        <ul><li>Provide accurate business name, address, contact, location, hours and services.</li><li>BYS may request verification information.</li><li>Do not register businesses you do not own or are not authorized to manage.</li><li>BYS may reject, suspend or remove misleading or fraudulent listings.</li></ul>
 
         <h3>3. Shop Profile and Information</h3>
-        <p>Maintain accurate business details, prices, durations, staff, availability, images and promotional content. TrimTime is not responsible for incorrect owner-submitted information.</p>
+        <p>Maintain accurate business details, prices, durations, staff, availability, images and promotional content. BYS is not responsible for incorrect owner-submitted information.</p>
 
         <h3>4. Services and Pricing</h3>
         <ul><li>Display accurate prices and estimated durations.</li><li>Communicate additional charges before service.</li><li>Honor confirmed bookings unless there is a legitimate operational reason.</li><li>Update service changes promptly.</li></ul>
@@ -279,7 +279,7 @@ export default function SalonWizard({ application, user, submit, busy, onBack })
         <p>Record walk-ins accurately, update staff availability and avoid online/walk-in conflicts.</p>
 
         <h3>8. Subscription Plans and Payments</h3>
-        <p>TrimTime may offer Free, Starter, Growth, Business or other plans. Review plan features and price before purchase. Applicable taxes and billing terms apply. Failure to complete payment may restrict paid features.</p>
+        <p>BYS may offer Free, Starter, Growth, Business or other plans. Review plan features and price before purchase. Applicable taxes and billing terms apply. Failure to complete payment may restrict paid features.</p>
 
         <h3>9. Free Trial and Promotional Offers</h3>
         <p>Trials, discounts and promotional offers are subject to eligibility and disclosed conditions and must not be misused or transferred.</p>
@@ -288,37 +288,37 @@ export default function SalonWizard({ application, user, submit, busy, onBack })
         <ul><li>Use customer data only for legitimate booking and service purposes.</li><li>Keep it confidential and do not sell or misuse it.</li><li>Do not use contact details for unsolicited marketing without consent.</li><li>Report suspected breaches promptly and delete or stop using data when no longer legally or operationally required.</li></ul>
 
         <h3>11. Business Responsibilities</h3>
-        <p>Owners are responsible for registrations, licences, hygiene, safety, qualified staff, legal service delivery, complaints, records and taxes. TrimTime does not own or directly supervise registered shops.</p>
+        <p>Owners are responsible for registrations, licences, hygiene, safety, qualified staff, legal service delivery, complaints, records and taxes. BYS does not own or directly supervise registered shops.</p>
 
         <h3>12. Prohibited Activities</h3>
         <ul><li>Do not register fake businesses or upload misleading information.</li><li>Do not create fake bookings or reviews or manipulate ratings.</li><li>Do not misuse customer information or bypass restrictions.</li><li>Do not conduct unlawful activities or interfere with platform security.</li></ul>
 
         <h3>13. Reviews and Ratings</h3>
-        <p>Do not manipulate or threaten customers to remove reviews. TrimTime may remove reviews that violate policy or law.</p>
+        <p>Do not manipulate or threaten customers to remove reviews. BYS may remove reviews that violate policy or law.</p>
 
         <h3>14. Account Suspension and Termination</h3>
-        <p>TrimTime may suspend, restrict or terminate accounts for violations, fraud, misuse, unpaid subscriptions after notices, security compromise or illegal activity. Outstanding obligations and retention duties may remain.</p>
+        <p>BYS may suspend, restrict or terminate accounts for violations, fraud, misuse, unpaid subscriptions after notices, security compromise or illegal activity. Outstanding obligations and retention duties may remain.</p>
 
         <h3>15. Platform Availability and Maintenance</h3>
-        <p>Availability may be interrupted by maintenance or third-party failures. TrimTime does not guarantee uninterrupted access or a specific number of customer bookings.</p>
+        <p>Availability may be interrupted by maintenance or third-party failures. BYS does not guarantee uninterrupted access or a specific number of customer bookings.</p>
 
         <h3>16. Intellectual Property</h3>
-        <p>TrimTime retains its software, branding and interface rights. Owners retain original business content subject to display rights needed for platform operations. Do not copy or reverse engineer the platform.</p>
+        <p>BYS retains its software, branding and interface rights. Owners retain original business content subject to display rights needed for platform operations. Do not copy or reverse engineer the platform.</p>
 
         <h3>17. Limitation of Liability</h3>
-        <p>To the extent permitted by law, TrimTime is not liable for cancellations, inaccurate owner information, disputes, employee issues or indirect losses. Mandatory liability cannot be excluded.</p>
+        <p>To the extent permitted by law, BYS is not liable for cancellations, inaccurate owner information, disputes, employee issues or indirect losses. Mandatory liability cannot be excluded.</p>
 
         <h3>18. Indemnification</h3>
         <p>Shop owners are responsible for claims, losses or liabilities arising from unlawful conduct, term breaches, customer-information misuse or failure to fulfill business obligations.</p>
 
         <h3>19. Changes to Terms</h3>
-        <p>TrimTime may update these terms. Material changes will be communicated and required acceptance will be requested before affected services continue.</p>
+        <p>BYS may update these terms. Material changes will be communicated and required acceptance will be requested before affected services continue.</p>
 
         <h3>20. Governing Law and Jurisdiction</h3>
         <p>These terms are governed by Indian law. Subject to mandatory requirements, disputes are subject to competent courts in Tamil Nadu, India.</p>
 
         <h3>21. Contact Information</h3>
-        <p>Platform: TrimTime<br />Email: [Insert Official Business Email]<br />Website: [Insert Official Website]<br />Address: [Insert Business Address]</p>
+        <p>Platform: BYS<br />Email: [Insert Official Business Email]<br />Website: [Insert Official Website]<br />Address: [Insert Business Address]</p>
 
         <p className="owner-terms-confirmation">By selecting “I Agree”, you confirm that you are authorized to register the business and have read and accepted these Barber Shop Owner Terms &amp; Conditions.</p>
       </article>

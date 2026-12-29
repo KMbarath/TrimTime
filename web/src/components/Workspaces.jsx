@@ -239,8 +239,8 @@ function CustomerVisitTracker({
     { title: "Completed", detail: completedAt ? formatDate(completedAt, { timeZone }) : "Waiting for salon confirmation", complete: isComplete, current: isComplete }
   ];
 
-  if(!isTerminal)return <dialog ref={dialogRef} className="customer-tracker-overlay" onCancel={e=>{e.preventDefault();onClose()}}>
-    <MyToken visit={visit} salon={salon} services={services} close={onClose} travel={onTheWay} arrive={onCheckIn} cancel={onCancel} scan={onScanQr} busy={busy} error={error||syncError} reschedule={onReschedule}/>
+  if(!isTerminal)return <dialog ref={dialogRef} className="customer-tracker-overlay" aria-label="Live queue" onCancel={e=>{e.preventDefault();onClose()}}>
+    <MyToken cover={safeImageUrl(salon)} visit={visit} salon={salon} services={services} close={onClose} travel={onTheWay} arrive={onCheckIn} cancel={onCancel} scan={onScanQr} busy={busy} error={error||syncError} reschedule={onReschedule}/>
   </dialog>;
   return (
     <dialog ref={dialogRef} className="customer-tracker-overlay" aria-label="Live visit tracker"
@@ -249,7 +249,7 @@ function CustomerVisitTracker({
         <button type="button" className="tracker-close" onClick={onClose} aria-label="Back to bookings">
           <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M19 12H5m7 7-7-7 7-7" /></svg>
         </button>
-        <div className="tracker-brand"><span aria-hidden="true">✂</span> TrimTime</div>
+        <div className="tracker-brand"><span aria-hidden="true">✂</span> BYS</div>
         <span aria-hidden="true" />
         <h1>{isComplete ? "Visit complete" : isNoShow ? "No-show" : isCancelled ? "Visit cancelled" : "Live queue"}
           {!isTerminal && <span className={`tracker-live${offline ? " offline" : ""}`}><i />{offline ? "Offline" : "Live"}</span>}
@@ -257,7 +257,7 @@ function CustomerVisitTracker({
       </header>
       <main className="customer-tracker-content">
         <section className="tracker-salon-card">
-          {imageUrl ? <img src={imageUrl} alt="" /> : <div className="tracker-salon-placeholder" aria-hidden="true">{(salon?.name || "T").trim().slice(0, 1).toUpperCase()}</div>}
+          {imageUrl ? <img src={imageUrl} alt="" /> : <div className="tracker-salon-placeholder" aria-hidden="true">{(salon?.name || "B").trim().slice(0, 1).toUpperCase()}</div>}
           <div className="tracker-salon-name"><h2>{salon?.name || "Salon visit"}</h2><p>{address || "Location details unavailable"}</p></div>
           {visit.tokenNumber && <div className="tracker-token"><span>Token</span><strong>{visit.tokenNumber}</strong></div>}
         </section>
@@ -984,7 +984,7 @@ function CustomerWorkspace({
       description: "Appointment payment (Test Mode)",
       order_id: order.orderId,
       notes: { paymentAttemptId: order.id },
-      theme: { color: "#7425d8" },
+      theme: { color: "#1B274A" },
       modal: {
         ondismiss: async () => {
           try {
@@ -1301,12 +1301,12 @@ function CustomerWorkspace({
     return (
       <section className={`workspace customer-explore${viewMode === "map" ? " is-map-view" : ""}`}>
         <header className="customer-explore-header">
-          <button type="button" className="customer-explore-brand" onClick={() => setPage("explore")} aria-label="TrimTime Explore">
+          <button type="button" className="customer-explore-brand" onClick={() => setPage("explore")} aria-label="BYS Explore">
             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
               <circle cx="6" cy="6" r="2.5" /><circle cx="6" cy="18" r="2.5" />
               <path d="m8 7 12 11M8 17 20 6M13.5 11.5l2-2" />
             </svg>
-            <span>TrimTime</span>
+            <span>BYS</span>
           </button>
           {viewMode !== "map" && (
             <button type="button" className="customer-location-button" onClick={() => { stopLocationRequest(); setLocationPickerOpen(true); }} aria-label={`Choose search location. Current: ${selectedLocationLabel}`}>
@@ -1317,6 +1317,9 @@ function CustomerWorkspace({
               <svg className="customer-location-chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m7 10 5 5 5-5" /></svg>
             </button>
           )}
+        </header>
+        <div className="explore-title">
+          {viewMode === "list" && <h1>Find &amp; book salons</h1>}
           <div className="customer-explore-quick-actions">
             <button type="button" aria-label="Notifications" onClick={() => setPage("notifications")}>
               <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4" /><path d="M20 3v4M18 5h4" /></svg>
@@ -1325,10 +1328,10 @@ function CustomerWorkspace({
               <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h-3zM20 14v2M17 20h4M20 18v3" /></svg>
             </button>
             <button type="button" className="customer-profile-shortcut" aria-label="Profile" onClick={() => setPage("profile")}>
-              {(user.displayName || user.name || "T").trim().slice(0, 1).toUpperCase() || "T"}
+              {(user.displayName || user.name || "B").trim().slice(0, 1).toUpperCase() || "B"}
             </button>
           </div>
-        </header>
+        </div>
         {viewMode === "map" && (
           <div className="customer-explore-intro map-mode-intro">
             <h1>Explore map</h1>
@@ -1347,7 +1350,7 @@ function CustomerWorkspace({
             <input
               type="search"
               aria-label="Search salons, services, locality, city or PIN code"
-              placeholder="Salon, service, area or PIN"
+              placeholder="Search salons, services or area"
               value={query}
               onChange={(event) => setQuery(event.target.value)}
             />
@@ -1366,6 +1369,7 @@ function CustomerWorkspace({
             </div>
           )}
         </div>
+        <div className="explore-filters">
         <div className="customer-service-chips" aria-label="Filter by service category">
             <button type="button" className={!filters.category && !filters.service ? "active" : ""} aria-pressed={!filters.category && !filters.service} onClick={() => {
               const next = { ...filters, category: "", service: "" };
@@ -1398,16 +1402,9 @@ function CustomerWorkspace({
               </button>;
             })}
         </div>
-        <Feedback error={error || discoveryError} success={success} />
-        <span className="sr-only" role="status">{announcement}</span>
-        {guidance && <p className="map-location-guidance" role="status">{guidance}</p>}
-        {origin && viewMode !== "map" && <p className="inline-note">
-          Showing salons near {locationLabel || "your selected point"} using straight-line distances
-          {locationAccuracy !== null ? ` (device accuracy about ${Math.round(locationAccuracy)} m).` : "."}
-        </p>}
         {viewMode !== "map" && (
           <div className="customer-results-heading">
-            <h2>{origin || locationQuery.trim() ? "Near you" : "Explore salons"}</h2>
+            <h2 className="sr-only">{origin || locationQuery.trim() ? "Near you" : "Explore salons"}</h2>
             <div className="customer-results-actions">
               <button type="button" className="customer-map-toggle" aria-pressed="false" onClick={() => changeDiscoveryView("map")}>
                 <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z" /><circle cx="12" cy="10" r="2.5" /></svg>
@@ -1416,6 +1413,14 @@ function CustomerWorkspace({
             </div>
           </div>
         )}
+        </div>
+        <Feedback error={error || discoveryError} success={success} />
+        <span className="sr-only" role="status">{announcement}</span>
+        {guidance && <p className="map-location-guidance" role="status">{guidance}</p>}
+        {origin && viewMode !== "map" && <p className="inline-note">
+          Showing salons near {locationLabel || "your selected point"} using straight-line distances
+          {locationAccuracy !== null ? ` (device accuracy about ${Math.round(locationAccuracy)} m).` : "."}
+        </p>}
         {origin && viewMode === "map" && <p className="inline-note">
           Distances are straight-line, not road travel. {locationAccuracy !== null
             ? `Device location accuracy is about ${Math.round(locationAccuracy)} m.`
@@ -1544,6 +1549,7 @@ function CustomerWorkspace({
                   const key = locationKey(location);
                   const isSaved = savedIds.has(location.salonId);
                   const imageUrl = safeImageUrl(location);
+                  const area = [location.locality, location.city].filter(Boolean).join(", ") || location.address;
                   const featuredService = location.services.find((service) =>
                     /haircut/i.test(service.name)) || location.services[0];
                   return (
@@ -1552,7 +1558,7 @@ function CustomerWorkspace({
                         <button type="button" className="customer-salon-image-open" aria-label={`View ${location.name} details`} onClick={() => { setSelectedLocationId(key); setDetailLocationId(key); }}>
                           {imageUrl
                             ? <Cover src={imageUrl} />
-                            : <span aria-hidden="true">{(location.name || "T").trim().slice(0, 1).toUpperCase()}</span>}
+                            : null}
                         </button>
                         <button type="button" className={`customer-save-button ${isSaved ? "saved" : ""}`} aria-label={isSaved ? `Remove ${location.name} from Saved` : `Save ${location.name}`} aria-pressed={isSaved} disabled={busy} onClick={() => toggleSavedSalon(location.salonId)}>
                           <svg aria-hidden="true" viewBox="0 0 24 24" fill={isSaved ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M20.8 8.6c0 5.3-9.8 11-9.8 11S1.2 13.9 1.2 8.6A4.6 4.6 0 0 1 10 6.4a4.6 4.6 0 0 1 10.8 2.2Z" /></svg>
@@ -1570,6 +1576,10 @@ function CustomerWorkspace({
                               : <small>Not yet rated</small>}
                           </span>
                         </div>
+                        {area && <div className="explore-area">
+                          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="2.5"/></svg>
+                          <span>{area}</span>
+                        </div>}
                         <div className="customer-salon-facts">
                           {location.isOpen === true && <span className="customer-open-status">Open</span>}
                           {location.isOpen === false && <span className="customer-closed-status">Closed</span>}
@@ -1577,6 +1587,9 @@ function CustomerWorkspace({
                             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z" /><circle cx="12" cy="10" r="2.5" /></svg>
                             {Number(location.distanceKm).toFixed(1)} km
                           </span>}
+                        </div>
+                        <div className="explore-info">
+                          <p>{featuredService ? <>{featuredService.name} from <strong>{formatCurrency(featuredService.price)}</strong></> : "Service menu not listed"}</p>
                           {location.waitMinutes !== null && location.waitMinutes !== undefined && <span className={hasStaleWaitEstimate(location) ? "customer-stale-wait" : ""}>
                             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>
                             {Number(location.waitMinutes) === 0 ? "No wait" : `~${location.waitMinutes} min wait`}
@@ -1584,10 +1597,8 @@ function CustomerWorkspace({
                           </span>}
                         </div>
                         <div className="customer-salon-footer">
-                          {featuredService
-                            ? <p>{featuredService.name} starting at <strong>{formatCurrency(featuredService.price)}</strong></p>
-                            : <p>Service menu not listed</p>}
-                          <button type="button" className="button customer-book-button" disabled={!location.services.length} onClick={() => chooseSalon(location.salonId, location.branchId)}>Book Now <span aria-hidden="true">→</span></button>
+                          <button type="button" className="button explore-appointment" disabled={!location.services.length} onClick={() => {setMode("appointment");chooseSalon(location.salonId, location.branchId);}}>Book Now</button>
+                          <button type="button" className="button customer-book-button" disabled={!location.services.length} onClick={() => {setMode("walk_in");chooseSalon(location.salonId, location.branchId);}}>Join queue</button>
                         </div>
                       </div>
                     </Card>
@@ -1635,7 +1646,7 @@ function CustomerWorkspace({
               window.history.back();
             }}>
               <svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="3" fill="var(--yellow)" stroke="none" />
+                <circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="3" fill="var(--orange)" stroke="none" />
                 <path d="M12 1v3M23 12h-3M12 23v-3M1 12h3" />
               </svg>
               Use Current Location
@@ -1779,7 +1790,7 @@ function CustomerWorkspace({
                   >
                     <div className={`saved-salon-photo${imageUrl ? "" : " without-photo"}`}>
                       {imageUrl ? <Cover src={imageUrl} />
-                        : <span aria-hidden="true">{(salon.name || "T").trim().slice(0, 1).toUpperCase()}</span>}
+                        : <span aria-hidden="true">{(salon.name || "B").trim().slice(0, 1).toUpperCase()}</span>}
                     </div>
                     <div className="saved-salon-details">
                       <div className="saved-salon-heading">
@@ -2495,12 +2506,12 @@ function CustomerWorkspace({
   if (page === "notifications") {
     return (
       <section className="workspace">
-        <div className="page-intro compact-intro"><div><p className="eyebrow">Updates</p><h1>Notifications</h1><p>Messages recorded by TrimTime for your account.</p></div><button className="button button-quiet" onClick={() => setPage("profile")}>Back to profile</button></div>
+        <div className="page-intro compact-intro"><div><p className="eyebrow">Updates</p><h1>Notifications</h1><p>Messages recorded by BYS for your account.</p></div><button className="button button-quiet" onClick={() => setPage("profile")}>Back to profile</button></div>
         {data.notifications.length === 0 ? dataLoading ? <div className="loading-inline" role="status">Loading notifications…</div> : <EmptyState title="You're all caught up">New account notifications will show here when available.</EmptyState> :
           <div className="visit-list">{data.notifications.map((notification) => (
             <Card className="notification-card" key={notification.id}>
               <span className="notification-dot" aria-hidden="true" />
-              <div><h2>{notification.title || notification.type || "TrimTime update"}</h2><p>{notification.message || notification.body || "Notification details were not provided."}</p><small className="muted">{formatDate(notification.createdAt)}</small></div>
+              <div><h2>{notification.title || notification.type || "BYS update"}</h2><p>{notification.message || notification.body || "Notification details were not provided."}</p><small className="muted">{formatDate(notification.createdAt)}</small></div>
             </Card>
           ))}</div>}
       </section>
@@ -2764,7 +2775,7 @@ function AccountWorkspace({
       });
       setSupportDetails("");
       setSupportOpen(false);
-      setSupportFeedback("Your request was sent to TrimTime support.");
+      setSupportFeedback("Your request was sent to BYS support.");
       await refresh?.();
     } catch (requestError) {
       setSupportError(requestError.message);
@@ -2799,8 +2810,8 @@ function AccountWorkspace({
     }
   }
 
-  const accountName = profile?.displayName || user.displayName || user.name || "TrimTime account";
-  const initials = accountName.trim().split(/\s+/).slice(0, 2).map((part) => part[0]).join("").toUpperCase() || "T";
+  const accountName = profile?.displayName || user.displayName || user.name || "BYS account";
+  const initials = accountName.trim().split(/\s+/).slice(0, 2).map((part) => part[0]).join("").toUpperCase() || "B";
   const maskedPhone = user.phone ? `•••• ${user.phone.slice(-4)}` : "Phone number unavailable";
   const complaints = Array.isArray(data.complaints) ? data.complaints : [];
   const settingIcon = <span className="profile-setting-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M5 5h14v14H5z" /><path d="M8 9h8M8 13h8M8 17h5" /></svg></span>;
@@ -2810,8 +2821,8 @@ function AccountWorkspace({
       <section className="workspace narrow-workspace owner-account-workspace">
         <div className="page-intro compact-intro"><div><p className="eyebrow">Your account</p><h1>Profile</h1><p>Verified identity and account role.</p></div></div>
         <Card className="profile-card">
-          <div className="profile-avatar">{(user.phone || "T").slice(-2)}</div>
-          <div><h2>{user.displayName || user.name || "TrimTime account"}</h2><p className="muted">{maskedPhone}</p><StatusPill status={user.role} /></div>
+          <div className="profile-avatar">{(user.phone || "B").slice(-2)}</div>
+          <div><h2>{user.displayName || user.name || "BYS account"}</h2><p className="muted">{maskedPhone}</p><StatusPill status={user.role} /></div>
         </Card>
         {onSwitchWorkspace && <button type="button" className="profile-setting-row" onClick={() => onSwitchWorkspace("customer")}>
           {settingIcon}
@@ -2819,9 +2830,9 @@ function AccountWorkspace({
           <span className="profile-setting-chevron" aria-hidden="true">›</span>
         </button>}
         {onSignOut && <button type="button" className="profile-signout-button" onClick={() => setSignOutConfirmOpen(true)}>Sign out <span aria-hidden="true">→</span></button>}
-        {signOutConfirmOpen && <BottomSheet title="Sign out of TrimTime?" onClose={() => setSignOutConfirmOpen(false)}>
+        {signOutConfirmOpen && <BottomSheet title="Sign out of BYS?" onClose={() => setSignOutConfirmOpen(false)}>
           <div className="profile-preference-form">
-            <p className="inline-note">This ends your TrimTime session on this device.</p>
+            <p className="inline-note">This ends your BYS session on this device.</p>
             <div className="button-row">
               <button type="button" className="button" onClick={() => { setSignOutConfirmOpen(false); onSignOut?.(); }}>Sign out</button>
               <button type="button" className="button button-quiet" onClick={() => setSignOutConfirmOpen(false)}>Cancel</button>
@@ -2899,9 +2910,9 @@ function AccountWorkspace({
         </section>
       )}
       {onSignOut && <button type="button" className="profile-signout-button" onClick={() => setSignOutConfirmOpen(true)}>Sign out <span aria-hidden="true">→</span></button>}
-      {signOutConfirmOpen && <BottomSheet title="Sign out of TrimTime?" onClose={() => setSignOutConfirmOpen(false)}>
+      {signOutConfirmOpen && <BottomSheet title="Sign out of BYS?" onClose={() => setSignOutConfirmOpen(false)}>
         <div className="profile-preference-form">
-          <p className="inline-note">This ends your TrimTime session on this device.</p>
+          <p className="inline-note">This ends your BYS session on this device.</p>
           <div className="button-row">
             <button type="button" className="button" onClick={() => { setSignOutConfirmOpen(false); onSignOut?.(); }}>Sign out</button>
             <button type="button" className="button button-quiet" onClick={() => setSignOutConfirmOpen(false)}>Cancel</button>
@@ -2965,7 +2976,7 @@ function AccountWorkspace({
       </BottomSheet>}
       {privacyOpen && <BottomSheet title="Privacy & account" onClose={() => setPrivacyOpen(false)}>
         <div className="profile-privacy-content">
-          <p>TrimTime retains account and visit records according to the applicable data-retention policy. Requests are reviewed by support and are not deleted automatically.</p>
+          <p>BYS retains account and visit records according to the applicable data-retention policy. Requests are reviewed by support and are not deleted automatically.</p>
           <button type="button" className="profile-setting-row" onClick={() => openSupport("privacy_request")}>
             {settingIcon}<span><strong>Request data export or review</strong><small>Ask support about your account data</small></span><span className="profile-setting-chevron" aria-hidden="true">›</span>
           </button>
@@ -3383,7 +3394,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
       subscription_id: subscription.providerSubscriptionId,
       name: "TrimTime",
       description: `${subscription.planName} recurring subscription (Test Mode)`,
-      theme: { color: "#7425d8" },
+      theme: { color: "#1B274A" },
       modal: {
         ondismiss: async () => {
           await reconcileOwnerRecurringSubscription(subscription);
@@ -3457,7 +3468,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
       description: "Salon subscription (Test Mode)",
       order_id: order.orderId,
       notes: { paymentAttemptId: order.id },
-      theme: { color: "#7425d8" },
+      theme: { color: "#1B274A" },
       modal: {
         ondismiss: async () => {
           try {
@@ -4505,7 +4516,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
       }}><i aria-hidden="true">{icon}</i><span>{title}<small>{desc}</small></span>›</button>)}
       <div className="op-title"><button className="op-link" onClick={()=>setPage("owner-help")}>Help & support</button>
       {onSwitchWorkspace&&<button className="op-link" onClick={()=>onSwitchWorkspace("customer")}>Customer mode</button>}</div>
-      <button className="op-link tail-signout" onClick={()=>{if(window.confirm("Sign out of TrimTime?"))signOut();}}>Sign out</button>
+      <button className="op-link tail-signout" onClick={()=>{if(window.confirm("Sign out of BYS?"))signOut();}}>Sign out</button>
     </section>;
   }
 
@@ -4579,7 +4590,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
               </svg>
             </span>
             <span>{title}<small>{done ? doneText : help}</small></span>
-            <svg width="16" height="18" viewBox="0 0 16 18" aria-hidden="true"><path d="m5 4 5 5-5 5" fill="none" stroke="#7026ff" strokeWidth="3" strokeLinecap="round"/></svg>
+            <svg width="16" height="18" viewBox="0 0 16 18" aria-hidden="true"><path d="m5 4 5 5-5 5" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round"/></svg>
           </button>
         ))}
         <button type="button" className="checklist-photos" onClick={() => setPage("owner-photos")}>Photos can be added later.</button>
@@ -4594,9 +4605,9 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     return (
       <section className="workspace owner-dashboard o06">
         <div className="owner-dashboard-top">
-          <div className="owner-dashboard-brand" aria-label="TrimTime">
+          <div className="owner-dashboard-brand" aria-label="Book Your Saloon">
             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="6" cy="7" r="2.5"/><circle cx="6" cy="17" r="2.5"/><path d="m8.2 8.7 12 12M8.2 15.3l12-12"/></svg>
-            <strong>TrimTime</strong>
+            <strong>BYS</strong>
           </div>
           <div className="o06-select">
             {salons.length > 1 && <select aria-label="Salon" value={salonId} onChange={event => setSalonId(event.target.value)}>
@@ -5258,7 +5269,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
       const url=URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(svg)],{type:"image/svg+xml"}));
       const link=document.createElement("a");
       link.href=url;
-      link.download="TrimTime-"+selectedBranch.name+"-"+selectedBranch.id+".svg";
+      link.download="BYS-"+selectedBranch.name+"-"+selectedBranch.id+".svg";
       link.click();
       setTimeout(()=>URL.revokeObjectURL(url),1000);
     }
@@ -5438,7 +5449,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
       const current=ownerSubscriptionData.subscription||ownerSubscriptions[0];
       const manage=()=>setOwnerReportTab("plan");
       return <section className="owner-page tail-page">
-        <OwnerHeading title="Subscription" subtitle="Manage your TrimTime plan" back={()=>setPage("owner-more")}/>
+        <OwnerHeading title="Subscription" subtitle="Manage your BYS plan" back={()=>setPage("owner-more")}/>
         <Feedback error={error}/>
         <div className="tail-hero">Current plan<strong>{ownerBillingLoading?"Loading…":current?.planName||current?.plan_name||current?.plan||"Plan unavailable"}</strong>
         <small>{current?.status}{(current?.endsAt||current?.expiresAt)&&" · Ends "+formatDate(current.endsAt||current.expiresAt)}</small></div>
@@ -7078,7 +7089,7 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
           <Card className="admin-case-preview"><div><p className="eyebrow">Audit detail</p><h2>Append-only activity evidence</h2><p>Exports contain timestamps, actions, resources, and results—never credentials, tokens, or personal contact data.</p></div><button type="button" className="button" disabled={!filteredAudit.length} onClick={() => exportAudit(filteredAudit)}>Export audit <span aria-hidden="true">→</span></button></Card>
         </> : tab === "preferences" ? <>
           <Card className="admin-rule-card admin-preferences-card"><h2>Platform preferences</h2><p>These server-reported values are intentionally non-secret.</p><dl><div><dt>Storage</dt><dd>{settings.storage || "Unavailable"}</dd></div><div><dt>Development authentication</dt><dd>{settings.developmentAuth ? "Enabled" : "Disabled"}</dd></div><div><dt>OTP delivery</dt><dd>{settings.otpDeliveryConfigured ? "Configured" : "Not configured"}</dd></div><div><dt>Notification delivery</dt><dd>{settings.notificationDeliveryConfigured ? "Configured" : "Not configured"}</dd></div></dl></Card>
-          <Card className="admin-case-preview"><div><p className="eyebrow">Privileged edits</p><h2>Runtime changes are not available here</h2><p>Secrets and deployment configuration are excluded. TrimTime does not currently provide a separate re-authentication ceremony for platform preference edits.</p></div></Card>
+          <Card className="admin-case-preview"><div><p className="eyebrow">Privileged edits</p><h2>Runtime changes are not available here</h2><p>Secrets and deployment configuration are excluded. BYS does not currently provide a separate re-authentication ceremony for platform preference edits.</p></div></Card>
         </> : <>
           <Card className="admin-rule-card"><h2>Account security</h2><p>Session and OTP controls remain server-authoritative. No password, MFA secret, or refresh credential is displayed.</p></Card>
           <Card className="admin-security-sessions"><div className="admin-security-heading"><div><p className="eyebrow">Your sessions</p><h2>Active sign-ins</h2><p>Revoking a session also invalidates its refresh-token family.</p></div><button type="button" className="button button-secondary" disabled={sessionsLoading} onClick={loadAdminSessions}>{sessionsLoading ? "Loading…" : "Load sessions"}</button></div>
@@ -7093,7 +7104,7 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
           <Card className="admin-rule-card"><h2>Runtime settings</h2><p>Storage: {settings.storage || "Unavailable"}</p><p>Development auth: {settings.developmentAuth ? "Enabled" : "Disabled"}</p><p>OTP delivery URL: {settings.otpDeliveryConfigured ? "Configured" : "Not configured"}</p></Card>
         </>}
         {tab === "security" && <button type="button" className="profile-signout-button" onClick={() => setSignOutConfirmOpen(true)}>Sign out <span aria-hidden="true">→</span></button>}
-        {signOutConfirmOpen && <BottomSheet title="Sign out of TrimTime?" onClose={() => setSignOutConfirmOpen(false)}>
+        {signOutConfirmOpen && <BottomSheet title="Sign out of BYS?" onClose={() => setSignOutConfirmOpen(false)}>
           <div className="profile-preference-form">
             <p className="inline-note">This ends your administrator session on this device.</p>
             <div className="button-row">

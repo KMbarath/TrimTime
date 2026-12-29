@@ -81,7 +81,7 @@ export default function SalonDetailsSheet({
 
   return (
     <BottomSheet
-      title="TrimTime"
+      title="BYS"
       className="salon-detail-sheet"
       onClose={onClose}
       headerLeadingAction={

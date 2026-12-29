@@ -113,7 +113,7 @@ export function Card({ className = "", children, ...props }) {
 export function EmptyState({ title, children }) {
   return (
     <div className="empty-state">
-      <span className="empty-mark" aria-hidden="true">T</span>
+      <span className="empty-mark" aria-hidden="true">✂</span>
       <h3>{title}</h3>
       {children && <p>{children}</p>}
     </div>

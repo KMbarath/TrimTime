@@ -14,6 +14,7 @@ import {
 import { Feedback, FeedbackProvider } from "./components/ui.jsx";
 import { CustomerLanguage, translate } from "./locale.js";
 import "./styles.css";
+import "./components/explore.css";
 
 const emptyData = {
   salons: [],
@@ -372,7 +373,7 @@ function App() {
       })
       .catch(error => {
         if (active && error.status !== 401) {
-          setRestoreError("We couldn’t reconnect to TrimTime. Please try again.");
+          setRestoreError("We couldn’t reconnect to BYS. Please try again.");
         }
       })
       .finally(() => { if (active) setLoading(false); });
@@ -572,7 +573,7 @@ function App() {
     return (
       <main className="loading-screen" role="status" aria-live="polite">
         <div className="splash-lockup">
-          <strong>Trim<span>Time</span></strong>
+          <strong>BYS</strong>
         </div>
       </main>
     );
@@ -581,7 +582,7 @@ function App() {
   if (restoreError && !user) {
     return <main className="loading-screen">
       <div className="splash-lockup">
-        <strong>Trim<span>Time</span></strong>
+        <strong>BYS</strong>
       </div>
       <Feedback error={restoreError} />
       <button type="button" className="button" onClick={() => setRestoreAttempt(value => value + 1)}>Try again</button>
@@ -614,7 +615,7 @@ function App() {
       : customerBackTargets[currentPage] || "explore";
     navigatePage(targetPage, { recordPrevious: false });
   }
-  const initial = (user.displayName || user.name || "T").trim().slice(0, 1).toUpperCase();
+  const initial = (user.displayName || user.name || "B").trim().slice(0, 1).toUpperCase();
   let workspace;
   const workspaceUser = { ...user, role: activeRole };
 
@@ -634,8 +635,8 @@ function App() {
     <CustomerLanguage.Provider value={customerLocale}>
     <div className={`app-shell${activeRole === "customer" ? " customer-client-shell" : ""}${activeRole === "customer" && ["explore", "book", "qr"].includes(currentPage) ? " customer-explore-shell" : ""}${activeRole === "customer" && currentPage === "book" ? " customer-booking-shell" : ""}${activeRole === "customer" && currentPage === "bookings" ? " customer-bookings-shell" : ""}${activeRole === "customer" && currentPage === "saved" ? " customer-saved-shell" : ""}${activeRole === "customer" && currentPage === "history" ? " customer-history-shell" : ""}${activeRole === "customer" && currentPage === "profile" ? " customer-profile-shell" : ""}${activeRole === "customer" && currentPage === "onboarding" ? " customer-onboarding-shell" : ""}${["owner","staff"].includes(activeRole) ? " owner-shell" : ""}`}>
       <aside className="sidebar">
-        <button className="brand-lockup brand-button" onClick={() => navigatePage(navigation[0]?.id || "profile")} aria-label="TrimTime home">
-          <span className="brand-mark">T</span><span>TrimTime</span>
+        <button className="brand-lockup brand-button" onClick={() => navigatePage(navigation[0]?.id || "profile")} aria-label="BYS home">
+          <span className="brand-mark">✂</span><span>BYS</span>
         </button>
         <div className="sidebar-section-label">Workspace</div>
         <nav className="side-nav" aria-label="Main navigation">
@@ -664,7 +665,7 @@ function App() {
               </svg>
             </button>
             <h1>{customerHeaderTitle}</h1>
-            <span className="customer-floating-mark" aria-hidden="true">T</span>
+            <span className="customer-floating-mark" aria-hidden="true">✂</span>
           </header>
         )}
         <Feedback error={error} onDismiss={() => setError("")} />

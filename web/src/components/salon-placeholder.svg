@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 136" fill="none" stroke="#1B274A" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">
+ <defs>
+  <g id="station">
+   <path d="M-38 87V48a38 38 0 0 1 76 0v39" fill="#FBF7EF" stroke="#fff" stroke-width="5"/>
+   <path d="M-34 87V48a34 34 0 0 1 68 0v39" stroke-width="1"/>
+   <path d="M-22 51l21-21M-20 61L7 34" stroke="#E7D7BA" stroke-width="4"/>
+   <path d="M-48 80h96v6h-96zM-43 86v34m86-34v34" fill="#1B274A"/>
+   <path d="M-38 79V68h7v11m-4-12v-4h5m59 16V66h6v13" fill="#F38C2B"/>
+   <path d="M0 99v24m-14 0h28" stroke-width="5"/>
+   <rect x="-17" y="56" width="34" height="12" rx="5" fill="#1B274A"/>
+   <path d="M-24 71Q-24 66-18 66h36q6 0 6 5l-3 27h-42z" fill="#1B274A" stroke="#E7D7BA"/>
+   <path d="M-29 83v16q0 5 5 5h48q5 0 5-5V83" stroke-width="4"/>
+   <path d="M-30 82h6m48 0h6" stroke="#F38C2B" stroke-width="5"/>
+  </g>
+ </defs>
+ <path d="M0 116h360" stroke-opacity=".22"/>
+ <use href="#station" x="54"/><use href="#station" x="180"/><use href="#station" x="306"/>
+ <path d="M117 0v40M243 0v40"/>
+ <circle cx="117" cy="45" r="8" fill="#F38C2B" stroke="none"/><circle cx="243" cy="45" r="8" fill="#F38C2B" stroke="none"/>
+</svg>

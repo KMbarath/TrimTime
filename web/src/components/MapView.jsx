@@ -175,7 +175,7 @@ function MapViewSurface({
           instance.addLayer({
             id: "salon-clusters", type: "circle", source: "salons", filter: ["has", "point_count"],
             paint: {
-              "circle-color": "#9d4edd",
+              "circle-color": "#1B274A",
               "circle-radius": ["step", ["get", "point_count"], 20, 10, 24, 30, 29],
               "circle-stroke-width": 3,
               "circle-stroke-color": "#fff"
@@ -191,7 +191,7 @@ function MapViewSurface({
           id: "salon-points", type: "circle", source: "salons",
           ...(clustered ? { filter: ["!", ["has", "point_count"]] } : {}),
           paint: {
-            "circle-color": ["case", ["==", ["get", "selected"], 1], "#245cff", "#9d4edd"],
+            "circle-color": ["case", ["==", ["get", "selected"], 1], "#F38C2B", "#1B274A"],
             "circle-radius": ["case", ["==", ["get", "selected"], 1], 10, 8],
             "circle-stroke-width": 3,
             "circle-stroke-color": "#fff"
@@ -208,7 +208,7 @@ function MapViewSurface({
             "text-max-width": 14
           },
           paint: {
-            "text-color": "#1b1b3a",
+            "text-color": "#1B274A",
             "text-halo-color": "#fff",
             "text-halo-width": 1.5
           }
@@ -344,7 +344,7 @@ class MapErrorBoundary extends React.Component {
   }
 
   componentDidCatch() {
-    console.error("TrimTime map failed; displaying the map-specific fallback.");
+    console.error("BYS map failed; displaying the map-specific fallback.");
   }
 
   render() {

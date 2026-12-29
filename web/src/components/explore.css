@@ -1,0 +1,98 @@
+.app-shell:has(.customer-explore) {
+  background: var(--cream);
+  color: var(--ink);
+  .side-link, .sidebar-section-label { color:var(--muted); }
+  .side-link:is(.active,:hover) { background:var(--sandal); color:var(--ink); }
+  .customer-bottom-nav {
+    background: var(--cream);
+    border-top: 1px solid var(--line);
+    box-shadow: none;
+    button, button span { color: var(--ink); }
+    button.active { background: transparent; color: var(--ink); }
+    button.active span { color: var(--orange); }
+    button.active::after { background: var(--orange); }
+  }
+}
+.workspace.customer-explore {
+  background: var(--cream);
+  color: var(--ink);
+  align-content: start;
+  gap: 0;
+  --edge: clamp(14px,4vw,20px);
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--navy); outline-offset: 2px; }
+  button svg, .customer-search-field svg, .customer-salon-facts svg, .explore-info svg { width: 19px; height: 19px; flex: none; }
+  .customer-explore-header,.explore-title,.explore-filters,.customer-discovery-search {
+    display:flex; align-items:center; justify-content:space-between; gap:8px;
+    margin:0; padding:0 var(--edge); background:var(--cream); border:0;
+  }
+  .customer-explore-header { padding-block: max(12px,env(safe-area-inset-top)) 8px; }
+  .customer-explore-brand,.customer-location-button,.customer-explore-quick-actions,.customer-map-toggle,.customer-search-field,.customer-salon-facts,.explore-info span {
+    display:flex; align-items:center; gap:6px; color:var(--ink);
+  }
+  .customer-explore-brand { background:none; border:0; padding:0; font-size:23px; font-weight:850; letter-spacing:-1px; }
+  .customer-explore-brand svg { width:28px; height:28px; transform:rotate(-90deg); color:var(--orange); stroke-width:2.3; }
+  .customer-location-button { width:auto; max-width:54%; min-width:0; background:var(--sandal); border:0; border-radius:12px; height:38px; padding:0 10px; font-size:13px; font-weight:650; }
+  .customer-location-button span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  .customer-location-button svg { width:16px; color:var(--navy); }
+  .explore-title { margin:4px 0 10px; }
+  .explore-title h1 { color:var(--ink); font-size:clamp(20px,5.8vw,26px); margin:0; letter-spacing:-.045em; }
+  .customer-explore-quick-actions { margin-left:auto; border:0; padding:0; gap:2px; }
+  .customer-explore-quick-actions button,.customer-filter-button,.customer-map-toggle,.customer-save-button {
+    display:inline-flex; align-items:center; justify-content:center; color:var(--ink); background:transparent; border:0; padding:0; width:35px; height:36px; box-shadow:none;
+  }
+  .customer-explore-quick-actions .customer-profile-shortcut { width:32px; height:32px; background:var(--navy); color:var(--paper); border-radius:50%; }
+  &.is-map-view .explore-filters { display:none; }
+  .customer-search-field,.customer-filter-button { height:46px; border:1px solid var(--line); border-radius:13px; background:var(--paper); }
+  .customer-search-field { flex:1; min-width:0; padding:0 12px; gap:9px; }
+  .customer-search-field svg { color:var(--ink); }
+  .customer-search-field input { width:100%; min-width:0; border:0; box-shadow:none; padding:0; background:none; color:var(--ink); font-size:14px; }
+  .customer-search-field input::placeholder { color:var(--muted); }
+  .customer-filter-button { width:46px; flex:none; }
+  .explore-filters { margin:12px 0 16px; }
+  &:not(.is-map-view) .customer-service-chips { display:flex; gap:7px; overflow-x:auto; scrollbar-width:none; margin:0; padding:0; }
+  .customer-service-chips button,.customer-map-toggle { flex:none; min-height:36px; height:36px; width:auto; padding:0 13px; border-radius:24px; background:var(--paper); border:1px solid var(--line); color:var(--ink); font-size:13px; font-weight:550; white-space:nowrap; }
+  .customer-service-chips button:first-child { flex:0 0 55px; }
+  .customer-service-chips button svg { display:none; }
+  .customer-service-chips button.active { background:var(--sandal); color:var(--ink); font-weight:750; border-color:var(--sandal); }
+  .customer-results-heading { margin:0; }
+  .customer-map-toggle { padding:0 10px; background:var(--cream); }
+  .discovery-results { padding:0 var(--edge); }
+  .customer-salon-list { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr)); gap:16px; }
+  .discovery-card { display:flex; flex-direction:column; gap:0; padding:0; overflow:hidden; border:1px solid var(--line); background:var(--paper); border-radius:17px; box-shadow:none; }
+  .customer-salon-image { position:relative; width:100%; height:auto; aspect-ratio:1.78; background:var(--sandal); }
+  .customer-salon-image.without-photo { aspect-ratio:2.65; background:var(--sandal) url('./salon-placeholder.svg') center/cover; }
+  .customer-salon-image-open { position:absolute; inset:0; width:100%; height:100%; padding:0; border:0; background:none; }
+  .customer-salon-image img { width:100%; height:100%; object-fit:cover; }
+  .customer-save-button { position:absolute; top:10px; right:10px; border-radius:12px; background:var(--paper); }
+  .customer-save-button.saved { color:var(--danger); }
+  .salon-card-body { padding:12px; display:grid; gap:8px; }
+  .salon-card-title { display:flex; align-items:start; justify-content:space-between; gap:8px; }
+  .customer-salon-name-button { font-size:19px; font-weight:800; color:var(--ink); letter-spacing:-.035em; padding:0; border:0; background:none; text-align:left; }
+  .customer-branch-name,.customer-salon-facts { margin:0; color:var(--muted); font-size:13px; }
+  .customer-rating { border-radius:9px; padding:5px 8px; background:var(--cream); color:var(--ink); white-space:nowrap; }
+  .customer-rating small { color:var(--muted); font-size:12px; }
+  .customer-rating span { color:var(--orange); }
+  .explore-area { display:flex; align-items:center; gap:5px; font-size:13px; color:var(--muted); min-width:0; }
+  .explore-area svg { width:16px; height:16px; flex:none; color:var(--ink); }
+  .explore-area span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .customer-salon-facts:empty { display:none; }
+  .customer-salon-facts .customer-open-status,.explore-info svg { color:var(--success); }
+  .customer-salon-facts .customer-closed-status { color:var(--danger); }
+  .explore-info { display:flex; align-items:center; padding:9px 12px; background:var(--cream); border-radius:11px; font-size:13px; }
+  .explore-info p { flex:1; margin:0; color:var(--ink); }
+  .explore-info strong { display:block; font-size:16px; }
+  .explore-info span { max-width:52%; border-left:1px solid var(--line); padding:4px 0 4px 12px; font-weight:650; flex-wrap:wrap; }
+  .customer-salon-footer { display:grid; grid-template-columns:2fr 3fr; gap:8px; margin:0; padding:0; border:0; }
+  .customer-salon-footer .button { justify-content:center; width:100%; min-height:44px; border-radius:11px; font-size:15px; color:var(--navy); background:var(--orange); box-shadow:none; border:0; padding:0 6px; }
+  .customer-salon-footer .button.explore-appointment { background:var(--paper); border:1px solid var(--line); }
+  .customer-salon-footer .button:hover:not(:disabled) { color:var(--paper); background:var(--navy); }
+}
+
+.workspace.customer-explore {
+  .customer-service-chips { min-width:0; scroll-snap-type:x proximity; }
+  .customer-service-chips button { scroll-snap-align:start; }
+  .customer-salon-image:not(.without-photo) { aspect-ratio: 1.7; }
+  .salon-card-body { flex:1; display:flex; flex-direction:column; }
+  .customer-salon-footer { margin-top:auto; }
+  .customer-salon-footer .button:disabled { background:var(--cream); color:var(--muted); opacity:1; }
+}
