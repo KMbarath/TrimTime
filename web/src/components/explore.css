@@ -8,9 +8,9 @@
     border-top: 1px solid var(--line);
     box-shadow: none;
     button, button span { color: var(--ink); }
-    button.active { background: transparent; color: var(--ink); }
-    button.active span { color: var(--orange); }
-    button.active::after { background: var(--orange); }
+    button.active { background: var(--sandal); color: var(--navy); }
+    button.active span { color: var(--navy); }
+    button.active::after { display: none; }
   }
 }
 .workspace.customer-explore {
@@ -25,7 +25,7 @@
     display:flex; align-items:center; justify-content:space-between; gap:8px;
     margin:0; padding:0 var(--edge); background:var(--cream); border:0;
   }
-  .customer-explore-header { padding-block: max(12px,env(safe-area-inset-top)) 8px; }
+  .customer-explore-header { padding-block: max(4px,env(safe-area-inset-top)) 4px; }
   .customer-explore-brand,.customer-location-button,.customer-explore-quick-actions,.customer-map-toggle,.customer-search-field,.customer-salon-facts,.explore-info span {
     display:flex; align-items:center; gap:6px; color:var(--ink);
   }

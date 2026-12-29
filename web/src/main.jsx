@@ -684,7 +684,13 @@ function App() {
             <button
               className={activeNavigationPage === item.id ? "active" : ""}
               key={item.id}
-              onClick={() => {closeQuick();navigatePage(item.id)}}
+              onClick={() => {
+                closeQuick();
+                if (activeRole === "customer" && item.id === "explore") {
+                  window.dispatchEvent(new Event("trimtime:explore-home"));
+                }
+                navigatePage(item.id);
+              }}
               aria-current={activeNavigationPage === item.id ? "page" : undefined}
             >
               <span>{["customer", "owner", "staff"].includes(activeRole) ? <NavigationIcon id={item.id} /> : String(index + 1).padStart(2, "0")}</span>{activeRole === "customer" ? translate(customerLocale, item.label) : ["owner-setup", "owner-home", "owner-queue", "owner-appointments","owner-team","owner-schedules","owner-photos","owner-salons","owner-qr","owner-reports","owner-more","owner-alerts","owner-branches","owner-help"].includes(currentPage) && item.id === "owner-home" ? "Home" : item.label}

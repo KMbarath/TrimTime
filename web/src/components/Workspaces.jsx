@@ -609,6 +609,7 @@ function CustomerWorkspace({
   const [availabilityRefreshToken, setAvailabilityRefreshToken] = useState(0);
   const [showAllSlots, setShowAllSlots] = useState(false);
   const [servicePickerOpen, setServicePickerOpen] = useState(false);
+  const [bookingStep, setBookingStep] = useState("services");
   const [reschedulingAppointmentId, setReschedulingAppointmentId] = useState("");
   const [mode, setMode] = useState("appointment");
   const [bookingChannel, setBookingChannel] = useState("walk_in");
@@ -808,6 +809,12 @@ function CustomerWorkspace({
     setViewMode(nextMode);
   }
 
+  useEffect(() => {
+    const showExploreList = () => setViewMode("list");
+    window.addEventListener("trimtime:explore-home", showExploreList);
+    return () => window.removeEventListener("trimtime:explore-home", showExploreList);
+  }, []);
+
   function useCustomerCurrentLocation() {
     setLocationQuery("");
     setSearchedBounds(null);
@@ -826,10 +833,12 @@ function CustomerWorkspace({
     setBranchId(selectedBranchId);
     setServiceId("");
     setSelectedServiceIds(serviceIds);
+    setServicePickerOpen(serviceIds.length > 0);
     setBarberId(preferredBarberId);
     setStartAt("");
     setShowAllSlots(false);
     setServicePickerOpen(false);
+    setBookingStep("services");
     setReschedulingAppointmentId("");
     setBookingChannel("walk_in");
     const salon = salons.find((item) => item.id === id);
@@ -900,6 +909,7 @@ function CustomerWorkspace({
     setStartAt("");
     setShowAllSlots(false);
     setServicePickerOpen(false);
+    setBookingStep("services");
     setReschedulingAppointmentId("");
     const salon = salons.find((item) => item.id === record.salonId);
     setAvailabilityDate(dateAtTimezone(salon?.timezone || "Asia/Kolkata"));
@@ -917,6 +927,7 @@ function CustomerWorkspace({
     setStartAt("");
     setShowAllSlots(false);
     setServicePickerOpen(false);
+    setBookingStep("details");
     setReschedulingAppointmentId(appointment.id);
     setAvailabilityDate(dateAtTimezone(salon?.timezone || "Asia/Kolkata"));
     setMode("appointment");
@@ -1298,6 +1309,19 @@ function CustomerWorkspace({
     const selectedLocationLabel = origin
       ? locationLabel || "Selected location"
       : locationQuery.trim() || "Choose location";
+    const exploreQuickActions = (
+      <div className="customer-explore-quick-actions">
+        <button type="button" aria-label="Notifications" onClick={() => setPage("notifications")}>
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4" /><path d="M20 3v4M18 5h4" /></svg>
+        </button>
+        <button type="button" aria-label="Scan salon QR" onClick={() => setPage("qr")}>
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h-3zM20 14v2M17 20h4M20 18v3" /></svg>
+        </button>
+        <button type="button" className="customer-profile-shortcut" aria-label="Profile" onClick={() => setPage("profile")}>
+          {(user.displayName || user.name || "B").trim().slice(0, 1).toUpperCase() || "B"}
+        </button>
+      </div>
+    );
     return (
       <section className={`workspace customer-explore${viewMode === "map" ? " is-map-view" : ""}`}>
         <header className="customer-explore-header">
@@ -1317,20 +1341,11 @@ function CustomerWorkspace({
               <svg className="customer-location-chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m7 10 5 5 5-5" /></svg>
             </button>
           )}
+          {viewMode === "map" && exploreQuickActions}
         </header>
         <div className="explore-title">
           {viewMode === "list" && <h1>Find &amp; book salons</h1>}
-          <div className="customer-explore-quick-actions">
-            <button type="button" aria-label="Notifications" onClick={() => setPage("notifications")}>
-              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4" /><path d="M20 3v4M18 5h4" /></svg>
-            </button>
-            <button type="button" aria-label="Scan salon QR" onClick={() => setPage("qr")}>
-              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h-3zM20 14v2M17 20h4M20 18v3" /></svg>
-            </button>
-            <button type="button" className="customer-profile-shortcut" aria-label="Profile" onClick={() => setPage("profile")}>
-              {(user.displayName || user.name || "B").trim().slice(0, 1).toUpperCase() || "B"}
-            </button>
-          </div>
+          {viewMode !== "map" && exploreQuickActions}
         </div>
         {viewMode === "map" && (
           <div className="customer-explore-intro map-mode-intro">
@@ -1909,25 +1924,37 @@ function CustomerWorkspace({
       ? availabilitySlots
       : [...new Map(availabilitySlots.map((slot) => [slot.startAt, slot])).values()];
     const slotsToShow = showAllSlots ? appointmentSlots : appointmentSlots.slice(0, 3);
-    const showServiceChoices = servicePickerOpen || selectedServiceIds.length === 0;
+    const showBookingDetails = mode !== "appointment" || bookingStep === "details";
+    const showServiceChoices = (mode === "appointment" && bookingStep === "services")
+      || servicePickerOpen || selectedServiceIds.length === 0;
+    const moveToBookingStep = (step) => {
+      setBookingStep(step);
+      setServicePickerOpen(step === "services");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    };
 
     if (!user.phone && user.email) return <SignIn onMobileVerified={onMobileVerified} />;
     return (
       <section className="workspace customer-booking">
         {(mode!=="walk_in"||!salonId)&&<div className="page-intro compact-intro">
-          <button type="button" className="booking-back-button" aria-label="Back to explore" onClick={() => setPage("explore")}>
+          <button
+            type="button"
+            className="booking-back-button"
+            aria-label={mode === "appointment" && bookingStep === "details" ? "Back to services" : "Back to explore"}
+            onClick={() => mode === "appointment" && bookingStep === "details" ? moveToBookingStep("services") : setPage("explore")}
+          >
             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M19 12H5M12 19l-7-7 7-7" />
             </svg>
           </button>
-          <div><h1>Plan your visit</h1><p>{selectedSalon ? `${selectedSalon.name}${selectedSalonLocation ? ` · ${selectedSalonLocation}` : ""}` : "Choose a salon to see real availability."}</p></div>
+          <div><h1>{mode === "appointment" ? bookingStep === "services" ? "Choose services" : "Choose date & time" : "Plan your visit"}</h1><p>{selectedSalon ? `${selectedSalon.name}${selectedSalonLocation ? ` · ${selectedSalonLocation}` : ""}` : "Choose a salon to see real availability."}</p></div>
         </div>}
         <Card className="booking-card">
           {(mode!=="walk_in"||!salonId)&&<div className="booking-mode-switch" role="tablist" aria-label="Visit type">
-            <button type="button" role="tab" aria-selected={mode === "appointment"} className={mode === "appointment" ? "selected" : ""} onClick={() => setMode("appointment")}>Appointment</button>
+            <button type="button" role="tab" aria-selected={mode === "appointment"} className={mode === "appointment" ? "selected" : ""} onClick={() => { setMode("appointment"); moveToBookingStep("services"); }}>Appointment</button>
             <button type="button" role="tab" aria-selected={mode === "walk_in"} className={mode === "walk_in" ? "selected" : ""} onClick={() => setMode("walk_in")}>Join live queue</button>
           </div>}
-          {mode==="walk_in"&&salonId&&<Preview customer back={()=>setPage("explore")} salon={salonId} branch={branchId||selectedSalon?.branchId} ids={selectedServiceIds} barber={barberId} book={()=>setMode("appointment")}/>}
+          {mode==="walk_in"&&salonId&&<Preview customer back={()=>setPage("explore")} salon={salonId} branch={branchId||selectedSalon?.branchId} ids={selectedServiceIds} barber={barberId} book={()=>{setMode("appointment");moveToBookingStep("services");}}/>}
           <form className="stack-form" onSubmit={submitBooking}>
             {!salonId && <SalonSelect salons={salons} value={salonId} onChange={(event) => {
               const nextSalonId = event.target.value;
@@ -1938,6 +1965,7 @@ function CustomerWorkspace({
               setSelectedServiceIds([]);
               setBarberId("");
               setStartAt("");
+              setBookingStep("services");
               setAvailabilityDate(dateAtTimezone(nextSalon?.timezone || "Asia/Kolkata"));
               setReschedulingAppointmentId("");
             }} />}
@@ -1947,6 +1975,7 @@ function CustomerWorkspace({
                 <div className="booking-section-heading">
                   <h2 id="booking-services-heading">Choose services</h2>
                 </div>
+                <p className="booking-service-hint">Select one or more services. Add everything you want before choosing an appointment time.</p>
                 <div className="booking-service-options">
                   {salonServices.map((service) => {
                     const selected = selectedServiceIds.includes(service.id);
@@ -1961,6 +1990,7 @@ function CustomerWorkspace({
                             ? selectedServiceIds.filter((id) => id !== service.id)
                             : [...selectedServiceIds, service.id];
                           setSelectedServiceIds(next);
+                          setServicePickerOpen(true);
                           setServiceId(next[0] || "");
                           setStartAt("");
                         }}
@@ -1982,10 +2012,10 @@ function CustomerWorkspace({
                 </SelectField>
               </div>
             )}
-            {nameEditorOpen && <Field label="Name for this visit" autoComplete="name" value={customerName} onChange={(event) => setCustomerName(event.target.value)} required />}
-            {mode === "appointment" && (
+            {nameEditorOpen && showBookingDetails && <Field label="Name for this visit" autoComplete="name" value={customerName} onChange={(event) => setCustomerName(event.target.value)} required />}
+            {mode === "appointment" && bookingStep === "details" && (
               <>
-                <section className="booking-section" aria-labelledby="booking-date-heading">
+                <section id="booking-date-section" className="booking-section" aria-labelledby="booking-date-heading">
                   <h2 id="booking-date-heading">Choose date</h2>
                   <div className="booking-date-options" role="group" aria-label="Appointment date">
                     {dateChoices.map((choice) => (
@@ -2010,12 +2040,12 @@ function CustomerWorkspace({
                   </div>
                 </section>
                 <section className="booking-section" aria-labelledby="booking-times-heading">
-                  <div className="booking-section-heading">
+                  <div className="booking-section-heading booking-times-heading">
                     <h2 id="booking-times-heading">Available time</h2>
                     {appointmentSlots.length > 3 && (
                       showAllSlots
                         ? <span className="booking-times-count">{appointmentSlots.length} available</span>
-                        : <button type="button" className="booking-text-action" aria-expanded="false" onClick={() => setShowAllSlots(true)}>
+                        : <button type="button" className="booking-text-action booking-times-toggle" aria-expanded="false" onClick={() => setShowAllSlots(true)}>
                           All {appointmentSlots.length}
                         </button>
                     )}
@@ -2054,7 +2084,7 @@ function CustomerWorkspace({
             {mode === "walk_in" && (
               <p className="booking-queue-note">Join the salon’s live queue. Your position and wait estimate will come from the server after enrollment.</p>
             )}
-            {mode === "appointment" && !reschedulingAppointmentId && (
+            {mode === "appointment" && bookingStep === "details" && !reschedulingAppointmentId && (
               <section className="booking-payment-choice" aria-labelledby="booking-payment-heading">
                 <h2 id="booking-payment-heading">Payment</h2>
                 <label>
@@ -2117,11 +2147,11 @@ function CustomerWorkspace({
                 )}
               </section>
             )}
-            <section className="booking-summary" aria-label="Visit summary">
+            {showBookingDetails && <section className="booking-summary" aria-label="Visit summary">
               <div>
                 <span>Services</span>
                 <strong>{selectedServices.length ? selectedServices.map((service) => service.name).join(" + ") : "Choose services"}
-                  {salonServices.length > 0 && <button type="button" className="booking-summary-edit" aria-label="Edit services" title="Edit services" aria-expanded={servicePickerOpen} onClick={() => setServicePickerOpen((open) => !open)}>
+                  {salonServices.length > 0 && <button type="button" className="booking-summary-edit" aria-label="Edit services" title="Edit services" onClick={() => mode === "appointment" ? moveToBookingStep("services") : setServicePickerOpen((open) => !open)}>
                     <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="m15 5 4 4M4 20l4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20Z" /></svg>
                   </button>}
                 </strong>
@@ -2129,24 +2159,34 @@ function CustomerWorkspace({
               <div>
                 <span>Barber</span>
                 <strong>{selectedBarber?.name || selectedBarber?.barberName || "Any available"}
-                  {salonBarbers.length > 0 && <button type="button" className="booking-summary-edit" aria-label="Change barber" title="Change barber" aria-expanded={servicePickerOpen} onClick={() => setServicePickerOpen((open) => !open)}>
+                  {salonBarbers.length > 0 && <button type="button" className="booking-summary-edit" aria-label="Change barber" title="Change barber" onClick={() => mode === "appointment" ? moveToBookingStep("services") : setServicePickerOpen((open) => !open)}>
                     <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="m15 5 4 4M4 20l4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20Z" /></svg>
                   </button>}
                 </strong>
               </div>
               <div><span>Duration</span><strong>{hasCompleteDuration ? `${totalMinutes} minutes` : "Duration unavailable"}</strong></div>
               <div><span>Service total</span><strong>{hasCompletePrice ? formatCurrency(totalPrice) : "Price unavailable"}</strong></div>
-            </section>
-            {mode === "appointment" && (
+            </section>}
+            {mode === "appointment" && bookingStep === "details" && (
               <p className="booking-policy-note">Arrival window, grace period, and changes are set by the salon. Appointment availability is rechecked when you book.</p>
             )}
-            <div className="booking-confirm-bar">
+            {showBookingDetails && <div className="booking-confirm-bar">
               <button type="submit" className="booking-confirm-button" disabled={busy || Boolean(pendingPaymentOrder) || !salonId || !selectedServiceIds.length || !customerName.trim() || (mode === "appointment" && !startAt)}>
                 {busy ? "Submitting…" : mode === "appointment" ? (reschedulingAppointmentId ? "Confirm reschedule" : paymentOption === "online" ? "Pay online & book" : "Confirm appointment") : "Join live queue"}
                 <span aria-hidden="true">→</span>
               </button>
-            </div>
+            </div>}
           </form>
+          {mode === "appointment" && bookingStep === "services" && salonServices.length > 0 && (
+            <button
+              type="button"
+              className="booking-step-action"
+              disabled={!salonId || selectedServiceIds.length === 0}
+              onClick={() => moveToBookingStep("details")}
+            >
+              Continue <span aria-hidden="true">→</span>
+            </button>
+          )}
           <Feedback error={error} success={success} />
           {success && <button type="button" className="booking-success-link" onClick={() => setPage("bookings")}>View your bookings <span aria-hidden="true">→</span></button>}
         </Card>
@@ -4613,7 +4653,17 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
             {salons.length > 1 && <select aria-label="Salon" value={salonId} onChange={event => setSalonId(event.target.value)}>
               {salons.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
             </select>}
-            {salon && <button className="tail-switch" onClick={()=>setPage("owner-branches")}>{selectedBranch?.name||salon.name} ⌄</button>}
+            {salon && <button
+              type="button"
+              className="tail-switch"
+              aria-label={`Switch salon or branch. Current: ${selectedBranch?.name || salon.name}`}
+              onClick={() => setPage("owner-branches")}
+            >
+              <span>{selectedBranch?.name || salon.name}</span>
+              <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                <path d="m4 6 4 4 4-4" />
+              </svg>
+            </button>}
           </div>
           <button type="button" className="owner-notification-button" onClick={() => setPage("owner-alerts")} aria-label={`Open salon alerts${unreadNotifications.length ? `, ${unreadNotifications.length} unread` : ""}`}>
             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4" /></svg>

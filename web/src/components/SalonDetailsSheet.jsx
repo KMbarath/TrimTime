@@ -104,8 +104,9 @@ export default function SalonDetailsSheet({
         </button>
       }
     >
-      <PhotoStrip location={location} imageUrl={imageUrl}/>
-      <div className="salon-detail-content">
+      <div className="salon-detail-scroll">
+        <PhotoStrip location={location} imageUrl={imageUrl}/>
+        <div className="salon-detail-content">
         <div className="salon-detail-summary">
           <h2>{location.name}</h2>
           <p>
@@ -267,20 +268,21 @@ export default function SalonDetailsSheet({
           </div>
         )}
 
-        <div className="salon-detail-sticky-footer">
-          <div>
-            <span>{selectedServices.length} {selectedServices.length === 1 ? "service" : "services"} · {totalMinutes} min</span>
-            <strong>{formatCurrency(totalPrice)}</strong>
-          </div>
-          <button
-            type="button"
-            className="button"
-            disabled={!selectedServices.length}
-            onClick={() => onContinue(selectedIds, barberId)}
-          >
-            Continue <span aria-hidden="true">→</span>
-          </button>
         </div>
+      </div>
+      <div className="salon-detail-sticky-footer">
+        <div>
+          <span>{selectedServices.length} {selectedServices.length === 1 ? "service" : "services"} · {totalMinutes} min</span>
+          <strong>{formatCurrency(totalPrice)}</strong>
+        </div>
+        <button
+          type="button"
+          className="button"
+          disabled={!selectedServices.length}
+          onClick={() => onContinue(selectedIds, barberId)}
+        >
+          Continue <span aria-hidden="true">→</span>
+        </button>
       </div>
     </BottomSheet>
   );
