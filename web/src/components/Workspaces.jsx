@@ -1501,13 +1501,15 @@ function CustomerWorkspace({
                     </div>
                     <button
                       type="button"
-                      className="customer-map-save-button"
+                      className={`customer-map-save-button${savedIds.has(selectedLocation.salonId) ? " is-saved" : ""}`}
                       aria-label={savedIds.has(selectedLocation.salonId) ? `Remove ${selectedLocation.name} from Saved` : `Save ${selectedLocation.name}`}
                       aria-pressed={savedIds.has(selectedLocation.salonId)}
                       disabled={busy}
                       onClick={() => toggleSavedSalon(selectedLocation.salonId)}
                     >
-                      {savedIds.has(selectedLocation.salonId) ? "Saved" : "♡"}
+                      <svg aria-hidden="true" viewBox="0 0 24 24" fill={savedIds.has(selectedLocation.salonId) ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M20.8 8.6c0 5.3-9.8 11-9.8 11S1.2 13.9 1.2 8.6A4.6 4.6 0 0 1 10 6.4a4.6 4.6 0 0 1 10.8 2.2Z" />
+                      </svg>
                     </button>
                   </div>
                   <p className="customer-map-preview-location">
