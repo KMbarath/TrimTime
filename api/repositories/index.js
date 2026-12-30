@@ -39,7 +39,7 @@ export function createRepositories(databaseUrl, options = {}) {
 
   async function availableAppointmentSlots(executor, {
     salonId, branchId = null, serviceIds, barberId = null, date, excludeAppointmentId = null, booked = [],
-  }) {
+  }, validatedServices) {
     const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
     const parsedDate = new Date(`${date || ""}T00:00:00.000Z`);
     if (!uuidPattern.test(salonId) || !Array.isArray(serviceIds) || serviceIds.length === 0
@@ -55,7 +55,7 @@ export function createRepositories(databaseUrl, options = {}) {
       throw error;
     }
 
-    const services = await executor.query(
+    const services = validatedServices ?? await executor.query(
       "SELECT id,duration_minutes,branch_id FROM services WHERE salon_id=$1 AND id=ANY($2::uuid[]) AND active=true",
       [salonId, serviceIds],
     );
@@ -718,17 +718,15 @@ export function createRepositories(databaseUrl, options = {}) {
           const error=new Error("One or more unique service ids are required"); error.status=400; throw error;
         }
         await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",[`salon:${record.salonId}:queue`]);
-        let duration=0;
-        let branchId=record.branchId||null;
-        if (serviceIds.length) {
-          const services=await client.query("SELECT id,name,duration_minutes,branch_id,price_inr FROM services WHERE salon_id=$1 AND active=true AND id=ANY($2::uuid[])",[record.salonId,serviceIds]);
-          if (services.rowCount!==new Set(serviceIds).size) { const error=new Error("Invalid service for salon"); error.status=400; throw error; }
-          duration=services.rows.reduce((sum,item)=>sum+item.duration_minutes,0);
-          const branches=[...new Set(services.rows.map((item)=>item.branch_id).filter(Boolean))];
-          if (branches.length>1 || (branches.length && services.rows.some((item)=>!item.branch_id))) { const error=new Error("Services span multiple branches"); error.status=400; throw error; }
-          if (branchId && branches.length && branchId!==branches[0]) { const error=new Error("Service is not available at this branch"); error.status=400; throw error; }
-          branchId=branchId||branches[0]||null;
-        }
+        const services = await client.query(
+          "SELECT id,duration_minutes,branch_id,price_inr FROM services WHERE salon_id=$1 AND active=true AND id=ANY($2::uuid[])",
+          [record.salonId, serviceIds],
+        );
+        if (services.rowCount !== serviceIds.length) { const error=new Error("Invalid service for salon"); error.status=400; throw error; }
+        const branchId = record.branchId || services.rows[0].branch_id;
+        const branches = new Set(services.rows.map(service => service.branch_id));
+        if (branches.size > 1) { const error=new Error("Services span multiple branches"); error.status=400; throw error; }
+        if (services.rows[0].branch_id && branchId !== services.rows[0].branch_id) { const error=new Error("Service is not available at this branch"); error.status=400; throw error; }
         let offerPriceInr = null;
         let offerSnapshot = null;
         if (record.paymentPending) {
@@ -797,12 +795,13 @@ export function createRepositories(databaseUrl, options = {}) {
           [record.salonId,record.customerId||null,record.customer||record.customerName||null],
         );
         if (duplicate.rowCount) { const error=new Error("Customer already has an active visit"); error.status=409; throw error; }
-        if (record.paymentPending) {
+        if (record.customerId) {
           const pendingPayment = await client.query(
             `SELECT id FROM payment_attempts
              WHERE customer_id=$1 AND status IN ('creating','created','authorized')
-               AND expires_at>now() AND id<>$2::uuid LIMIT 1 FOR UPDATE`,
-            [record.customerId, record.paymentAttemptId],
+               AND expires_at>now() AND id IS DISTINCT FROM $2::uuid
+               AND ($2::uuid IS NOT NULL OR (salon_id=$3 AND purpose='booking')) LIMIT 1 FOR UPDATE`,
+            [record.customerId, record.paymentPending ? record.paymentAttemptId : null, record.salonId],
           );
           if (pendingPayment.rowCount) {
             const error = new Error("A booking payment is already pending");
@@ -820,7 +819,7 @@ export function createRepositories(databaseUrl, options = {}) {
         if (!bookingDate.rowCount) { const error=new Error("Salon not found"); error.status=404; throw error; }
         const availability=await availableAppointmentSlots(client,{
           salonId:record.salonId,branchId,serviceIds,barberId:record.barberId||null,date:bookingDate.rows[0].date,
-        });
+        }, services);
         const requestedStart=new Date(start).getTime();
         const chosenSlot=availability.slots.find((slot)=>new Date(slot.startAt).getTime()===requestedStart);
         if (!chosenSlot) {
@@ -850,7 +849,7 @@ export function createRepositories(databaseUrl, options = {}) {
         const visit=await client.query(
           `INSERT INTO visits(id,salon_id,branch_id,appointment_id,customer_id,customer_name,channel,status,assigned_barber_id,appointment_at,physical_checked_in,
              offer_id,offer_price_inr,offer_snapshot)
-           VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,'appointment','requested',$6,$7,false,$8,$9,$10) RETURNING id`,
+           VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,'appointment','requested',$6,$7,false,$8,$9,$10) RETURNING id,branch_id`,
           [record.salonId,branchId,appointment.id,record.customerId||null,record.customer||record.customerName||null,
             barberId,start,record.offerId||null,offerPriceInr,offerSnapshot]);
         for (const serviceId of serviceIds)

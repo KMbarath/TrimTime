@@ -1,3 +1,4 @@
+import { createPaymentService } from "../payments.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -896,6 +897,98 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     const familyRevoked=await fetch(`${base}/api/auth/me`,{headers:{authorization:`Bearer ${refreshedPayload.token}`}});
     assert.equal(familyRevoked.status,401);
     assert.ok(newCookie.startsWith("trimtime_refresh="));
+    await routeTest.test("combo appointments persist discounts, Bookings and branch queue tokens", async () => {
+      const extra = crypto.randomUUID();
+      const serviceIds = [serviceId, extra];
+      await pool.query("INSERT INTO services(id,salon_id,branch_id,name,duration_minutes,price_inr) VALUES($1,$2,$3,'Trim',15,150)", [extra,salonId,branchId]);
+      await pool.query("INSERT INTO barber_services(barber_id,service_id) VALUES($1,$2)", [barberId,extra]);
+      const {rows:[offer]} = await pool.query(
+        "INSERT INTO offers(salon_id,branch_id,name,category,service_ids,offer_price_inr) VALUES($1,$2,'Cut combo','Hair',$3,350) RETURNING id",
+        [salonId,branchId,serviceIds]);
+      const headers = token => ({authorization:"Bearer "+token, "content-type":"application/json"});
+      const read = async (url,token) => {
+        const response = await fetch(base+url,{headers:headers(token)});
+        assert.equal(response.status,200);
+        return response.json();
+      };
+      const checkBooking = async (id,token) => {
+        const {rows} = await pool.query(
+          `SELECT a.offer_id,a.offer_price_inr,a.offer_snapshot,v.id,v.token_number,v.offer_id AS visit_offer,
+                  v.offer_price_inr AS visit_price,v.offer_snapshot AS visit_snapshot
+           FROM appointments a JOIN visits v ON v.appointment_id=a.id JOIN queue_entries q ON q.visit_id=v.id WHERE a.id=$1`,[id]);
+        assert.equal(rows.length,1);
+        const row = rows[0];
+        assert.equal(row.offer_id,offer.id);
+        assert.equal(row.visit_offer,offer.id);
+        assert.equal(Number(row.offer_price_inr),350);
+        assert.equal(row.visit_price,row.offer_price_inr);
+        assert.deepEqual(row.visit_snapshot,row.offer_snapshot);
+        assert.equal(row.offer_snapshot.regularPriceInr,450);
+        assert.equal(row.offer_snapshot.offerPriceInr,350);
+        assert.ok(row.token_number>0);
+        assert.ok((await read("/api/appointments",token)).some(a=>a.id===id));
+        assert.ok((await read("/api/engine/salons/"+salonId+"/queue?branchId="+branchId,ownerToken)).some(v=>v.id===row.id));
+      };
+      const booking = {salonId,branchId,barberId,serviceIds,customer:"Combo customer",startAt:"2032-02-02T10:00:00Z"};
+      const token = await devLogin("+19990000601","customer");
+      const book = body => fetch(base+"/api/appointments",{method:"POST",headers:headers(token),body:JSON.stringify(body)});
+      const combo = {...booking,offerId:offer.id,offerPriceInr:1};
+      assert.equal((await book({...combo,serviceIds:[extra]})).status,409);
+      await pool.query("UPDATE offers SET offer_price_inr=450 WHERE id=$1",[offer.id]);
+      assert.equal((await book(combo)).status,409);
+      await pool.query("UPDATE offers SET offer_price_inr=350 WHERE id=$1",[offer.id]);
+      const attempts = await Promise.all([book(combo),book(combo)]);
+      assert.deepEqual(attempts.map(r=>r.status).sort(),[201,409]);
+      const appointment = await attempts.find(r=>r.status===201).json();
+      await checkBooking(appointment.id,token);
+      const normal = await fetch(base+"/api/appointments",{
+        method:"POST",headers:headers(await devLogin("+19990000602","customer")),
+        body:JSON.stringify({...booking,startAt:"2032-02-03T10:00:00Z"}),
+      });
+      assert.equal(normal.status,201);
+      assert.equal((await normal.json()).offerId,null);
+
+      await pool.query("INSERT INTO salon_payment_settings(salon_id,online_payments_enabled,advance_type,advance_value) VALUES($1,true,'percent',25)",[salonId]);
+      await pool.query("INSERT INTO salon_payment_accounts(salon_id,provider_account_id,verification_status,settlement_eligible) VALUES($1,'acc_fixture','verified',true)",[salonId]);
+      for (const advance of [false,true]) {
+        await pool.query("UPDATE salon_payment_settings SET advance_required=$2 WHERE salon_id=$1",[salonId,advance]);
+        const buyer = await devLogin(advance?"+19990000603":"+19990000604","customer");
+        const customerId = (await read("/api/auth/me",buyer)).id;
+        const input = {...booking,customerId,offerId:offer.id,idempotencyKey:crypto.randomUUID(),
+          startAt:advance?"2032-02-04T10:00:00Z":"2032-02-05T10:00:00Z"};
+        const keySecret = crypto.randomBytes(32).toString("hex");
+        let orders = 0;
+        const razorpay = {
+          orders:{create:async () => {
+            orders++;
+            return {id:"order_"+crypto.randomBytes(7).toString("hex")};
+          }},
+          payments:{
+            fetch:async id=>({id,order_id:order.orderId,status:"captured",captured:true,currency:"INR",amount:order.amount}),
+            transfer:async ()=>({id:"trf_"+crypto.randomBytes(7).toString("hex"),status:"processed"}),
+          },
+        };
+        const payments = createPaymentService({pool,appointments:repositories.appointments,razorpay,
+          config:{enabled:true,customerOnlinePaymentsEnabled:true,razorpayRouteEnabled:true,keyId:"rzp_test_fixture",keySecret}});
+        const order = await payments.createBookingOrder(input);
+        assert.equal(order.amount,advance?8750:35000);
+        assert.equal(order.remainingAmount,advance?26250:0);
+        assert.equal((await payments.createBookingOrder(input)).id,order.id);
+        await assert.rejects(payments.createBookingOrder({...input,idempotencyKey:crypto.randomUUID()}),{status:409});
+        const duplicate = await fetch(base+"/api/appointments",{
+          method:"POST",headers:headers(buyer),body:JSON.stringify({...combo,startAt:"2032-02-06T10:00:00Z"}),
+        });
+        assert.equal(duplicate.status,409);
+        assert.equal((await pool.query("SELECT id FROM payment_attempts WHERE customer_id=$1",[customerId])).rowCount,1);
+        assert.equal(orders,1);
+        const paymentId = "pay_"+crypto.randomBytes(7).toString("hex");
+        const signature = crypto.createHmac("sha256",keySecret).update(order.orderId+"|"+paymentId).digest("hex");
+        const proof = {customerId,attemptId:order.id,orderId:order.orderId,paymentId,signature};
+        assert.equal((await payments.verifyPayment(proof)).status,"captured");
+        await payments.verifyPayment(proof);
+        await checkBooking(order.appointmentId,buyer);
+      }
+    });
   });
 
   const assignmentAt = "2030-01-02T10:00:00Z";

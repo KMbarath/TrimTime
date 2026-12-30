@@ -289,7 +289,7 @@ export function createPaymentService({
     try {
       await client.query("BEGIN");
       await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
-        `booking-payment:${input.customerId}:${input.idempotencyKey}`,
+        `booking-payment:${input.customerId}`,
       ]);
       const previous = await client.query(
         "SELECT * FROM payment_attempts WHERE customer_id=$1 AND idempotency_key=$2 FOR UPDATE",
@@ -308,6 +308,13 @@ export function createPaymentService({
         }
         fail("A payment request with this idempotency key is still being processed", 409);
       }
+      // A second checkout tab may submit the same reservation under a fresh key.
+      const pending = await client.query(
+        `SELECT 1 FROM payment_attempts WHERE customer_id=$1 AND purpose='booking'
+           AND status IN ('creating','created','authorized') AND expires_at>now() LIMIT 1`,
+        [input.customerId],
+      );
+      if (pending.rowCount) fail("A booking payment is already pending", 409);
       const created = await client.query(
         `INSERT INTO payment_attempts(
            customer_id,salon_id,branch_id,purpose,idempotency_key,request_hash,

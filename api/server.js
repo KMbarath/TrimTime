@@ -411,11 +411,20 @@ async function writeData(data) {
   await fs.rename(temporary, dataFile);
 }
 
+function logServerError(req, res, error) {
+  const requestId = crypto.randomUUID();
+  if (!res.headersSent) res.setHeader("X-Request-ID", requestId);
+  // Only log static route templates and recognized error codes, never URLs or error messages.
+  const code = ["23505", "23503", "23502", "42601", "22P02", "40001", "40P01", "ECONNREFUSED", "ETIMEDOUT"].includes(error?.code)
+    ? error.code : error instanceof ReferenceError ? "REFERENCE_ERROR" : "INTERNAL_ERROR";
+  console.error("API request failed", { route: req.route?.path || "middleware", requestId, code });
+}
+
 const get = (handler) => async (req, res) => {
   try { await handler(req, res); }
   catch (error) {
     const status = error.status || 500;
-    if (status >= 500) console.error("API request failed", status);
+    if (status >= 500) logServerError(req, res, error);
     res.status(status).json({ error: status === 503 && req.path === "/api/auth/request-otp"
       ? "Delivery could not be confirmed. Please wait 30 seconds and try again."
       : status === 503 && req.path === "/api/auth/verify-otp" ? "Verification is unavailable. Please try again later."
@@ -655,7 +664,7 @@ app.use("/api", async (req, res, next) => {
     return next();
   } catch (error) {
     const status = error.status || 500;
-    if (status >= 500) console.error("API request failed", status);
+    if (status >= 500) logServerError(req, res, error);
     return res.status(status).json({ error: status >= 500 ? "Internal server error" : error.message });
   }
 });
@@ -4878,8 +4887,9 @@ app.patch("/api/admin/reviews/:id/verified", get(async (req, res) => {
 }));
 
 // Express defaults can log request bodies and database error details.
-app.use((error, _req, res, _next) => {
+app.use((error, req, res, _next) => {
   const status = error.status === 413 ? 413 : error.status === 400 ? 400 : 500;
+  if (status >= 500) logServerError(req, res, error);
   if (!res.headersSent) res.status(status).json({ error: status === 500 ? "Internal server error" : "Invalid request" });
 });
 
