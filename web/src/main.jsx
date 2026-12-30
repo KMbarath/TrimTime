@@ -182,7 +182,11 @@ function App() {
   const [user, setUser] = useState(null);
   const [workspaceMode, setWorkspaceModeState] = useState("customer");
   const [loading, setLoading] = useState(true);
-  const [data, setData] = useState(emptyData);
+  const [coreData, setData] = useState(emptyData);
+  const [offerState, setOfferState] = useState(null);
+  const offerRequest = useRef(0);
+  const currentOffers = offerState?.scope === user?.id + "/" + workspaceMode ? offerState : null;
+  const data = React.useMemo(() => ({ ...coreData, offers: currentOffers?.items ?? [] }), [coreData, currentOffers]);
   const [dataLoaded, setDataLoaded] = useState(false);
   const [overview, setOverview] = useState(null);
   const [quickSalon,setQuickSalon]=useState(null);
@@ -241,6 +245,18 @@ function App() {
     };
   }, []);
 
+  async function refreshOffers() {
+    const scope = workspaceScope.current;
+    const sequence = ++offerRequest.current;
+    const current = () => sequence === offerRequest.current && workspaceScope.current === scope;
+    try {
+      const items = await request("/api/offers");
+      if (current()) setOfferState({ scope, items });
+    } catch (failure) {
+      if (current()) setOfferState({ scope, error: failure.message || "Request failed" });
+    }
+  }
+
   async function refresh() {
     if (!user) return;
     const scope = workspaceScope.current;
@@ -254,9 +270,10 @@ function App() {
       let connected;
       do {
         refreshAgain.current = false;
+        if (["customer", "owner", "staff"].includes(user.role)) void refreshOffers();
         try {
           if (workspaceMode === "owner" && ["customer", "owner"].includes(user.role)) {
-            const [salons, services, barbers, visits, appointments, payments, reviews, notifications, subscriptions, serviceCategories, offers] = await Promise.all([
+            const [salons, services, barbers, visits, appointments, payments, reviews, notifications, subscriptions, serviceCategories] = await Promise.all([
               request("/api/me/salons"),
               request("/api/services"),
               request("/api/barbers"),
@@ -267,12 +284,11 @@ function App() {
               request("/api/notifications"),
               request("/api/subscriptions"),
               request("/api/service-categories"),
-              request("/api/offers"),
             ]);
             if (scope !== workspaceScope.current) return;
-            setData({ ...emptyData, salons, ownerSalons: salons, services, barbers, visits, appointments, payments, reviews, notifications, subscriptions, serviceCategories, offers });
+            setData({ ...emptyData, salons, ownerSalons: salons, services, barbers, visits, appointments, payments, reviews, notifications, subscriptions, serviceCategories });
           } else if (["customer", "owner"].includes(user.role)) {
-            const [salons, services, barbers, visits, appointments, reviews, payments, notifications, savedSalons, complaints, ownerSalons, offers] = await Promise.all([
+            const [salons, services, barbers, visits, appointments, reviews, payments, notifications, savedSalons, complaints, ownerSalons] = await Promise.all([
               request("/api/salons"),
               request("/api/services"),
               request("/api/barbers"),
@@ -284,12 +300,11 @@ function App() {
               request("/api/me/saved-salons"),
               request("/api/complaints"),
               request("/api/me/salons"),
-              request("/api/offers"),
             ]);
             if (scope !== workspaceScope.current) return;
-            setData({ ...emptyData, salons, services, barbers, visits, appointments, reviews, payments, notifications, savedSalons, complaints, ownerSalons, offers });
+            setData({ ...emptyData, salons, services, barbers, visits, appointments, reviews, payments, notifications, savedSalons, complaints, ownerSalons });
           } else if (user.role === "owner" || user.role === "staff") {
-            const [salons, services, barbers, visits, appointments, payments, reviews, subscriptions, serviceCategories, offers] = await Promise.all([
+            const [salons, services, barbers, visits, appointments, payments, reviews, subscriptions, serviceCategories] = await Promise.all([
               request("/api/me/salons"),
               request("/api/services"),
               request("/api/barbers"),
@@ -299,10 +314,9 @@ function App() {
               request("/api/reviews"),
               request("/api/subscriptions"),
               request("/api/service-categories"),
-              request("/api/offers"),
             ]);
             if (scope !== workspaceScope.current) return;
-            setData({ ...emptyData, salons, services, barbers, visits, appointments, payments, reviews, subscriptions, serviceCategories, offers });
+            setData({ ...emptyData, salons, services, barbers, visits, appointments, payments, reviews, subscriptions, serviceCategories });
           } else if (user.role === "barber") {
             const [salons, services, barbers, visits, appointments, payments, barber, serviceCategories] = await Promise.all([
               request("/api/me/salons"),
@@ -444,6 +458,7 @@ function App() {
     if (!user) {
       workspaceScope.current = null;
       refreshPromise.current = null;
+      setOfferState(null);
       setData(emptyData);
       setOverview(null);
       setDataLoaded(false);
@@ -676,6 +691,12 @@ function App() {
         )}
         <Feedback error={error} onDismiss={() => setError("")} />
         <main className="main-content" inert={quickSalon?true:undefined}>
+          {currentOffers?.error && (
+            <div className="inline-error" role="alert">
+              Offers unavailable. {currentOffers.error}{" "}
+              <button type="button" className="secondary" onClick={refreshOffers}>Retry offers</button>
+            </div>
+          )}
           {workspace}
         </main>
         {activeRole==="owner"&&quickSalon&&<QuickAdd salon={quickSalon} onClose={closeQuick} onChoose={action=>{

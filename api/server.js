@@ -737,6 +737,7 @@ function normalizeOfferInput(input, { salonId, branchId = null, partial = false 
 async function validateOfferServices({ salonId, branchId, serviceIds, offerPriceInr }) {
   let services;
   if (postgresMode) {
+    const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
     if (!uuid.test(salonId) || serviceIds.some((serviceId) => !uuid.test(serviceId))
       || (branchId && !uuid.test(branchId))) {
       assert(false, "Invalid salon, branch or service identifier", 400);
@@ -772,6 +773,19 @@ function offerIsCurrentlyValid(offer, today = new Date().toISOString().slice(0, 
     && (!offer.validUntil || offer.validUntil >= today);
 }
 
+// PostgreSQL DATE values are local calendar dates, not UTC timestamps.
+function offerRow(row) {
+  const offer = apiRow(row);
+  for (const field of ["validFrom", "validUntil"]) {
+    const date = offer[field];
+    if (date instanceof Date) {
+      offer[field] = [date.getFullYear(), date.getMonth() + 1, date.getDate()]
+        .map(value => String(value).padStart(2, "0")).join("-");
+    }
+  }
+  return offer;
+}
+
 app.get("/api/offers", get(async (req, res) => {
   const today = new Date().toISOString().slice(0, 10);
   if (postgresMode) {
@@ -789,7 +803,7 @@ app.get("/api/offers", get(async (req, res) => {
              SELECT 1 FROM unnest(offers.service_ids) required(id)
              WHERE NOT EXISTS (SELECT 1 FROM services service
                WHERE service.id=required.id AND service.salon_id=offers.salon_id
-                 AND service.active=true AND service.branch_id IS NOT DISTINCT FROM offers.branch_id))
+                 AND service.active=true AND service.branch_id IS NOT DISTINCT FROM offers.branch_id)))
            OR $2::boolean=true AND EXISTS (
              SELECT 1 FROM salon_members members WHERE members.salon_id=offers.salon_id
                AND members.user_id=$3 AND (members.branch_id IS NULL
@@ -797,7 +811,7 @@ app.get("/api/offers", get(async (req, res) => {
        ORDER BY offers.category,offers.name`,
       [today, ["owner", "staff"].includes(req.auth?.role), req.auth?.id || null],
     );
-    return res.json(apiRows(result.rows));
+    return res.json(result.rows.map(offerRow));
   }
   const data = await readData();
   const memberships = (data.salonMembers || []).filter((item) =>
@@ -841,7 +855,7 @@ app.post("/api/offers", get(async (req, res) => {
        VALUES(gen_random_uuid(),$1,$2,'offer_created','offer',$3,$4)`,
       [offer.salonId, req.auth.id, result.rows[0].id, { category: offer.category, serviceCount: offer.serviceIds.length }],
     );
-    return res.status(201).json(apiRow(result.rows[0]));
+    return res.status(201).json(offerRow(result.rows[0]));
   }
   const created = await mutate(async () => {
     const data = await readData();
@@ -862,7 +876,7 @@ app.patch("/api/offers/:id", get(async (req, res) => {
   if (postgresMode) {
     const existing = await pgRepositories.pool.query("SELECT * FROM offers WHERE id=$1", [req.params.id]);
     assert(existing.rowCount, "Offer not found", 404);
-    const current = apiRow(existing.rows[0]);
+    const current = offerRow(existing.rows[0]);
     const offer = normalizeOfferInput({ ...current, ...req.body }, current);
     await authorizeSalon(req, current.salonId, ["owner"], current.branchId);
     assert(offer.salonId === current.salonId && offer.branchId === current.branchId,
@@ -880,7 +894,7 @@ app.patch("/api/offers/:id", get(async (req, res) => {
        VALUES(gen_random_uuid(),$1,$2,'offer_updated','offer',$3,$4)`,
       [current.salonId, req.auth.id, req.params.id, { active: offer.active }],
     );
-    return res.json(apiRow(result.rows[0]));
+    return res.json(offerRow(result.rows[0]));
   }
   const updated = await mutate(async () => {
     const data = await readData();

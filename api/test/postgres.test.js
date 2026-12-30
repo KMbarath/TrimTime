@@ -152,6 +152,33 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     await pool.query("UPDATE services SET active=true WHERE id=$1",[serviceId]);
     await pool.query("DELETE FROM salons WHERE id=$1",[hidden]);
     const customerToken=await devLogin("+19990000012","customer");
+    await routeTest.test("PostgreSQL combo offers enforce branch, role and visibility rules", async () => {
+      const extra = crypto.randomUUID();
+      await pool.query("INSERT INTO services(id,salon_id,branch_id,name,duration_minutes,price_inr) VALUES($1,$2,$3,'Trim',15,150)", [extra,salonId,branchId]);
+      const call = async (method, token, expected, body, id = "") => {
+        const response = await fetch(base + "/api/offers" + id, {
+          method, headers: { "content-type": "application/json", ...(token && {authorization: "Bearer " + token}) },
+          body: JSON.stringify(body),
+        });
+        const result = await response.json();
+        assert.equal(response.status, expected, JSON.stringify(result));
+        return result;
+      };
+      const combo = {salonId, branchId, name:"Cut and trim", category:"Hair", serviceIds:[serviceId,extra], offerPriceInr:350, validFrom:"2020-01-01"};
+      await call("POST", customerToken, 403, combo);
+      await call("POST", ownerToken, 400, {...combo,serviceIds:[serviceId,otherBranchServiceId]});
+      const offer = await call("POST", ownerToken, 201, combo);
+      assert.equal(offer.validFrom, combo.validFrom);
+      const visible = async token => (await call("GET", token, 200)).some(row => row.id === offer.id);
+      assert.ok(await visible());
+      assert.ok(await visible(customerToken));
+      await call("PATCH", customerToken, 403, {active:false}, "/" + offer.id);
+      await call("PATCH", ownerToken, 200, {active:false}, "/" + offer.id);
+      assert.ok(!await visible(customerToken));
+      assert.ok(await visible(ownerToken));
+      await pool.query("DELETE FROM offers WHERE id=$1", [offer.id]);
+      await pool.query("DELETE FROM services WHERE id=$1", [extra]);
+    });
     const applicantToken=await devLogin("+19990000812","customer");
     const applicationAdminToken=await devLogin("+19990000813","super_admin");
     const submitApplication=(ownerTermsAccepted)=>fetch(`${base}/api/onboarding/applications`,{
