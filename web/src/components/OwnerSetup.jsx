@@ -34,7 +34,7 @@ export function NewBarber({branches,current,services,save,back,busy,feedback}){
     <div className="skills" key={branch}>{services.filter(x=>!x.branchId||x.branchId===branch).map(x=><label key={x.id}><input type="checkbox" name="skill" value={x.id}/>{x.name}</label>)}</div>
     <small>No selection allows all services. Login requires separate account linking.</small>
     <label className="line"><strong>Use salon business hours</strong><input type="checkbox" checked={!custom} onChange={()=>toggle(!custom)}/></label>
-    {custom&&[1,2,3,4,5,6,0].map(i=><div className="line" key={i}><input type="checkbox" aria-label={days[i]} defaultChecked={i!==0} name={days[i]}/>{days[i]}{["start","end"].map((k,j)=><input key={k} type="time" aria-label={days[i]+k} name={days[i]+k} defaultValue={j?"21:00":"09:00"}/>)}</div>)}
+    {custom&&[1,2,3,4,5,6,0].map(i=><div className="line" key={i}><input type="checkbox" aria-label={days[i]} defaultChecked={i!==0} name={days[i]}/>{days[i]}{["start","end"].map((k,j)=><input key={k} lang="en-US" type="time" aria-label={days[i]+k} name={days[i]+k} defaultValue={j?"21:00":"09:00"}/>)}</div>)}
     {feedback}<button className="save" disabled={busy||reading||!branch}>Add barber</button>
   </form></Setup>
 }

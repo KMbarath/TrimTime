@@ -19,6 +19,7 @@ import "./components/explore.css";
 const emptyData = {
   salons: [],
   services: [],
+  offers: [],
   barbers: [],
   visits: [],
   appointments: [],
@@ -114,6 +115,7 @@ const ownerPageIds = new Set([
   "owner-alerts", "owner-branches", "owner-help",
   "owner-photos",
   "owner-salons",
+  "owner-offers",
   "owner-reports",
   "owner-schedules",
   "owner-customers",
@@ -254,7 +256,7 @@ function App() {
         refreshAgain.current = false;
         try {
           if (workspaceMode === "owner" && ["customer", "owner"].includes(user.role)) {
-            const [salons, services, barbers, visits, appointments, payments, reviews, notifications, subscriptions, serviceCategories] = await Promise.all([
+            const [salons, services, barbers, visits, appointments, payments, reviews, notifications, subscriptions, serviceCategories, offers] = await Promise.all([
               request("/api/me/salons"),
               request("/api/services"),
               request("/api/barbers"),
@@ -265,11 +267,12 @@ function App() {
               request("/api/notifications"),
               request("/api/subscriptions"),
               request("/api/service-categories"),
+              request("/api/offers"),
             ]);
             if (scope !== workspaceScope.current) return;
-            setData({ ...emptyData, salons, ownerSalons: salons, services, barbers, visits, appointments, payments, reviews, notifications, subscriptions, serviceCategories });
+            setData({ ...emptyData, salons, ownerSalons: salons, services, barbers, visits, appointments, payments, reviews, notifications, subscriptions, serviceCategories, offers });
           } else if (["customer", "owner"].includes(user.role)) {
-            const [salons, services, barbers, visits, appointments, reviews, payments, notifications, savedSalons, complaints, ownerSalons] = await Promise.all([
+            const [salons, services, barbers, visits, appointments, reviews, payments, notifications, savedSalons, complaints, ownerSalons, offers] = await Promise.all([
               request("/api/salons"),
               request("/api/services"),
               request("/api/barbers"),
@@ -281,11 +284,12 @@ function App() {
               request("/api/me/saved-salons"),
               request("/api/complaints"),
               request("/api/me/salons"),
+              request("/api/offers"),
             ]);
             if (scope !== workspaceScope.current) return;
-            setData({ salons, services, barbers, visits, appointments, reviews, payments, notifications, savedSalons, complaints, ownerSalons });
+            setData({ ...emptyData, salons, services, barbers, visits, appointments, reviews, payments, notifications, savedSalons, complaints, ownerSalons, offers });
           } else if (user.role === "owner" || user.role === "staff") {
-            const [salons, services, barbers, visits, appointments, payments, reviews, subscriptions, serviceCategories] = await Promise.all([
+            const [salons, services, barbers, visits, appointments, payments, reviews, subscriptions, serviceCategories, offers] = await Promise.all([
               request("/api/me/salons"),
               request("/api/services"),
               request("/api/barbers"),
@@ -295,9 +299,10 @@ function App() {
               request("/api/reviews"),
               request("/api/subscriptions"),
               request("/api/service-categories"),
+              request("/api/offers"),
             ]);
             if (scope !== workspaceScope.current) return;
-            setData({ ...emptyData, salons, services, barbers, visits, appointments, payments, reviews, subscriptions, serviceCategories });
+            setData({ ...emptyData, salons, services, barbers, visits, appointments, payments, reviews, subscriptions, serviceCategories, offers });
           } else if (user.role === "barber") {
             const [salons, services, barbers, visits, appointments, payments, barber, serviceCategories] = await Promise.all([
               request("/api/me/salons"),

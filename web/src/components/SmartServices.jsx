@@ -1,6 +1,7 @@
 import {ServiceEditor} from "./ServiceEditor.jsx";
 import React, {useRef,useState} from "react";
 import {request} from "../api.js";
+import {formatCurrency} from "./ui.jsx";
 
 // Illustrative INR and minutes. Unisex includes both collections.
 const templates = [
@@ -35,6 +36,14 @@ export default function SmartServices({salon,branchId,catalog,categories,back,re
   const lock=useRef(false);
   const [expanded,expand]=useState(false);
   const [editing,setEditing]=useState(false);
+  const [creatingOffer,setCreatingOffer]=useState(false);
+  const [offerName,setOfferName]=useState("");
+  const [offerCategory,setOfferCategory]=useState("Combo deals");
+  const [offerPrice,setOfferPrice]=useState("");
+  const [offerValidFrom,setOfferValidFrom]=useState("");
+  const [offerValidUntil,setOfferValidUntil]=useState("");
+  const [offerServiceIds,setOfferServiceIds]=useState([]);
+  const [offerError,setOfferError]=useState("");
   const known=new Set([...catalog.map(s=>key(s.name)),...saved]);
   const visible=rows.filter(r=>((mode==="unisex"||!r.audience||r.audience===mode)
     &&key(r.name+" "+r.group).includes(key(search))));
@@ -46,6 +55,80 @@ export default function SmartServices({salon,branchId,catalog,categories,back,re
   function custom(){setEditing(true);window.scrollTo(0,0)}
   if(editing)return <ServiceEditor categories={categories} salonId={salon.id} branchId={branchId} catalog={catalog}
     back={()=>setEditing(false)} saved={result=>onCustomSaved(result,rows.map(r=>key(r.name)===key(result.name)?{...r,selected:false}:r))}/>;
+  const offerServices=catalog.filter(service=>service.active!==false);
+  const selectedOfferServices=offerServices.filter(service=>offerServiceIds.includes(service.id));
+  const offerRegularPrice=selectedOfferServices.reduce((total,service)=>
+    total+Number(service.priceInr??service.price??0),0);
+  async function submitOffer(event){
+    event.preventDefault();
+    setOfferError("");
+    if(offerServiceIds.length<2)return setOfferError("Choose at least two services.");
+    if(!offerName.trim())return setOfferError("Enter an offer name.");
+    const price=Number(offerPrice);
+    if(!Number.isFinite(price)||price<=0||price>=offerRegularPrice)
+      return setOfferError("Combo price must be lower than the regular service total.");
+    show("Saving combo offer…");
+    try{
+      await request("/api/offers",{method:"POST",body:JSON.stringify({
+        salonId:salon.id,branchId:branchId||null,name:offerName.trim(),category:offerCategory.trim()||"Combo deals",
+        serviceIds:offerServiceIds,offerPriceInr:price,validFrom:offerValidFrom||null,
+        validUntil:offerValidUntil||null,active:true
+      })});
+      await refresh();
+      setCreatingOffer(false);
+      setOfferName("");setOfferCategory("Combo deals");setOfferPrice("");
+      setOfferValidFrom("");setOfferValidUntil("");setOfferServiceIds([]);
+      setProgress("");setOfferError("");
+    }catch(error){
+      setProgress("");setOfferError(error.message);
+    }
+  }
+  if(creatingOffer)return <form className="owner-page smart-services smart-offer-creator" onSubmit={submitOffer} noValidate>
+    <header><button type="button" aria-label="Back to add services" disabled={busy} onClick={()=>{setCreatingOffer(false);setOfferError("");}}>‹</button><h1>Create combo offer</h1></header>
+    <p>Choose existing services and set a discounted price for the bundle.</p>
+    <fieldset disabled={busy}>
+    {offerServices.length<2&&<p className="smart-offer-requirement">
+      Add at least two active services to this salon before you can create a combo offer.
+    </p>}
+      <label className="smart-offer-field">Offer name
+        <input required maxLength={100} value={offerName} onChange={event=>setOfferName(event.target.value)} placeholder="e.g. Weekend refresh"/>
+      </label>
+      <label className="smart-offer-field">Category
+        <input required maxLength={60} value={offerCategory} onChange={event=>setOfferCategory(event.target.value)} placeholder="e.g. Hair & beard"/>
+      </label>
+      <section className="smart-offer-services">
+        <div className="smart-tools"><h2>Choose services</h2><small>{offerServiceIds.length} selected</small></div>
+        {offerServices.map(service=>{
+          const checked=offerServiceIds.includes(service.id);
+          return <label className="smart-offer-service" key={service.id}>
+            <input type="checkbox" checked={checked} onChange={()=>setOfferServiceIds(current=>
+              checked?current.filter(id=>id!==service.id):[...current,service.id])}/>
+            <span>{service.name}<small>{service.durationMinutes??service.duration??"—"} min</small></span>
+            <strong>{formatCurrency(service.priceInr??service.price)}</strong>
+          </label>;
+        })}
+        {!offerServices.length&&<p>No active services found. Add services first, then create the combo.</p>}
+      </section>
+      <p className="smart-offer-total">Regular total <strong>{offerServiceIds.length?formatCurrency(offerRegularPrice):"Select services"}</strong></p>
+      <label className="smart-offer-field">Combo price (₹)
+        <input type="number" min="0.01" max={offerRegularPrice>0?(offerRegularPrice-.01).toFixed(2):undefined}
+          step="0.01" inputMode="decimal" required value={offerPrice} onChange={event=>setOfferPrice(event.target.value)}/>
+      </label>
+      <div className="smart-offer-dates">
+        <label className="smart-offer-field">Starts (optional)
+          <input type="date" value={offerValidFrom} onChange={event=>setOfferValidFrom(event.target.value)}/>
+        </label>
+        <label className="smart-offer-field">Ends (optional)
+          <input type="date" min={offerValidFrom||undefined} value={offerValidUntil} onChange={event=>setOfferValidUntil(event.target.value)}/>
+        </label>
+      </div>
+    </fieldset>
+    <footer><small>{offerError&&<span role="alert">{offerError}</span>}</small>
+      <button type="submit" disabled={busy||offerServices.length<2||offerServiceIds.length<2||!offerName.trim()}>
+        {busy?"Saving…":"Create combo offer"}
+      </button>
+    </footer>
+  </form>;
   async function submit(e){
     e.preventDefault();
     if(lock.current||!selected.length)return;
@@ -101,6 +184,10 @@ export default function SmartServices({salon,branchId,catalog,categories,back,re
         </select></label>
         <button type="button" onClick={custom}>+ Custom service</button>
       </div>
+      <button type="button" className="smart-custom smart-create-offer" disabled={busy}
+        onClick={()=>{setOfferError("");setCreatingOffer(true);window.scrollTo(0,0);}}>
+        <span aria-hidden="true">%</span><strong>Create combo offer<small>Bundle services at a discounted price.</small></strong><span>›</span>
+      </button>
       <div className="smart-find"><input type="search" value={search} onChange={e=>filter(e.target.value)} placeholder="Search services" aria-label="Search services" onKeyDown={e=>{if(e.key==="Enter")e.preventDefault()}}/>
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg></div>
       {selected.some(r=>!visible.includes(r))&&<button className="op-link" type="button" onClick={()=>{filter("");setMode("unisex");expand(true)}}>Show all selected services</button>}

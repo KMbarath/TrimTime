@@ -52,6 +52,7 @@
   &:not(.is-map-view) .customer-service-chips { display:flex; gap:7px; overflow-x:auto; scrollbar-width:none; margin:0; padding:0; }
   .customer-service-chips button,.customer-map-toggle { flex:none; min-height:36px; height:36px; width:auto; padding:0 13px; border-radius:24px; background:var(--paper); border:1px solid var(--line); color:var(--ink); font-size:13px; font-weight:550; white-space:nowrap; }
   .customer-service-chips button:first-child { flex:0 0 55px; }
+  .customer-service-chips .combo-offer-filter { flex:0 0 auto; }
   .customer-service-chips button svg { display:none; }
   .customer-service-chips button.active { background:var(--sandal); color:var(--ink); font-weight:750; border-color:var(--sandal); }
   .customer-results-heading { margin:0; }

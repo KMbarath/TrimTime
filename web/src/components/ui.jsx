@@ -158,7 +158,8 @@ export function formatDate(value, options = {}) {
   return new Intl.DateTimeFormat("en-IN", {
     dateStyle: "medium",
     timeStyle: "short",
-    ...options
+    ...options,
+    hour12: true
   }).format(date);
 }
 

@@ -101,6 +101,15 @@ function dateOffset(date, offset) {
   return `${value.getUTCFullYear()}-${String(value.getUTCMonth() + 1).padStart(2, "0")}-${String(value.getUTCDate()).padStart(2, "0")}`;
 }
 
+function formatScheduleTime(value) {
+  const match = String(value || "").match(/^(\d{1,2}):(\d{2})/);
+  if (!match) return value || "—";
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour > 23 || minute > 59) return value;
+  return `${hour % 12 || 12}:${String(minute).padStart(2, "0")} ${hour < 12 ? "AM" : "PM"}`;
+}
+
 function formatAppointmentSummary(value, timeZone = "Asia/Kolkata") {
   if (!value) return "Date unavailable";
   const date = new Date(value);
@@ -108,7 +117,7 @@ function formatAppointmentSummary(value, timeZone = "Asia/Kolkata") {
   const dateLabel = dateAtTimezone(timeZone, date) === dateAtTimezone(timeZone)
     ? "Today"
     : new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", timeZone }).format(date);
-  const timeLabel = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit", timeZone }).format(date);
+  const timeLabel = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit", hour12: true, timeZone }).format(date);
   return `${dateLabel} · ${timeLabel}`;
 }
 
@@ -229,7 +238,7 @@ function CustomerVisitTracker({
   const arrivalClassification = readField(visit, "arrivalClassification", "arrival_classification");
   const timeLabel = (value) => {
     if (!value || Number.isNaN(new Date(value).getTime())) return "Unavailable";
-    return new Intl.DateTimeFormat("en-US", { timeZone, hour: "numeric", minute: "2-digit" }).format(new Date(value));
+    return new Intl.DateTimeFormat("en-US", { timeZone, hour: "numeric", minute: "2-digit", hour12: true }).format(new Date(value));
   };
   const steps = [
     { title: "Queue joined", detail: visit.createdAt ? formatDate(visit.createdAt, { timeZone }) : "Time unavailable", complete: true, current: ["requested", "waiting"].includes(status) },
@@ -592,6 +601,9 @@ function CustomerWorkspace({
   const [branchId, setBranchId] = useState(null);
   const [serviceId, setServiceId] = useState("");
   const [selectedServiceIds, setSelectedServiceIds] = useState([]);
+  const [selectedOfferId, setSelectedOfferId] = useState("");
+  const [offerCategory, setOfferCategory] = useState("");
+  const [showComboOffers, setShowComboOffers] = useState(false);
   const selectedServiceKey = selectedServiceIds.join(",");
   const [barberId, setBarberId] = useState("");
   const [customerName, setCustomerName] = useState(user.displayName || user.name || "");
@@ -611,6 +623,7 @@ function CustomerWorkspace({
   const [showAllSlots, setShowAllSlots] = useState(false);
   const [servicePickerOpen, setServicePickerOpen] = useState(false);
   const [bookingStep, setBookingStep] = useState("services");
+  const customDateInputRef = useRef(null);
   const [reschedulingAppointmentId, setReschedulingAppointmentId] = useState("");
   const [mode, setMode] = useState("appointment");
   const [bookingChannel, setBookingChannel] = useState("walk_in");
@@ -662,7 +675,11 @@ function CustomerWorkspace({
   const savedSalons = data.savedSalons || [];
   const savedSalonIds = new Set(savedSalons.map((salon) => salon.id));
   const reviewedVisitIds = new Set(data.reviews.map((review) => review.visitId || review.visit_id).filter(Boolean));
-  const selectedSalon = salons.find((salon) => salon.id === salonId);
+  const selectedDiscoveryLocation = discovery.find((location) =>
+    location.salonId === salonId && (!branchId || location.branchId === branchId))
+    || discovery.find((location) => location.salonId === salonId);
+  const selectedSalon = salons.find((salon) => salon.id === salonId)
+    || (selectedDiscoveryLocation ? { ...selectedDiscoveryLocation, id: selectedDiscoveryLocation.salonId } : null);
   const selectedBranch = (data.branches || []).find((branch) =>
     branch.id === (branchId || selectedSalon?.branchId));
   const selectedSalonLocation = selectedBranch?.locality || selectedBranch?.city
@@ -670,9 +687,17 @@ function CustomerWorkspace({
   useEffect(() => {
     if (page !== "book") setSuccess("");
   }, [page]);
-  const salonServices = data.services.filter((service) =>
+  const listedSalonServices = data.services.filter((service) =>
     service.salonId === salonId && service.active !== false
     && (!branchId || !service.branchId || service.branchId === branchId));
+  const discoveredSalonServices = (selectedDiscoveryLocation?.services || []).map((service) => ({
+    ...service,
+    salonId,
+    branchId: selectedDiscoveryLocation.branchId || null,
+    active: true
+  }));
+  const salonServices = [...new Map([...listedSalonServices, ...discoveredSalonServices]
+    .map((service) => [service.id, service])).values()];
   const salonBarbers = data.barbers.filter((barber) =>
     barber.salonId === salonId && barber.active !== false
     && (!branchId || !barber.branchId || barber.branchId === branchId));
@@ -828,12 +853,13 @@ function CustomerWorkspace({
     chooseMapLocation(point);
   }
 
-  function chooseSalon(id, selectedBranchId = null, serviceIds = [], preferredBarberId = "") {
+  function chooseSalon(id, selectedBranchId = null, serviceIds = [], preferredBarberId = "", offerId = "") {
     setDetailLocationId(null);
     setSalonId(id);
     setBranchId(selectedBranchId);
     setServiceId("");
     setSelectedServiceIds(serviceIds);
+    setSelectedOfferId(offerId);
     setServicePickerOpen(serviceIds.length > 0);
     setBarberId(preferredBarberId);
     setStartAt("");
@@ -842,7 +868,8 @@ function CustomerWorkspace({
     setBookingStep("services");
     setReschedulingAppointmentId("");
     setBookingChannel("walk_in");
-    const salon = salons.find((item) => item.id === id);
+    const salon = salons.find((item) => item.id === id)
+      || discovery.find((location) => location.salonId === id && (!selectedBranchId || location.branchId === selectedBranchId));
     setAvailabilityDate(dateAtTimezone(salon?.timezone || "Asia/Kolkata"));
     setPage("book");
   }
@@ -904,6 +931,7 @@ function CustomerWorkspace({
     setBranchId(record.branchId || null);
     setServiceId(serviceIds[0] || "");
     setSelectedServiceIds(serviceIds);
+    setSelectedOfferId("");
     setBarberId("");
     setMode("appointment");
     setBookingChannel("walk_in");
@@ -924,6 +952,7 @@ function CustomerWorkspace({
     setBranchId(appointment.branchId || null);
     setServiceId(serviceIds[0] || "");
     setSelectedServiceIds(serviceIds);
+    setSelectedOfferId(appointment.offerId || "");
     setBarberId("");
     setStartAt("");
     setShowAllSlots(false);
@@ -1118,6 +1147,7 @@ function CustomerWorkspace({
               salonId,
               branchId,
               serviceIds: selectedServiceIds,
+              offerId: selectedOfferId || null,
               barberId: barberId || null,
               startAt,
             }),
@@ -1146,6 +1176,7 @@ function CustomerWorkspace({
             branchId,
             serviceId,
             serviceIds: selectedServiceIds,
+            ...(selectedOfferId ? { offerId: selectedOfferId } : {}),
             barberId: barberId || null,
             startAt
           })
@@ -1264,6 +1295,12 @@ function CustomerWorkspace({
 
   if (page === "explore") {
     const savedIds = savedSalonIds;
+    const todayForOffers = new Date().toISOString().slice(0, 10);
+    const currentOffers = (data.offers || []).filter((offer) =>
+      offer.active !== false && (!offer.validFrom || offer.validFrom <= todayForOffers)
+      && (!offer.validUntil || offer.validUntil >= todayForOffers));
+    const offerCategories = [...new Set(currentOffers.map((offer) => offer.category).filter(Boolean))].sort();
+    const visibleOffers = currentOffers.filter((offer) => !offerCategory || offer.category === offerCategory);
     const availableCategories = [...new Set(discoveryServices.map((service) => service.categoryName).filter(Boolean))];
     const featuredCategories = ["Haircut", "Beard", "Unisex"];
     const categoryNames = [
@@ -1387,10 +1424,11 @@ function CustomerWorkspace({
         </div>
         <div className="explore-filters">
         <div className="customer-service-chips" aria-label="Filter by service category">
-            <button type="button" className={!filters.category && !filters.service ? "active" : ""} aria-pressed={!filters.category && !filters.service} onClick={() => {
+            <button type="button" className={!showComboOffers && !filters.category && !filters.service ? "active" : ""} aria-pressed={!showComboOffers && !filters.category && !filters.service} onClick={() => {
               const next = { ...filters, category: "", service: "" };
               setFilters(next);
               setDraftFilters(next);
+              setShowComboOffers(false);
             }}>
               <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
                 <circle cx="12" cy="12" r="9" /><path d="m14.8 9.2-2 4.1-4.1 2 2-4.1 4.1-2Z" />
@@ -1398,12 +1436,14 @@ function CustomerWorkspace({
               <span>All</span>
             </button>
             {quickFilters.map((item) => {
-              const active = item.type === "category" ? filters.category === item.value : filters.service === item.value;
+              const active = !showComboOffers
+                && (item.type === "category" ? filters.category === item.value : filters.service === item.value);
               const label = item.label.toLowerCase();
               return <button type="button" key={`${item.type}:${item.value}`} className={active ? "active" : ""} aria-pressed={active} onClick={() => {
                 const next = { ...filters, category: item.type === "category" ? item.value : "", service: item.type === "service" ? item.value : "" };
                 setFilters(next);
                 setDraftFilters(next);
+                setShowComboOffers(false);
               }}>
                 <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
                   {label.includes("hair") || label.includes("cut")
@@ -1417,6 +1457,16 @@ function CustomerWorkspace({
                 <span>{item.label}</span>
               </button>;
             })}
+            {currentOffers.length > 0 && <button type="button"
+              className={`combo-offer-filter${showComboOffers ? " active" : ""}`}
+              aria-pressed={showComboOffers}
+              onClick={() => {
+                setOfferCategory("");
+                setShowComboOffers(true);
+                if (viewMode === "map") changeDiscoveryView("list");
+              }}>
+              <span>Combo offers</span>
+            </button>}
         </div>
         {viewMode !== "map" && (
           <div className="customer-results-heading">
@@ -1431,6 +1481,51 @@ function CustomerWorkspace({
         )}
         </div>
         <Feedback error={error || discoveryError} success={success} />
+        {viewMode === "list" && showComboOffers && (
+          <section className="combo-offers" aria-labelledby="combo-offers-title">
+            <div className="combo-offers-heading">
+              <div><h2 id="combo-offers-title">Combo offers</h2><p>More services together, for less</p></div>
+            </div>
+            {offerCategories.length > 1 && <div className="combo-offer-categories" role="group" aria-label="Filter combo offers by category">
+              <button type="button" className={!offerCategory ? "active" : ""} aria-pressed={!offerCategory}
+                onClick={() => setOfferCategory("")}>All</button>
+              {offerCategories.map((category) => <button type="button" key={category}
+                className={offerCategory === category ? "active" : ""} aria-pressed={offerCategory === category}
+                onClick={() => setOfferCategory(category)}>{category}</button>)}
+            </div>}
+            <div className={`combo-offer-list${visibleOffers.length === 1 ? " is-single" : ""}`}>
+              {visibleOffers.map((offer) => {
+                const includedServices = offer.serviceIds.map((id) =>
+                  data.services.find((service) => service.id === id && service.salonId === offer.salonId)).filter(Boolean);
+                const regularPrice = includedServices.length === offer.serviceIds.length
+                  ? includedServices.reduce((sum, service) => sum + Number(service.priceInr ?? service.price ?? 0), 0)
+                  : null;
+                const saved = regularPrice === null ? null : Math.max(0, regularPrice - Number(offer.offerPriceInr));
+                const salon = salons.find((item) => item.id === offer.salonId);
+                return <article className="combo-offer-card" key={offer.id}>
+                  <div className="combo-offer-card-top">
+                    <span className="combo-offer-category">{offer.category}</span>
+                    {saved > 0 && <span className="combo-offer-savings">Save {formatCurrency(saved)}</span>}
+                  </div>
+                  <h3>{offer.name}</h3>
+                  <p className="combo-offer-salon">{offer.salonName || salon?.name || "Salon"}</p>
+                  <p className="combo-offer-services">{includedServices.map((service) => service.name).join(" + ")}</p>
+                  <div className="combo-offer-card-footer">
+                    <div className="combo-offer-price">
+                      <strong>{formatCurrency(offer.offerPriceInr)}</strong>
+                      {regularPrice !== null && <del>{formatCurrency(regularPrice)}</del>}
+                    </div>
+                    <button type="button" className="combo-offer-book" disabled={!salon}
+                      onClick={() => chooseSalon(offer.salonId, offer.branchId || null, offer.serviceIds, "", offer.id)}>
+                      Book combo <span aria-hidden="true">→</span>
+                    </button>
+                  </div>
+                </article>;
+              })}
+            </div>
+            {!visibleOffers.length && <p className="inline-note">There are no active combo offers right now.</p>}
+          </section>
+        )}
         <span className="sr-only" role="status">{announcement}</span>
         {guidance && <p className="map-location-guidance" role="status">{guidance}</p>}
         {origin && viewMode !== "map" && <p className="inline-note">
@@ -1548,7 +1643,7 @@ function CustomerWorkspace({
             )}
           </section>
         )}
-        {viewMode === "list" && (discoveryLoading && discovery.length === 0 ? (
+        {viewMode === "list" && !showComboOffers && (discoveryLoading && discovery.length === 0 ? (
           <div className="customer-skeleton-list" role="status" aria-label="Loading salons">
             {[0, 1, 2].map((item) => (
               <div className="customer-skeleton-card" key={item} aria-hidden="true">
@@ -1568,8 +1663,18 @@ function CustomerWorkspace({
                   const isSaved = savedIds.has(location.salonId);
                   const imageUrl = safeImageUrl(location);
                   const area = [location.locality, location.city].filter(Boolean).join(", ") || location.address;
-                  const featuredService = location.services.find((service) =>
-                    /haircut/i.test(service.name)) || location.services[0];
+                  const featuredService = location.services.find((service) => {
+                    const serviceName = String(service.name || "").toLowerCase();
+                    const categoryName = String(service.categoryName || "").toLowerCase();
+                    return (!filters.service
+                      || serviceName.includes(filters.service.toLowerCase())
+                      || categoryName.includes(filters.service.toLowerCase()))
+                      && (!filters.category
+                        || categoryName.includes(filters.category.toLowerCase())
+                        || serviceName.includes(filters.category.toLowerCase()));
+                  }) || (filters.service || filters.category
+                    ? location.services[0]
+                    : location.services.find((service) => /haircut/i.test(service.name)) || location.services[0]);
                   return (
                     <Card className={`salon-card discovery-card ${selectedLocationId === key ? "selected-location" : ""}`} key={key} id={`location-${key}`}>
                       <div className={`customer-salon-image ${imageUrl ? "" : "without-photo"}`}>
@@ -1912,7 +2017,18 @@ function CustomerWorkspace({
         label: `${dayLabel} ${new Intl.DateTimeFormat(undefined, { day: "numeric", timeZone }).format(dateValue)}`
       };
     });
+    const customDateSelected = Boolean(availabilityDate)
+      && !dateChoices.some((choice) => choice.date === availabilityDate);
+    const customDateLabel = customDateSelected
+      ? new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone })
+        .format(new Date(`${availabilityDate}T12:00:00Z`))
+      : "More";
     const selectedServices = salonServices.filter((service) => selectedServiceIds.includes(service.id));
+    const selectedOffer = (data.offers || []).find((offer) => offer.id === selectedOfferId
+      && offer.salonId === salonId
+      && (!offer.branchId || !branchId || offer.branchId === branchId)
+      && offer.serviceIds?.length === selectedServiceIds.length
+      && offer.serviceIds.every((id) => selectedServiceIds.includes(id)));
     const totalMinutes = selectedServices.reduce((total, service) =>
       total + Math.max(0, Number(service.duration ?? service.durationMinutes) || 0), 0);
     const hasCompleteDuration = selectedServices.length > 0
@@ -1966,6 +2082,7 @@ function CustomerWorkspace({
               setBranchId(null);
               setServiceId("");
               setSelectedServiceIds([]);
+              setSelectedOfferId("");
               setBarberId("");
               setStartAt("");
               setBookingStep("services");
@@ -1993,6 +2110,7 @@ function CustomerWorkspace({
                             ? selectedServiceIds.filter((id) => id !== service.id)
                             : [...selectedServiceIds, service.id];
                           setSelectedServiceIds(next);
+                          setSelectedOfferId("");
                           setServicePickerOpen(true);
                           setServiceId(next[0] || "");
                           setStartAt("");
@@ -2030,16 +2148,28 @@ function CustomerWorkspace({
                         onClick={() => { setAvailabilityDate(choice.date); setStartAt(""); }}
                       >{choice.label}</button>
                     ))}
-                    <label className={`booking-date-more${!dateChoices.some((choice) => choice.date === availabilityDate) && availabilityDate ? " selected" : ""}`}>
-                      More
+                    <div className={`booking-date-more${customDateSelected ? " selected" : ""}`}>
+                      <button
+                        type="button"
+                        aria-label={customDateSelected ? `Change date, selected ${customDateLabel}` : "Choose another date"}
+                        onClick={() => {
+                          const input = customDateInputRef.current;
+                          if (!input) return;
+                          if (typeof input.showPicker === "function") input.showPicker();
+                          else input.click();
+                        }}
+                      >
+                        {customDateLabel}
+                      </button>
                       <input
+                        ref={customDateInputRef}
                         aria-label="Choose another date"
                         type="date"
                         min={today}
                         value={availabilityDate}
                         onChange={(event) => { setAvailabilityDate(event.target.value); setStartAt(""); }}
                       />
-                    </label>
+                    </div>
                   </div>
                 </section>
                 <section className="booking-section" aria-labelledby="booking-times-heading">
@@ -2059,7 +2189,7 @@ function CustomerWorkspace({
                         <div className="booking-time-options" role="group" aria-label="Available appointment times">
                           {slotsToShow.map((slot) => {
                             const selected = startAt === slot.startAt;
-                            const time = new Intl.DateTimeFormat(undefined, { timeZone, hour: "numeric", minute: "2-digit" }).format(new Date(slot.startAt));
+                            const time = new Intl.DateTimeFormat("en-US", { timeZone, hour: "numeric", minute: "2-digit", hour12: true }).format(new Date(slot.startAt));
                             return (
                               <button
                                 type="button"
@@ -2119,7 +2249,7 @@ function CustomerWorkspace({
                 )}
                 {paymentConfigError && <p className="inline-note">{paymentConfigError}</p>}
                 {paymentOption === "online" && <p className="inline-note">
-                  The server calculates the payable amount from the salon’s current service prices before checkout.
+                  The server verifies the selected services and combo price before checkout.
                 </p>}
                 {pendingPaymentOrder && (
                   <div className="pending-payment-actions">
@@ -2168,7 +2298,11 @@ function CustomerWorkspace({
                 </strong>
               </div>
               <div><span>Duration</span><strong>{hasCompleteDuration ? `${totalMinutes} minutes` : "Duration unavailable"}</strong></div>
-              <div><span>Service total</span><strong>{hasCompletePrice ? formatCurrency(totalPrice) : "Price unavailable"}</strong></div>
+              <div><span>{selectedOffer ? selectedOffer.name : "Service total"}</span><strong>
+                {selectedOffer
+                  ? <>{formatCurrency(selectedOffer.offerPriceInr)} <del>{formatCurrency(totalPrice)}</del></>
+                  : hasCompletePrice ? formatCurrency(totalPrice) : "Price unavailable"}
+              </strong></div>
             </section>}
             {mode === "appointment" && bookingStep === "details" && (
               <p className="booking-policy-note">Arrival window, grace period, and changes are set by the salon. Appointment availability is rechecked when you book.</p>
@@ -2322,6 +2456,9 @@ function CustomerWorkspace({
                 </div>
                 <p>{formatDate(readField(appointmentDetails, "startAt", "startsAt"), { timeZone: appointmentDetailsTimeZone })}</p>
                 <p><ServiceName serviceIds={appointmentDetails.serviceIds} serviceId={appointmentDetails.serviceId} services={data.services} /></p>
+                {appointmentDetails.offerSnapshot && <p className="booking-offer-detail">
+                  {appointmentDetails.offerSnapshot.name} · Combo price {formatCurrency(appointmentDetails.offerPriceInr ?? appointmentDetails.offerSnapshot.offerPriceInr)}
+                </p>}
                 <div className="booking-sheet-actions">
                   <button type="button" className="button button-secondary" disabled={busy} onClick={() => {
                     window.history.back();
@@ -3200,6 +3337,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
   const [catalogSearch, setCatalogSearch] = useState("");
   const [inactiveTab, setInactiveTab] = useState(null);
   const [serviceDraft,setServiceDraft]=useState(null);
+  const [offerDraft,setOfferDraft]=useState(null);
   const [ownerServiceSheetOpen, setOwnerServiceSheetOpen] = useState(false);
   const [editingServiceId, setEditingServiceId] = useState("");
   const [ownerCategorySheetOpen, setOwnerCategorySheetOpen] = useState(false);
@@ -4546,9 +4684,158 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
       hasOwnerAccess onSwitchWorkspace={onSwitchWorkspace} />;
   }
 
+  if (page === "owner-offers") {
+    const offers = (data.offers || []).filter((offer) =>
+      offer.salonId === salonId && branchResource(offer));
+    const offerServiceChoices = (data.services || []).filter((service) =>
+      service.salonId === salonId && branchResource(service)
+      && (service.active !== false || offerDraft?.serviceIds?.includes(service.id)));
+    const selectedOfferServices = offerServiceChoices.filter((service) =>
+      offerDraft?.serviceIds?.includes(service.id));
+    const regularPrice = selectedOfferServices.reduce((sum, service) =>
+      sum + Number(service.priceInr ?? service.price ?? 0), 0);
+    async function saveOffer(event) {
+      event.preventDefault();
+      const form = new FormData(event.currentTarget);
+      const payload = {
+        salonId,
+        branchId: activeBranch || null,
+        name: String(form.get("name") || "").trim(),
+        category: String(form.get("category") || "").trim(),
+        serviceIds: offerDraft?.serviceIds || [],
+        offerPriceInr: Number(form.get("offerPriceInr")),
+        validFrom: String(form.get("validFrom") || "") || null,
+        validUntil: String(form.get("validUntil") || "") || null,
+        active: offerDraft?.active ?? true,
+      };
+      setBusy(true);
+      setError("");
+      setSuccess("");
+      try {
+        await request(offerDraft?.id ? `/api/offers/${offerDraft.id}` : "/api/offers", {
+          method: offerDraft?.id ? "PATCH" : "POST",
+          body: JSON.stringify(payload),
+        });
+        setOfferDraft(null);
+        setSuccess(offerDraft?.id ? "Combo offer updated." : "Combo offer created.");
+        await refresh();
+      } catch (requestError) {
+        setError(requestError.message);
+      } finally {
+        setBusy(false);
+      }
+    }
+    async function updateOffer(offer, updates) {
+      setBusy(true);
+      setError("");
+      setSuccess("");
+      try {
+        await request(`/api/offers/${offer.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ ...offer, ...updates }),
+        });
+        setSuccess(updates.active === false ? "Offer paused." : "Offer activated.");
+        await refresh();
+      } catch (requestError) {
+        setError(requestError.message);
+      } finally {
+        setBusy(false);
+      }
+    }
+    return <section className="owner-page tail-page owner-offers-page">
+      <OwnerHeading title="Combo offers" subtitle={salon?.name} back={() => setPage("owner-more")} />
+      <Feedback error={error} success={success} />
+      <p className="owner-offers-intro">Bundle two or more services at a lower price. Customers can find active offers in Explore and book the full combo.</p>
+      <div className="owner-offers-list">
+        {offers.map((offer) => {
+          const names = offer.serviceIds.map((id) => data.services.find((item) => item.id === id)?.name).filter(Boolean);
+          const total = offer.serviceIds.reduce((sum, id) => {
+            const service = data.services.find((item) => item.id === id);
+            return sum + Number(service?.priceInr ?? service?.price ?? 0);
+          }, 0);
+          return <article className="owner-offer-card" key={offer.id}>
+            <div className="owner-offer-card-heading">
+              <span><strong>{offer.name}</strong><small>{offer.category} · {names.join(" + ")}</small></span>
+              <span className={offer.active ? "owner-offer-status is-active" : "owner-offer-status"}>
+                {offer.active ? "Active" : "Paused"}
+              </span>
+            </div>
+            <p><strong>{formatCurrency(offer.offerPriceInr)}</strong>
+              {total > 0 && <><del>{formatCurrency(total)}</del><small>Save {formatCurrency(Math.max(0, total - Number(offer.offerPriceInr)))}</small></>}
+            </p>
+            {(offer.validFrom || offer.validUntil) && <small className="owner-offer-validity">
+              Valid {offer.validFrom ? `from ${offer.validFrom}` : "now"}{offer.validUntil ? ` through ${offer.validUntil}` : ""}
+            </small>}
+            <div className="owner-offer-actions">
+              <button type="button" className="op-link" disabled={busy} onClick={() => setOfferDraft({
+                id: offer.id, name: offer.name, category: offer.category, serviceIds: [...offer.serviceIds],
+                offerPriceInr: offer.offerPriceInr, validFrom: offer.validFrom || "",
+                validUntil: offer.validUntil || "", active: offer.active,
+              })}>Edit</button>
+              <button type="button" className="op-link" disabled={busy}
+                onClick={() => void updateOffer(offer, { active: !offer.active })}>
+                {offer.active ? "Pause offer" : "Activate"}
+              </button>
+            </div>
+          </article>;
+        })}
+        {!offers.length && <p className="inline-note">No combo offers yet. Create one to feature a discounted service bundle.</p>}
+      </div>
+      <form className="owner-offer-form" onSubmit={(event) => void saveOffer(event)}>
+        <h2>{offerDraft?.id ? "Edit offer" : "Create an offer"}</h2>
+        <Field label="Offer name" name="name" maxLength={100} required value={offerDraft?.name || ""}
+          onChange={(event) => setOfferDraft((current) => ({ ...(current || {}), name: event.target.value, serviceIds: current?.serviceIds || [], active: current?.active ?? true }))} />
+        <Field label="Category" name="category" maxLength={60} required list="offer-category-suggestions"
+          value={offerDraft?.category || ""}
+          onChange={(event) => setOfferDraft((current) => ({ ...(current || {}), category: event.target.value, serviceIds: current?.serviceIds || [], active: current?.active ?? true }))} />
+        <datalist id="offer-category-suggestions">
+          {[...new Set(services.map((service) => categories.find((category) => category.id === service.categoryId)?.name).filter(Boolean))]
+            .map((category) => <option key={category} value={category} />)}
+          <option value="Combo deals" />
+        </datalist>
+        <fieldset className="owner-offer-service-picker">
+          <legend>Services (choose at least 2)</legend>
+          {offerServiceChoices.map((service) => {
+            const selected = offerDraft?.serviceIds?.includes(service.id) || false;
+            return <button type="button" key={service.id} className={selected ? "selected" : ""}
+              aria-pressed={selected} onClick={() => setOfferDraft((current) => {
+                const serviceIds = current?.serviceIds || [];
+                return {
+                  ...(current || {}),
+                  serviceIds: selected ? serviceIds.filter((id) => id !== service.id) : [...serviceIds, service.id],
+                  active: current?.active ?? true,
+                };
+              })}>
+              <span>{service.name}{service.active === false ? " (inactive)" : ""}</span><small>{formatCurrency(service.priceInr ?? service.price)}</small>
+            </button>;
+          })}
+          {services.length < 2 && <small>Add at least two active services to create a combo.</small>}
+        </fieldset>
+        <p className="owner-offer-regular-total">Regular total: {selectedOfferServices.length >= 2 ? formatCurrency(regularPrice) : "Choose services"}</p>
+        <Field label="Combo price (₹)" name="offerPriceInr" type="number" min="0.01"
+          max={regularPrice > 0 ? (regularPrice - 0.01).toFixed(2) : undefined}
+          step="0.01" required value={offerDraft?.offerPriceInr ?? ""}
+          onChange={(event) => setOfferDraft((current) => ({ ...(current || {}), offerPriceInr: event.target.value, serviceIds: current?.serviceIds || [], active: current?.active ?? true }))} />
+        <div className="owner-offer-date-fields">
+          <Field label="Starts (optional)" name="validFrom" type="date" value={offerDraft?.validFrom || ""}
+            onChange={(event) => setOfferDraft((current) => ({ ...(current || {}), validFrom: event.target.value, serviceIds: current?.serviceIds || [], active: current?.active ?? true }))} />
+          <Field label="Ends (optional)" name="validUntil" type="date" min={offerDraft?.validFrom || undefined} value={offerDraft?.validUntil || ""}
+            onChange={(event) => setOfferDraft((current) => ({ ...(current || {}), validUntil: event.target.value, serviceIds: current?.serviceIds || [], active: current?.active ?? true }))} />
+        </div>
+        <div className="owner-offer-actions">
+          <button type="submit" className="op-primary" disabled={busy || (offerDraft?.serviceIds?.length || 0) < 2}>
+            {busy ? "Saving…" : offerDraft?.id ? "Save changes" : "Create offer"}
+          </button>
+          {offerDraft && <button type="button" className="op-link" disabled={busy} onClick={() => setOfferDraft(null)}>Cancel edit</button>}
+        </div>
+      </form>
+    </section>;
+  }
+
   if (page === "owner-more") {
     const items=[
       ["owner-team","Services","Price and duration","✂"],["owner-schedules","Team","Staff and schedules","♙"],
+      ...(salon?.membershipRole==="owner"?[["owner-offers","Combo offers","Service bundles and discounts","%"]]:[]),
       ["owner-salons","Business settings","Hours, capacity, branches","⌂"],
       ...(salon?.membershipRole==="owner"?[["owner-photos","Salon photos","Cover and gallery","+"]]:[]),
       ["owner-qr","QR & queue display","Share branch QR","⊞"],["owner-reports","Finance","Collections and reports","▤"],
@@ -4585,7 +4872,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
               :ownerAppointmentSlots.length>0?<div className="availability-slot-list">
                 {ownerAppointmentSlots.map((slot)=>{
                   const selected=ownerAppointmentSlot?.startAt===slot.startAt&&ownerAppointmentSlot?.barberId===slot.barberId;
-                  const time=new Intl.DateTimeFormat(undefined,{timeZone:salon?.timezone||"Asia/Kolkata",hour:"numeric",minute:"2-digit"}).format(new Date(slot.startAt));
+                  const time=new Intl.DateTimeFormat("en-US",{timeZone:salon?.timezone||"Asia/Kolkata",hour:"numeric",minute:"2-digit",hour12:true}).format(new Date(slot.startAt));
                   return <button type="button" className={`availability-slot ${selected?"selected":""}`} key={`${slot.barberId}:${slot.startAt}`} aria-pressed={selected} onClick={()=>setOwnerAppointmentSlot(slot)}>
                     <span>{time}</span><small>{barbers.find((barber)=>barber.id===slot.barberId)?.name||slot.barberName||"Available barber"}</small>
                   </button>;
@@ -4791,7 +5078,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     for(const day of [1,2,3,4,5,6,0]){
       const label=["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"][day];
       const hours=branchHoursDraft.filter(period=>Number(period.weekday)===day)
-        .map(period=>period.opensAt.slice(0,5)+" – "+period.closesAt.slice(0,5)).join(", ") || "Closed";
+        .map(period=>`${formatScheduleTime(period.opensAt)} – ${formatScheduleTime(period.closesAt)}`).join(", ") || "Closed";
       if(groups.at(-1)?.hours===hours) groups.at(-1).end=label;
       else groups.push({start:label,hours});
     }
@@ -4915,7 +5202,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     const tabs={waiting:"Waiting",service:"In service",completed:"Completed"};
     const group=v=>v.status==="completed"?"completed":["serving","paused"].includes(v.status)?"service":"waiting";
     const tabVisits=operationalVisits.filter(v=>group(v)===ownerQueueTab);
-    const clock=t=>t?new Date(t).toLocaleTimeString("en-IN",{timeZone:dashboardTimezone,hour:"numeric",minute:"2-digit"}):"—";
+    const clock=t=>t?new Date(t).toLocaleTimeString("en-US",{timeZone:dashboardTimezone,hour:"numeric",minute:"2-digit",hour12:true}):"—";
     async function callNext(v){
       if(busy||queueError)return;
       setBusy(true);setError("");
@@ -5123,7 +5410,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
               const end=Date.parse(item.endsAt || item.endAt);
               const duration=end>start ? Math.round((end-start)/60000) : item.durationMinutes;
               const time=Number.isFinite(start)?new Date(start).toLocaleString("en-US",{
-                timeZone:timezone,hour:"numeric",minute:"2-digit",...(appointmentView==="today"?{}:{month:"short",day:"numeric"})
+                timeZone:timezone,hour:"numeric",minute:"2-digit",hour12:true,...(appointmentView==="today"?{}:{month:"short",day:"numeric"})
               }):"Time unavailable";
               return <button type="button" className="o11-card" key={item.id}
                 onClick={()=>{setSelectedAppointmentId(item.id);window.scrollTo(0,0)}}>
@@ -5151,7 +5438,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
           const linked = scopedVisits.find(v=>v.appointmentId===selectedAppointment.id);
           const arrived = linked?.physicalCheckedIn || ["checked_in","serving","assigned","paused","waiting"].includes(linked?.status);
           const closed = terminalStatuses.includes(selectedAppointment.status) || terminalStatuses.includes(linked?.status);
-          const total = selectedAppointment.amountInr ?? (selectedServices.length === serviceIds.length && selectedServices.length ? selectedServices.reduce((sum,item)=>sum+Number(item.priceInr ?? item.price),0) : null);
+          const total = selectedAppointment.offerPriceInr ?? selectedAppointment.amountInr ?? (selectedServices.length === serviceIds.length && selectedServices.length ? selectedServices.reduce((sum,item)=>sum+Number(item.priceInr ?? item.price),0) : null);
           const duration = (Date.parse(selectedAppointment.endsAt)-Date.parse(startAt))/60000 || selectedServices.reduce((sum,item)=>sum+Number(item.durationMinutes ?? item.duration),0);
           const timeLabel = formatAppointmentSummary(startAt,timezone);
           return (
@@ -5260,8 +5547,8 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
         <div className="page-intro compact-intro"><div><p className="eyebrow">Availability</p><h1>Time away</h1><p>Record barber leave or unexpected unavailability. The scheduler checks this before assignment.</p></div><SalonSelect salons={salons} value={salonId} onChange={(event) => setSalonId(event.target.value)} /></div>
         <Card><form className="stack-form" onSubmit={markUnavailable}>
           <SelectField label="Barber" name="barberId" required><option value="">Choose a barber</option>{barbers.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</SelectField>
-          <Field label={`Starts (${salon?.timezone || "Asia/Kolkata"})`} name="start" type="datetime-local" required />
-          <Field label={`Ends (${salon?.timezone || "Asia/Kolkata"})`} name="end" type="datetime-local" required />
+          <Field label={`Starts (${salon?.timezone || "Asia/Kolkata"})`} name="start" lang="en-US" type="datetime-local" required />
+          <Field label={`Ends (${salon?.timezone || "Asia/Kolkata"})`} name="end" lang="en-US" type="datetime-local" required />
           <Field label="Reason" name="reason" placeholder="Leave, break, or unexpected absence" />
           <button className="button" type="submit" disabled={busy || barbers.length === 0}>{busy ? "Saving…" : "Record unavailability"}</button>
         </form></Card>
@@ -5393,8 +5680,8 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
                         <SelectField label="Day" value={period.weekday} onChange={(event)=>setScheduleRows((rows)=>rows.map((row,rowIndex)=>rowIndex===index?{...row,weekday:Number(event.target.value)}:row))}>
                           {weekdayNames.map((day,weekday)=><option key={day} value={weekday}>{day}</option>)}
                         </SelectField>
-                        <Field label="Opens" type="time" value={period.startsAt} onChange={(event)=>setScheduleRows((rows)=>rows.map((row,rowIndex)=>rowIndex===index?{...row,startsAt:event.target.value}:row))} required />
-                        <Field label="Closes" type="time" value={period.endsAt} onChange={(event)=>setScheduleRows((rows)=>rows.map((row,rowIndex)=>rowIndex===index?{...row,endsAt:event.target.value}:row))} required />
+                        <Field label="Opens" lang="en-US" type="time" value={period.startsAt} onChange={(event)=>setScheduleRows((rows)=>rows.map((row,rowIndex)=>rowIndex===index?{...row,startsAt:event.target.value}:row))} required />
+                        <Field label="Closes" lang="en-US" type="time" value={period.endsAt} onChange={(event)=>setScheduleRows((rows)=>rows.map((row,rowIndex)=>rowIndex===index?{...row,endsAt:event.target.value}:row))} required />
                         <button type="button" className="button button-quiet" aria-label={`Remove ${weekdayNames[period.weekday]} schedule`} onClick={()=>setScheduleRows((rows)=>rows.filter((_row,rowIndex)=>rowIndex!==index))}>Remove</button>
                       </div>
                     ))}
@@ -5402,12 +5689,12 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
           <button className="op-secondary" onClick={()=>setScheduleRows(rows=>[...rows,{weekday:1,startsAt:"09:00",endsAt:"17:00"}])}>+ Add shift</button>
           <button className="op-primary" disabled={busy || !!scheduleError} onClick={saveBarberSchedule}>Save schedule</button></>}
         </> : <>
-          {shiftTab==="Today" && <div className="op-row"><span>Working hours<small>{scheduleRows.filter(r=>r.weekday===day).map(r=>r.startsAt.slice(0,5)+" – "+r.endsAt.slice(0,5)).join(", ")||"No shift today"}</small></span><button className="op-link" onClick={()=>setShiftTab("Week")}>Edit</button></div>}
+          {shiftTab==="Today" && <div className="op-row"><span>Working hours<small>{scheduleRows.filter(r=>r.weekday===day).map(r=>`${formatScheduleTime(r.startsAt)} – ${formatScheduleTime(r.endsAt)}`).join(", ")||"No shift today"}</small></span><button className="op-link" onClick={()=>setShiftTab("Week")}>Edit</button></div>}
           <div className="op-title"><h2>Breaks and leave</h2><button className="op-link" onClick={()=>setTimeAway("Break")}>+ Add break</button></div>
           {periods.map(row=><div className="op-row" key={row.startTime}><span>{row.isBreak?"Break":"Time away"}<small>{formatAppointmentSummary(row.startTime,zone)} – {formatAppointmentSummary(row.endTime,zone)}</small></span></div>)}
           {!periods.length && <small>No upcoming breaks or leave.</small>}
           {timeAway && <form className="stack-form" onSubmit={e=>{e.preventDefault();const form=new FormData(e.currentTarget);savePeriod({start:localDateTimeToIso(form.get("start"),zone),end:localDateTimeToIso(form.get("end"),zone),reason:timeAway})}}>
-            <Field type="datetime-local" label="Start" name="start" required/><Field type="datetime-local" label="End" name="end" required/>
+            <Field type="datetime-local" label="Start" name="start" lang="en-US" required/><Field type="datetime-local" label="End" name="end" lang="en-US" required/>
             <button disabled={busy} className="op-secondary">Save {timeAway.toLowerCase()}</button>
           </form>}
           <div className="op-row"><span>Next appointment<small>{next?formatAppointmentSummary(new Date(next),zone):"None scheduled"}</small></span></div>
@@ -5488,7 +5775,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     if(receipt && !paymentsByVisit.has(receipt.id)){
       const ids=receipt.serviceIds?.length?receipt.serviceIds:[receipt.serviceId].filter(Boolean);
       const prices=ids.map(id=>data.services.find(item=>item.id===id&&item.salonId===salonId)).map(item=>item?.priceInr??item?.price);
-      const estimate=receipt.amountInr??receipt.totalPrice??(prices.length&&prices.every(v=>v!=null)?prices.reduce((a,b)=>a+Number(b),0):"");
+      const estimate=receipt.offerPriceInr??receipt.amountInr??receipt.totalPrice??(prices.length&&prices.every(v=>v!=null)?prices.reduce((a,b)=>a+Number(b),0):"");
       return <form className="owner-page tail-page" onSubmit={e=>recordVisitPayment(e,receipt)}>
         <OwnerHeading title="Record payment" subtitle={visitReference(receipt)+" · "+(receipt.customer||receipt.customerName||"Guest")} back={()=>{if(!busy)setPaymentVisitId("");}}/>
         <div className="tail-hero"><label>Amount received (₹)<input name="amount" required type="number" inputMode="decimal" defaultValue={estimate} min="0.01" max="9999999999.99" step="0.01"/></label>
@@ -5543,7 +5830,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
           </div>}
           <div className="op-title"><h2>{all?"Recorded payments":"Transactions"}</h2>{!all&&<button className="op-link" onClick={()=>setOwnerReportTab("ledger")}>View all</button>}</div>
           {!entries.length&&<div className="op-row">No payments recorded {financeRange==="Today"?"today":"this "+financeRange.toLowerCase()}.</div>}
-          {entries.slice(0,all?entries.length:3).map(p=><details key={p.id}><summary>{p.label}<b>{formatCurrency(p.amount)}</b><small>{p.method?.toUpperCase()} · {p.date.toLocaleTimeString("en-IN",{timeZone:"Asia/Kolkata",hour:"numeric",minute:"2-digit"})}</small></summary>{p.day} IST · Paid · {p.method==="razorpay"?"Provider payment":"Recorded receipt"}</details>)}
+          {entries.slice(0,all?entries.length:3).map(p=><details key={p.id}><summary>{p.label}<b>{formatCurrency(p.amount)}</b><small>{p.method?.toUpperCase()} · {p.date.toLocaleTimeString("en-US",{timeZone:"Asia/Kolkata",hour:"numeric",minute:"2-digit",hour12:true})}</small></summary>{p.day} IST · Paid · {p.method==="razorpay"?"Provider payment":"Recorded receipt"}</details>)}
           <small>Times in IST. Recorded receipts don’t confirm bank settlement.</small>
         </>}
         <button className="op-secondary" onClick={()=>setOwnerReportTab("reports")}>View reports</button>
@@ -5852,7 +6139,7 @@ function OwnerVisitDetails({record,delay,call,canCall,visit, reference, source, 
   const extras = services.filter(item => !ids.includes(item.id) && compatible(assigned,item.id)
     && (!item.branchId || item.branchId === visit.branchId));
   const received = visit.checkedInAt || (visit.physicalCheckedIn && visit.channel !== "appointment" && visit.createdAt);
-  const time = received && new Date(received).toLocaleTimeString("en-US",{hour:"numeric",minute:"2-digit",timeZone:"Asia/Kolkata"});
+  const time = received && new Date(received).toLocaleTimeString("en-US",{hour:"numeric",minute:"2-digit",hour12:true,timeZone:"Asia/Kolkata"});
   const title = arrival ? "Check in" : waiting ? "Assign & mark ready" :
     status === "assigned" ? "Start service" : status === "paused" ? "Resume service" : "Complete visit";
   async function perform(action) {
@@ -5959,7 +6246,7 @@ function OwnerVisitDetails({record,delay,call,canCall,visit, reference, source, 
         {(active || status === "assigned") && <VisitAdjustments visit={visit} services={extras} busy={busy}
           onExtend={(v,n)=>perform(()=>onExtend(v,n))} onAddService={(v,id)=>perform(()=>onAddService(v,id))}/>}
         {status === "serving" && <button className="button button-secondary" disabled={busy} onClick={()=>perform(()=>onUpdate(visit,"paused"))}>Pause service</button>}
-        <p>Total {formatCurrency((visit.serviceSnapshot?.length?visit.serviceSnapshot:services).filter(item=>ids.includes(item.id)).reduce((sum,item)=>sum+Number(item.priceInr ?? item.price),0))} · {payment?.status === "paid" ? "Paid" : "Payment due at salon"}</p>
+        <p>Total {formatCurrency(visit.offerPriceInr ?? (visit.serviceSnapshot?.length?visit.serviceSnapshot:services).filter(item=>ids.includes(item.id)).reduce((sum,item)=>sum+Number(item.priceInr ?? item.price),0))} · {payment?.status === "paid" ? "Paid" : "Payment due at salon"}</p>
         <button className="ov-cancel" disabled={busy} onClick={()=>{
           confirmChange("cancelled");
         }}>Cancel visit</button>
@@ -6297,15 +6584,15 @@ function BarberWorkspace({ page, data, user, refresh, setPage, signOut, dataLoad
           {scheduleLoading ? <div className="loading-inline" role="status">Loading your schedule…</div>
             : scheduleRows.length === 0 ? <EmptyState title="No schedule published">The salon has not published recurring hours for this barber.</EmptyState>
               : <div className="barber-schedule-list">{scheduleRows.map((period, index) => (
-                <div key={`${period.weekday}-${index}`}><strong>{weekdayNames[Number(period.weekday)]}</strong><span>{period.startsAt || period.start} – {period.endsAt || period.end}</span></div>
+                <div key={`${period.weekday}-${index}`}><strong>{weekdayNames[Number(period.weekday)]}</strong><span>{formatScheduleTime(period.startsAt || period.start)} – {formatScheduleTime(period.endsAt || period.end)}</span></div>
               ))}</div>}
         </Card>
         <button type="button" className="barber-request-availability" onClick={() => setSignOutConfirmOpen(true)}>Request availability change <span aria-hidden="true">→</span></button>
         {signOutConfirmOpen && <BottomSheet title="Availability change" onClose={() => setSignOutConfirmOpen(false)}>
           <form className="profile-preference-form" onSubmit={markUnavailable}>
             <p className="inline-note">Submit a server-recorded break or leave request. Existing assigned work and owner-approved schedules are not changed automatically.</p>
-            <Field label="Starts" name="start" type="datetime-local" required />
-            <Field label="Ends" name="end" type="datetime-local" required />
+            <Field label="Starts" name="start" lang="en-US" type="datetime-local" required />
+            <Field label="Ends" name="end" lang="en-US" type="datetime-local" required />
             <Field label="Reason" name="reason" placeholder="Break or leave" />
             <div className="button-row">
               <button type="submit" className="button" disabled={busyId === "availability" || !barberId}>{busyId === "availability" ? "Saving…" : "Submit availability change"}</button>

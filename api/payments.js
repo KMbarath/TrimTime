@@ -99,6 +99,7 @@ function bookingRequestHash(input) {
     salonId: input.salonId,
     branchId: input.branchId || null,
     serviceIds: [...input.serviceIds].sort(),
+    offerId: input.offerId || null,
     barberId: input.barberId || null,
     startAt: new Date(input.startAt).toISOString(),
   });
@@ -227,7 +228,7 @@ export function createPaymentService({
     }
 
     const services = await pool.query(
-      `SELECT id, price_inr
+      `SELECT id,name,price_inr
        FROM services
        WHERE salon_id=$1 AND active=true AND id=ANY($2::uuid[])
          AND (branch_id IS NULL OR branch_id IS NOT DISTINCT FROM $3::uuid)`,
@@ -236,7 +237,39 @@ export function createPaymentService({
     if (services.rowCount !== input.serviceIds.length) {
       fail("One or more services are not available at this salon location", 400);
     }
-    const totalPaise = services.rows.reduce((sum, service) => sum + inrToPaise(service.price_inr), 0n);
+    const regularTotalPaise = services.rows.reduce((sum, service) => sum + inrToPaise(service.price_inr), 0n);
+    let offerSnapshot = null;
+    if (input.offerId) {
+      if (!uuid.test(input.offerId)) fail("Invalid combo offer", 400);
+      const result = await pool.query(
+        `SELECT id,salon_id,branch_id,name,category,service_ids,offer_price_inr
+         FROM offers WHERE id=$1 AND salon_id=$2 AND active=true
+           AND (branch_id IS NULL OR branch_id IS NOT DISTINCT FROM $3::uuid)
+           AND (valid_from IS NULL OR valid_from<=CURRENT_DATE)
+           AND (valid_until IS NULL OR valid_until>=CURRENT_DATE)`,
+        [input.offerId, input.salonId, input.branchId || null],
+      );
+      const offer = result.rows[0];
+      if (!offer || offer.service_ids.length !== input.serviceIds.length
+        || offer.service_ids.some((serviceId) => !input.serviceIds.includes(serviceId))) {
+        fail("This combo offer is unavailable for the selected services or branch", 409);
+      }
+      const offerPricePaise = inrToPaise(offer.offer_price_inr);
+      if (offerPricePaise <= 0n || offerPricePaise >= regularTotalPaise) {
+        fail("This combo offer no longer has a discount; contact the salon", 409);
+      }
+      offerSnapshot = {
+        id: offer.id,
+        name: offer.name,
+        category: offer.category,
+        serviceIds: [...offer.service_ids],
+        regularPriceInr: Number(regularTotalPaise) / 100,
+        offerPriceInr: Number(offerPricePaise) / 100,
+      };
+    }
+    const totalPaise = offerSnapshot
+      ? inrToPaise(offerSnapshot.offerPriceInr)
+      : regularTotalPaise;
     if (totalPaise <= 0n || totalPaise > 999999999999n) fail("The calculated service amount is invalid", 400);
 
     let amountPaise = totalPaise;
@@ -278,11 +311,13 @@ export function createPaymentService({
       const created = await client.query(
         `INSERT INTO payment_attempts(
            customer_id,salon_id,branch_id,purpose,idempotency_key,request_hash,
-           amount_paise,service_total_paise,remaining_paise,currency,status,expires_at
-         ) VALUES($1,$2,$3,'booking',$4,$5,$6,$7,$8,'INR','creating',now()+interval '10 minutes')
+           amount_paise,service_total_paise,remaining_paise,currency,status,expires_at,
+           offer_id,offer_snapshot
+         ) VALUES($1,$2,$3,'booking',$4,$5,$6,$7,$8,'INR','creating',now()+interval '10 minutes',$9,$10)
          RETURNING *`,
         [input.customerId, input.salonId, input.branchId || null, input.idempotencyKey, hash,
-          amountPaise.toString(), totalPaise.toString(), (totalPaise - amountPaise).toString()],
+          amountPaise.toString(), totalPaise.toString(), (totalPaise - amountPaise).toString(),
+          input.offerId || null, offerSnapshot],
       );
       attempt = created.rows[0];
       await client.query("COMMIT");
@@ -303,6 +338,9 @@ export function createPaymentService({
         customer: String(input.customerName || "").trim() || "Customer",
         customerId: input.customerId,
         serviceIds: input.serviceIds,
+        offerId: input.offerId || null,
+        offerPriceInr: offerSnapshot?.offerPriceInr ?? null,
+        offerSnapshot,
         startAt: input.startAt,
         status: "payment_pending",
         paymentPending: true,
@@ -1229,11 +1267,12 @@ export function createPaymentService({
       const insertedVisit = await client.query(
         `INSERT INTO visits(
            id,salon_id,branch_id,appointment_id,customer_id,customer_name,channel,status,
-           assigned_barber_id,appointment_at,physical_checked_in
-         ) VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,'appointment','requested',$6,$7,false)
+           assigned_barber_id,appointment_at,physical_checked_in,offer_id,offer_price_inr,offer_snapshot
+         ) VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,'appointment','requested',$6,$7,false,$8,$9,$10)
          RETURNING id`,
         [appointment.salon_id, appointment.branch_id, appointment.id, attempt.customer_id,
-          appointment.customer_name, appointment.barber_id, appointment.starts_at],
+          appointment.customer_name, appointment.barber_id, appointment.starts_at,
+          appointment.offer_id, appointment.offer_price_inr, appointment.offer_snapshot],
       );
       for (const serviceId of appointment.service_ids || []) {
         await client.query("INSERT INTO visit_services(visit_id,service_id) VALUES($1,$2)", [

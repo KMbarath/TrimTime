@@ -147,7 +147,7 @@ const dataFile = path.join(dataDir, "trimtime.json");
 const id = () => crypto.randomUUID();
 const now = () => new Date().toISOString();
 const collections = ["users", "salons", "services", "barbers", "visits", "appointments", "notifications", "payments", "subscriptions", "reviews", "complaints", "auditLogs", "salonPolicies", "ownerApplications"];
-const dataCollections = [...collections, "salonMembers", "authSessions", "otpVerifications", "branches", "serviceCategories", "userProfiles", "savedSalons", "salonWorkingHours", "platformSettings", "supportCaseEvents"];
+const dataCollections = [...collections, "salonMembers", "authSessions", "otpVerifications", "branches", "serviceCategories", "offers", "userProfiles", "savedSalons", "salonWorkingHours", "platformSettings", "supportCaseEvents"];
 const camelKey = (key) => key.replace(/_([a-z])/g, (_match, letter) => letter.toUpperCase());
 function apiRow(row) {
   if (!row || typeof row !== "object" || Array.isArray(row)) return row;
@@ -159,6 +159,7 @@ function apiRow(row) {
   if (mapped.duration !== undefined && typeof mapped.duration==="string") mapped.duration=Number(mapped.duration);
   if (mapped.priceInr !== undefined) mapped.priceInr=typeof mapped.priceInr==="string"?Number(mapped.priceInr):mapped.priceInr;
   if (mapped.priceInr !== undefined) mapped.price=mapped.priceInr;
+  if (mapped.offerPriceInr !== undefined) mapped.offerPriceInr=Number(mapped.offerPriceInr);
   if (mapped.price !== undefined && typeof mapped.price==="string") mapped.price=Number(mapped.price);
   if (mapped.amountInr !== undefined) {
     mapped.amountInr=typeof mapped.amountInr==="string"?Number(mapped.amountInr):mapped.amountInr;
@@ -605,6 +606,7 @@ function isPublicRequest(req) {
   if (req.method === "GET" && routePath === "/api/discovery") return true;
   if (req.method === "GET" && routePath === "/api/availability") return true;
   if (req.method === "GET" && routePath === "/api/service-categories") return true;
+  if (req.method === "GET" && routePath === "/api/offers") return true;
   if (req.method === "GET" && routePath.startsWith("/api/public/queue/")) return true;
   if (req.method === "GET" && ["/api/salons", "/api/services", "/api/barbers"].includes(routePath)) return true;
   if (req.method === "POST" && ["/api/public/branch-preview","/api/public/visit-token"].includes(routePath)) return true;
@@ -626,7 +628,7 @@ app.use("/api", async (req, res, next) => {
     if ((req.method==="GET" && req.path!=="/health") || ["/public/branch-preview","/public/visit-token"].includes(req.path)) {
       if (!publicReads(req.ip)) return res.set("Retry-After","60").status(429).json({error:"Too many requests. Try again shortly."});
     }
-    if (!["/salons","/services","/barbers"].includes(req.path) || !req.get("authorization")) return next();
+    if (!["/salons","/services","/barbers","/offers"].includes(req.path) || !req.get("authorization")) return next();
   }
   const authorization = req.get("authorization") || "";
   const match = /^Bearer ([A-Za-z0-9._~-]+)$/.exec(authorization);
@@ -686,6 +688,220 @@ function requestRefreshToken(req) {
 }
 
 app.get("/api/health", (_req, res) => res.json({ ...(runtimeConfig.isolated && { testOtp: true }), status: "ok", storage: postgresMode ? "postgres" : "json" }));
+function normalizeOfferInput(input, { salonId, branchId = null, partial = false } = {}) {
+  assert(input && typeof input === "object" && !Array.isArray(input), "Offer changes must be an object", 400);
+  const value = {
+    name: input.name,
+    category: input.category,
+    serviceIds: input.serviceIds,
+    offerPriceInr: input.offerPriceInr,
+    validFrom: input.validFrom || null,
+    validUntil: input.validUntil || null,
+    active: input.active === undefined ? true : input.active,
+    salonId: input.salonId || salonId,
+    branchId: input.branchId === undefined ? branchId : input.branchId || null,
+  };
+  assert(typeof value.name === "string" && value.name.trim().length > 0 && value.name.trim().length <= 100,
+    "Offer name must be between 1 and 100 characters", 400);
+  assert(typeof value.category === "string" && value.category.trim().length > 0 && value.category.trim().length <= 60,
+    "Offer category must be between 1 and 60 characters", 400);
+  assert(Array.isArray(value.serviceIds) && value.serviceIds.length >= 2
+    && value.serviceIds.every((serviceId) => typeof serviceId === "string" && serviceId.length > 0)
+    && new Set(value.serviceIds).size === value.serviceIds.length,
+  "Choose at least two unique services for a combo offer", 400);
+  assert(Number.isFinite(Number(value.offerPriceInr)) && Number(value.offerPriceInr) > 0
+    && Number(value.offerPriceInr) <= 9999999999.99,
+  "Offer price must be greater than zero", 400);
+  assert(typeof value.active === "boolean", "Offer status must be active or inactive", 400);
+  for (const [label, date] of [["start", value.validFrom], ["end", value.validUntil]]) {
+    assert(date === null || (typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date)
+      && !Number.isNaN(Date.parse(`${date}T00:00:00Z`))
+      && new Date(`${date}T00:00:00Z`).toISOString().slice(0, 10) === date),
+    `Offer ${label} date must be a valid YYYY-MM-DD date`, 400);
+  }
+  assert(!value.validFrom || !value.validUntil || value.validFrom <= value.validUntil,
+    "Offer end date must be on or after its start date", 400);
+  if (!partial) {
+    assert(typeof value.salonId === "string" && value.salonId, "A salon is required", 400);
+    assert(value.branchId === null || (typeof value.branchId === "string" && value.branchId),
+      "Invalid offer branch", 400);
+  }
+  return {
+    ...value,
+    name: value.name.trim(),
+    category: value.category.trim(),
+    offerPriceInr: Number(Number(value.offerPriceInr).toFixed(2)),
+  };
+}
+
+async function validateOfferServices({ salonId, branchId, serviceIds, offerPriceInr }) {
+  let services;
+  if (postgresMode) {
+    if (!uuid.test(salonId) || serviceIds.some((serviceId) => !uuid.test(serviceId))
+      || (branchId && !uuid.test(branchId))) {
+      assert(false, "Invalid salon, branch or service identifier", 400);
+    }
+    services = (await pgRepositories.pool.query(
+      `SELECT id,price_inr FROM services
+       WHERE salon_id=$1 AND active=true AND id=ANY($2::uuid[])
+         AND branch_id IS NOT DISTINCT FROM $3::uuid`,
+      [salonId, serviceIds, branchId],
+    )).rows;
+    if (services.length !== serviceIds.length) {
+      assert(false, "All offer services must be active at the selected branch", 400);
+    }
+  } else {
+    const data = await readData();
+    const branch = branchId && (data.branches || []).find((item) =>
+      item.id === branchId && item.salonId === salonId);
+    assert(!branchId || branch, "Branch not found in salon", 400);
+    services = serviceIds.map((serviceId) => (data.services || []).find((service) =>
+      service.id === serviceId && service.salonId === salonId && service.active !== false
+      && (service.branchId || null) === branchId));
+    assert(services.every(Boolean), "All offer services must be active at the selected branch", 400);
+  }
+  const total = services.reduce((sum, service) =>
+    sum + Number(service.priceInr ?? service.price ?? service.price_inr), 0);
+  assert(Number.isFinite(total) && total > 0 && offerPriceInr < total,
+    "Combo price must be lower than the regular total of its services", 400);
+  return { services, regularPriceInr: Number(total.toFixed(2)) };
+}
+
+function offerIsCurrentlyValid(offer, today = new Date().toISOString().slice(0, 10)) {
+  return offer.active !== false && (!offer.validFrom || offer.validFrom <= today)
+    && (!offer.validUntil || offer.validUntil >= today);
+}
+
+app.get("/api/offers", get(async (req, res) => {
+  const today = new Date().toISOString().slice(0, 10);
+  if (postgresMode) {
+    const result = await pgRepositories.pool.query(
+      `SELECT offers.*,salons.name AS salon_name
+       FROM offers JOIN salons ON salons.id=offers.salon_id
+       WHERE salons.status='active'
+         AND ((offers.active=true AND (offers.valid_from IS NULL OR offers.valid_from<=$1)
+           AND (offers.valid_until IS NULL OR offers.valid_until>=$1)
+           AND (offers.branch_id IS NULL OR EXISTS (
+             SELECT 1 FROM salon_branches branch WHERE branch.id=offers.branch_id
+               AND branch.salon_id=offers.salon_id AND COALESCE(to_jsonb(branch)->>'status','active')='active'
+               AND COALESCE(to_jsonb(branch)->>'active','true')='true'))
+           AND NOT EXISTS (
+             SELECT 1 FROM unnest(offers.service_ids) required(id)
+             WHERE NOT EXISTS (SELECT 1 FROM services service
+               WHERE service.id=required.id AND service.salon_id=offers.salon_id
+                 AND service.active=true AND service.branch_id IS NOT DISTINCT FROM offers.branch_id))
+           OR $2::boolean=true AND EXISTS (
+             SELECT 1 FROM salon_members members WHERE members.salon_id=offers.salon_id
+               AND members.user_id=$3 AND (members.branch_id IS NULL
+                 OR offers.branch_id IS NULL OR members.branch_id=offers.branch_id)))
+       ORDER BY offers.category,offers.name`,
+      [today, ["owner", "staff"].includes(req.auth?.role), req.auth?.id || null],
+    );
+    return res.json(apiRows(result.rows));
+  }
+  const data = await readData();
+  const memberships = (data.salonMembers || []).filter((item) =>
+    item.userId === req.auth?.id && ["owner", "staff"].includes(item.role));
+  const offers = (data.offers || []).filter((offer) => {
+    const salon = (data.salons || []).find((item) => item.id === offer.salonId);
+    if (!salon || salon.status && salon.status !== "active") return false;
+    const activeServices = (offer.serviceIds || []).every((serviceId) =>
+      (data.services || []).some((service) => service.id === serviceId
+        && service.salonId === offer.salonId && service.active !== false
+        && (service.branchId || null) === (offer.branchId || null)));
+    const activeBranch = !offer.branchId || (data.branches || []).some((branch) =>
+      branch.id === offer.branchId && branch.salonId === offer.salonId
+      && branch.status !== "inactive" && branch.active !== false);
+    if (offerIsCurrentlyValid(offer, today) && activeServices && activeBranch) return true;
+    return memberships.some((member) => member.salonId === offer.salonId
+      && (!member.branchId || !offer.branchId || member.branchId === offer.branchId));
+  }).map((offer) => ({
+    ...offer,
+    salonName: (data.salons || []).find((item) => item.id === offer.salonId)?.name,
+  }));
+  res.json(offers);
+}));
+
+app.post("/api/offers", get(async (req, res) => {
+  assert(req.auth.role === "owner", "Forbidden", 403);
+  const offer = normalizeOfferInput(req.body);
+  await authorizeSalon(req, offer.salonId, ["owner"], offer.branchId);
+  await validateOfferServices(offer);
+  if (postgresMode) {
+    const result = await pgRepositories.pool.query(
+      `INSERT INTO offers(id,salon_id,branch_id,name,category,service_ids,offer_price_inr,
+         valid_from,valid_until,active,created_by,updated_by)
+       VALUES(gen_random_uuid(),$1,$2,$3,$4,$5::uuid[],$6,$7::date,$8::date,$9,$10,$10)
+       RETURNING *`,
+      [offer.salonId, offer.branchId, offer.name, offer.category, offer.serviceIds,
+        offer.offerPriceInr, offer.validFrom, offer.validUntil, offer.active, req.auth.id],
+    );
+    await pgRepositories.pool.query(
+      `INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details)
+       VALUES(gen_random_uuid(),$1,$2,'offer_created','offer',$3,$4)`,
+      [offer.salonId, req.auth.id, result.rows[0].id, { category: offer.category, serviceCount: offer.serviceIds.length }],
+    );
+    return res.status(201).json(apiRow(result.rows[0]));
+  }
+  const created = await mutate(async () => {
+    const data = await readData();
+    assert(data.salons.some((salon) => salon.id === offer.salonId), "Salon not found", 404);
+    const item = { id: id(), ...offer, createdAt: now(), updatedAt: now() };
+    data.offers ||= [];
+    data.offers.push(item);
+    audit(data, req.auth.id, "offer_created", "offer", item.id,
+      { category: item.category, serviceCount: item.serviceIds.length });
+    await writeData(data);
+    return item;
+  });
+  res.status(201).json(created);
+}));
+
+app.patch("/api/offers/:id", get(async (req, res) => {
+  assert(req.auth.role === "owner", "Forbidden", 403);
+  if (postgresMode) {
+    const existing = await pgRepositories.pool.query("SELECT * FROM offers WHERE id=$1", [req.params.id]);
+    assert(existing.rowCount, "Offer not found", 404);
+    const current = apiRow(existing.rows[0]);
+    const offer = normalizeOfferInput({ ...current, ...req.body }, current);
+    await authorizeSalon(req, current.salonId, ["owner"], current.branchId);
+    assert(offer.salonId === current.salonId && offer.branchId === current.branchId,
+      "An offer cannot be moved to another salon or branch", 400);
+    if (offer.active) await validateOfferServices(offer);
+    const result = await pgRepositories.pool.query(
+      `UPDATE offers SET name=$2,category=$3,service_ids=$4::uuid[],offer_price_inr=$5,
+         valid_from=$6::date,valid_until=$7::date,active=$8,updated_by=$9,updated_at=now()
+       WHERE id=$1 RETURNING *`,
+      [req.params.id, offer.name, offer.category, offer.serviceIds, offer.offerPriceInr,
+        offer.validFrom, offer.validUntil, offer.active, req.auth.id],
+    );
+    await pgRepositories.pool.query(
+      `INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details)
+       VALUES(gen_random_uuid(),$1,$2,'offer_updated','offer',$3,$4)`,
+      [current.salonId, req.auth.id, req.params.id, { active: offer.active }],
+    );
+    return res.json(apiRow(result.rows[0]));
+  }
+  const updated = await mutate(async () => {
+    const data = await readData();
+    const current = (data.offers || []).find((item) => item.id === req.params.id);
+    assert(current, "Offer not found", 404);
+    await authorizeSalon(req, current.salonId, ["owner"], current.branchId || null);
+    const offer = normalizeOfferInput({ ...current, ...req.body }, current);
+    assert(offer.salonId === current.salonId && offer.branchId === (current.branchId || null),
+      "An offer cannot be moved to another salon or branch", 400);
+    const validation = offer.active
+      ? await validateOfferServices(offer)
+      : { regularPriceInr: null };
+    Object.assign(current, offer, { updatedAt: now() });
+    audit(data, req.auth.id, "offer_updated", "offer", current.id,
+      { active: current.active, regularPriceInr: validation.regularPriceInr });
+    await writeData(data);
+    return current;
+  });
+  res.json(updated);
+}));
+
 app.get("/api/service-categories", get(async (_req, res) => {
   if (postgresMode) {
     return res.json(apiRows((await pgRepositories.pool.query("SELECT * FROM service_categories ORDER BY name")).rows));
@@ -1974,6 +2190,7 @@ app.post("/api/payments/booking-orders", get(async (req, res) => {
     salonId: req.body.salonId,
     branchId: req.body.branchId || null,
     serviceIds,
+    offerId: req.body.offerId || null,
     barberId: req.body.barberId || null,
     startAt: req.body.startAt,
     idempotencyKey: req.get("Idempotency-Key"),
@@ -2667,7 +2884,12 @@ if (!postgresMode) {
     assert(req.auth.role === "customer", "Forbidden", 403);
     assert(req.body.customer && req.body.salonId && req.body.startAt
       && (req.body.serviceId || req.body.serviceIds?.length), "customer, salonId, service and startAt are required", 400);
-    res.status(201).json(apiRow(await pgRepositories.appointments.create({ ...req.body, customerId: req.auth.id, actorId: req.auth.id })));
+    const serviceIds=req.body.serviceIds||(req.body.serviceId?[req.body.serviceId]:[]);
+    res.status(201).json(apiRow(await pgRepositories.appointments.create({
+      salonId:req.body.salonId,branchId:req.body.branchId||null,barberId:req.body.barberId||null,
+      customer:req.body.customer,serviceIds,startAt:req.body.startAt,status:"requested",
+      offerId:req.body.offerId||null,customerId:req.auth.id,actorId:req.auth.id,
+    })));
   }));
   app.post("/api/engine/appointments", get(async (req,res) => {
     assert(["owner","staff"].includes(req.auth.role),"Forbidden",403);
@@ -2931,13 +3153,38 @@ async function createJsonAppointment(req,res,staffCreated=false) {
       serviceIds:[...serviceIds],serviceId:serviceIds[0],barberId:slot.barberId,
       startAt:slot.startAt,endsAt:slot.endAt,status:"requested",createdAt:now(),
     };
+    if (req.body.offerId) {
+      const offer=(data.offers||[]).find((item)=>item.id===req.body.offerId
+        && item.salonId===salonId
+        && ((item.branchId||null)===null || item.branchId===availability.branchId));
+      const today=new Date().toISOString().slice(0,10);
+      assert(offer && offer.active!==false && (!offer.validFrom||offer.validFrom<=today)
+        && (!offer.validUntil||offer.validUntil>=today),"This combo offer is unavailable",409);
+      assert(offer.serviceIds.length===serviceIds.length
+        && offer.serviceIds.every((serviceId)=>serviceIds.includes(serviceId)),
+      "The combo offer does not match the selected services",409);
+      record.offerId=offer.id;
+      record.offerPriceInr=Number(offer.offerPriceInr);
+      record.offerSnapshot={
+        id:offer.id,name:offer.name,category:offer.category,serviceIds:[...offer.serviceIds],
+        offerPriceInr:Number(offer.offerPriceInr),
+      };
+    }
     const visit={
       id:id(),salonId,branchId:availability.branchId,appointmentId:record.id,customerId,
       customer:record.customer,serviceIds:[...serviceIds],channel:"appointment",status:"requested",
+      offerId:record.offerId||null,offerPriceInr:record.offerPriceInr||null,
+      offerSnapshot:record.offerSnapshot||null,
       assignedBarberId:slot.barberId,appointmentAt:slot.startAt,physicalCheckedIn:false,
       createdAt:now(),updatedAt:now(),
     };
     captureServiceTerms(data,record);
+    if (record.offerSnapshot) {
+      const regularPriceInr=record.serviceSnapshot.reduce((sum,service)=>sum+Number(service.priceInr||0),0);
+      assert(record.offerPriceInr>0&&record.offerPriceInr<regularPriceInr,
+        "This combo offer no longer has a discount; contact the salon",409);
+      record.offerSnapshot.regularPriceInr=Number(regularPriceInr.toFixed(2));
+    }
     captureServiceTerms(data,visit,record.serviceSnapshot);
     data.appointments.push(record);
     data.visits.push(visit);

@@ -9,7 +9,7 @@ const valid=p=>p.opensAt && p.closesAt && p.opensAt<p.closesAt;
 function TimePair({period,label,change,disabled,common}){
   return ["opensAt","closesAt"].map((key,index)=>{
     const title=index?"Closing time":"Opening time";
-    const input=<input key={key} type="time" aria-label={label+" "+title} value={period[key]}
+    const input=<input key={key} lang="en-US" type="time" aria-label={label+" "+title} value={period[key]}
       disabled={disabled} onChange={e=>change({...period,[key]:e.target.value})}/>;
     return common?<label key={key}>{title}{input}</label>:input;
   });

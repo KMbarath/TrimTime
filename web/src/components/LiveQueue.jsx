@@ -3,7 +3,7 @@ import {request,API_BASE_URL} from "../api.js";
 import "./live-flow.css";
 
 const token=n=>n?"T-"+String(n).padStart(3,"0"):"Pending";
-export const clock=value=>value?new Date(value).toLocaleTimeString("en-US",{hour:"numeric",minute:"2-digit",timeZone:"Asia/Kolkata"}):"—";
+export const clock=value=>value?new Date(value).toLocaleTimeString("en-US",{hour:"numeric",minute:"2-digit",hour12:true,timeZone:"Asia/Kolkata"}):"—";
 const eta=(data,n)=>n==null?"Pending":clock(data.at+n*60000);
 const wait=n=>n==null?"Pending":n+" min";
 function useQueue(salon,branch,ids=[],barber=""){

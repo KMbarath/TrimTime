@@ -721,13 +721,73 @@ export function createRepositories(databaseUrl, options = {}) {
         let duration=0;
         let branchId=record.branchId||null;
         if (serviceIds.length) {
-          const services=await client.query("SELECT id,duration_minutes,branch_id FROM services WHERE salon_id=$1 AND active=true AND id=ANY($2::uuid[])",[record.salonId,serviceIds]);
+          const services=await client.query("SELECT id,name,duration_minutes,branch_id,price_inr FROM services WHERE salon_id=$1 AND active=true AND id=ANY($2::uuid[])",[record.salonId,serviceIds]);
           if (services.rowCount!==new Set(serviceIds).size) { const error=new Error("Invalid service for salon"); error.status=400; throw error; }
           duration=services.rows.reduce((sum,item)=>sum+item.duration_minutes,0);
           const branches=[...new Set(services.rows.map((item)=>item.branch_id).filter(Boolean))];
           if (branches.length>1 || (branches.length && services.rows.some((item)=>!item.branch_id))) { const error=new Error("Services span multiple branches"); error.status=400; throw error; }
           if (branchId && branches.length && branchId!==branches[0]) { const error=new Error("Service is not available at this branch"); error.status=400; throw error; }
           branchId=branchId||branches[0]||null;
+        }
+        let offerPriceInr = null;
+        let offerSnapshot = null;
+        if (record.paymentPending) {
+          const attemptResult = await client.query(
+            `SELECT offer_id,offer_snapshot,service_total_paise
+             FROM payment_attempts
+             WHERE id=$1 AND customer_id=$2 AND salon_id=$3 AND status='creating'
+             FOR UPDATE`,
+            [record.paymentAttemptId, record.customerId, record.salonId],
+          );
+          const attempt = attemptResult.rows[0];
+          if (!attempt || (attempt.offer_id || null) !== (record.offerId || null)) {
+            const error = new Error("The payment reservation could not be verified");
+            error.status = 409;
+            throw error;
+          }
+          if (attempt.offer_snapshot) {
+            offerSnapshot = attempt.offer_snapshot;
+            offerPriceInr = Number(offerSnapshot.offerPriceInr);
+            const bookedServiceIds = [...(offerSnapshot.serviceIds || [])].sort();
+            if (bookedServiceIds.length !== serviceIds.length
+              || bookedServiceIds.some((serviceId, index) => serviceId !== [...serviceIds].sort()[index])
+              || BigInt(attempt.service_total_paise) !== BigInt(Math.round(offerPriceInr * 100))) {
+              const error = new Error("The payment reservation does not match the selected combo");
+              error.status = 409;
+              throw error;
+            }
+          }
+        } else if (record.offerId) {
+          const offerResult = await client.query(
+            `SELECT id,name,category,service_ids,offer_price_inr
+             FROM offers WHERE id=$1 AND salon_id=$2
+               AND (branch_id IS NULL OR branch_id IS NOT DISTINCT FROM $3::uuid)
+               AND active=true AND (valid_from IS NULL OR valid_from<=CURRENT_DATE)
+               AND (valid_until IS NULL OR valid_until>=CURRENT_DATE)`,
+            [record.offerId, record.salonId, branchId],
+          );
+          const offer = offerResult.rows[0];
+          if (!offer || offer.service_ids.length !== serviceIds.length
+            || offer.service_ids.some((serviceId) => !serviceIds.includes(serviceId))) {
+            const error = new Error("This combo offer is unavailable for the selected services or branch");
+            error.status = 409;
+            throw error;
+          }
+          const regularPriceInr = services.rows.reduce((sum, service) => sum + Number(service.price_inr), 0);
+          offerPriceInr = Number(offer.offer_price_inr);
+          if (!Number.isFinite(regularPriceInr) || offerPriceInr <= 0 || offerPriceInr >= regularPriceInr) {
+            const error = new Error("This combo offer no longer has a discount; contact the salon");
+            error.status = 409;
+            throw error;
+          }
+          offerSnapshot = {
+            id: offer.id,
+            name: offer.name,
+            category: offer.category,
+            serviceIds: [...offer.service_ids],
+            regularPriceInr: Number(regularPriceInr.toFixed(2)),
+            offerPriceInr,
+          };
         }
         const duplicate=await client.query(
           `SELECT id FROM visits WHERE salon_id=$1
@@ -771,10 +831,12 @@ export function createRepositories(databaseUrl, options = {}) {
         const barberId=chosenSlot.barberId;
         const endAt=chosenSlot.endAt;
         const result = await client.query(
-          `INSERT INTO appointments(id,salon_id,branch_id,customer_id,customer_name,barber_id,starts_at,ends_at,status,service_ids)
-           VALUES (COALESCE(NULLIF($1,'')::uuid,gen_random_uuid()),$2,$3,$4,$5,$6,$7,$8,$9,$10)
+          `INSERT INTO appointments(id,salon_id,branch_id,customer_id,customer_name,barber_id,starts_at,ends_at,status,service_ids,
+             offer_id,offer_price_inr,offer_snapshot)
+           VALUES (COALESCE(NULLIF($1,'')::uuid,gen_random_uuid()),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
            ON CONFLICT(id) DO NOTHING RETURNING *`,
-          [record.id || "",record.salonId,branchId,record.customerId || null,record.customer || record.customerName || null,barberId,start,endAt,record.status || "requested",serviceIds]);
+          [record.id || "",record.salonId,branchId,record.customerId || null,record.customer || record.customerName || null,
+            barberId,start,endAt,record.status || "requested",serviceIds,record.offerId || null,offerPriceInr,offerSnapshot]);
         if (!result.rowCount) { const error=new Error("Duplicate appointment"); error.status=409; throw error; }
         const appointment=result.rows[0];
         if (record.paymentPending) {
@@ -786,9 +848,11 @@ export function createRepositories(databaseUrl, options = {}) {
           return appointment;
         }
         const visit=await client.query(
-          `INSERT INTO visits(id,salon_id,branch_id,appointment_id,customer_id,customer_name,channel,status,assigned_barber_id,appointment_at,physical_checked_in)
-           VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,'appointment','requested',$6,$7,false) RETURNING id`,
-          [record.salonId,branchId,appointment.id,record.customerId||null,record.customer||record.customerName||null,barberId,start]);
+          `INSERT INTO visits(id,salon_id,branch_id,appointment_id,customer_id,customer_name,channel,status,assigned_barber_id,appointment_at,physical_checked_in,
+             offer_id,offer_price_inr,offer_snapshot)
+           VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,'appointment','requested',$6,$7,false,$8,$9,$10) RETURNING id`,
+          [record.salonId,branchId,appointment.id,record.customerId||null,record.customer||record.customerName||null,
+            barberId,start,record.offerId||null,offerPriceInr,offerSnapshot]);
         for (const serviceId of serviceIds)
           await client.query("INSERT INTO visit_services(visit_id,service_id) VALUES($1,$2)",[visit.rows[0].id,serviceId]);
         const position=await client.query(
