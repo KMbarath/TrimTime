@@ -491,6 +491,7 @@ function App() {
 
   useEffect(() => {
     const shouldPoll = user?.role === "customer" && page === "bookings"
+      || workspaceMode === "owner" && ["owner-home","owner-queue","owner-appointments"].includes(page)
       || user?.role === "barber" && page === "barber-queue";
     if (!shouldPoll) return undefined;
     let delay=15000, timer, stopped=false, running=false;
@@ -511,7 +512,7 @@ function App() {
       document.removeEventListener("visibilitychange",poll);
       window.removeEventListener("online",poll);
     };
-  }, [page, user]);
+  }, [page, user, workspaceMode]);
 
   useEffect(() => {
     const updateLocale = (event) => {

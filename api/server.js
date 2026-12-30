@@ -1,3 +1,4 @@
+import { reconcile, reconcileSalon } from "./appointment-lifecycle.js";
 import {plan} from "./queue-plan.js";
 import {jsonCapacity,checkJsonVisit} from "./capacity.js";
 import {validateTransition,validateAssignment} from "./scheduling.js";
@@ -120,6 +121,18 @@ async function publicDiscoveryLocations() {
 
 const pgRepositories = postgresMode ? createRepositories(databaseUrl) : null;
 const pgScheduling = postgresMode ? createPgScheduling(databaseUrl) : null;
+let pendingLifecycle;
+function refreshLifecycle() {
+  pendingLifecycle ??= reconcile(pgRepositories.pool).finally(()=>{pendingLifecycle=null});
+  return pendingLifecycle;
+}
+function sweepAppointments() {
+  refreshLifecycle().catch(()=>console.error("Appointment reconciliation failed"));
+}
+const lifecycleTimer = postgresMode && process.env.NODE_ENV!=="test"
+  ? setInterval(sweepAppointments,30000).unref() : null;
+if (lifecycleTimer) sweepAppointments();
+
 const paymentConfig = paymentRuntimeConfig(process.env);
 const razorpayClient = paymentConfig.enabled
   ? new Razorpay({ key_id: paymentConfig.keyId, key_secret: paymentConfig.keySecret })
@@ -192,13 +205,18 @@ function normalizeWeeklySchedule(input) {
     assert(Number.isInteger(weekday)&&weekday>=0&&weekday<=6,"weekday must be between 0 and 6",400);
     assert(/^([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(startsAt)
       && /^([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(endsAt)
-      && startsAt<endsAt,"Schedule periods require valid same-day start and end times",400);
+      && startsAt!==endsAt,"Schedule periods require different start and end times",400);
     return {weekday,startsAt,endsAt};
   }).sort((left,right)=>left.weekday-right.weekday||left.startsAt.localeCompare(right.startsAt));
-  for (let index=1;index<periods.length;index+=1) {
-    const previous=periods[index-1];
-    const current=periods[index];
-    assert(previous.weekday!==current.weekday||previous.endsAt<=current.startsAt,"Schedule periods may not overlap",400);
+  const seconds = t => t.split(":").reduce((sum,n,i)=>sum+Number(n)*[3600,60,1][i],0);
+  const spans=periods.map(p=>{
+    const start=seconds(p.startsAt),end=seconds(p.endsAt);
+    assert(start!==end,"Schedule cannot be empty",400);
+    return [p.weekday*86400+start,(p.weekday+Number(end<start))*86400+end];
+  });
+  for (const [i,span] of spans.entries()) {
+    const next=spans[(i+1)%spans.length][0]+(i===spans.length-1?604800:0);
+    assert(span[1]<=next,"Schedule periods may not overlap",400);
   }
   return periods;
 }
@@ -695,6 +713,12 @@ function requestRefreshToken(req) {
   const cookie = (req.get("cookie") || "").split(";").map((part) => part.trim()).find((part) => part.startsWith("trimtime_refresh="));
   return cookie?.slice("trimtime_refresh=".length);
 }
+
+if (postgresMode) app.use("/api",async (req,res,next)=>{
+  if (!/(?:appointments|visits|queue|availability|slots|booking-orders|notifications|live|discovery|visit-token)/.test(req.path)) return next();
+  try { await refreshLifecycle(); next(); }
+  catch (error) { next(error); }
+});
 
 app.get("/api/health", (_req, res) => res.json({ ...(runtimeConfig.isolated && { testOtp: true }), status: "ok", storage: postgresMode ? "postgres" : "json" }));
 function normalizeOfferInput(input, { salonId, branchId = null, partial = false } = {}) {
@@ -3445,6 +3469,7 @@ async function listJsonResource(req, collection) {
          SELECT v.*,q.position AS stored_position,service_totals.service_ids,service_totals.service_snapshot,
            COALESCE(service_totals.minutes,30)+v.duration_extension_minutes AS service_minutes,
            CASE
+             WHEN v.metadata->'lifecycle' ? 'deferredAt' THEN 1
              WHEN policy.type='appointment_priority' AND v.channel='appointment' THEN 0
              WHEN policy.type='hybrid' AND v.channel='appointment'
                   AND v.appointment_at>=now()
@@ -3484,8 +3509,11 @@ async function listJsonResource(req, collection) {
        FROM queue CROSS JOIN capacity ORDER BY queue.position`,
       [salonId,branchId]);
   }
+  function inLiveWindow(v) {
+    return !v.appointment_id || v.physical_checked_in || Date.parse(v.appointment_at)<=Date.now()+30*60000;
+  }
   async function forecast(db,salon,branch,extra){
-    const {rows}=await queueRows(db,salon,branch);
+    const rows=(await queueRows(db,salon,branch)).rows.filter(inLiveWindow);
     if(extra)rows.push(extra);
     await plan(db,salon,branch,rows);
     return rows;
@@ -3506,6 +3534,7 @@ async function listPgResource(req, collection) {
                             JOIN services service ON service.id=link.service_id
                             WHERE link.visit_id=visit.id),30) AS service_minutes,
                   CASE
+                    WHEN visit.metadata->'lifecycle' ? 'deferredAt' THEN 1
                     WHEN COALESCE(policy.policy->>'type','hybrid')='appointment_priority'
                          AND visit.channel='appointment' THEN 0
                     WHEN COALESCE(policy.policy->>'type','hybrid')='hybrid'
@@ -3563,7 +3592,7 @@ async function listPgResource(req, collection) {
         const waiting=rows.filter(r=>!["serving","paused"].includes(r.status));
         const current=rows.find(r=>r.id===v.id);
         v.estimated_wait_minutes=current?.estimated_wait_minutes??null;
-        v.position=waiting.indexOf(current)+1||null;
+        v.position=current?waiting.indexOf(current)+1||null:null;
       }
       return visits;
     }
@@ -3628,11 +3657,23 @@ if (postgresMode) {
     await authorizeVisit(req,visit.rows[0],{customerActions:true,barberRoles:["owner","staff"]});
     res.json(apiRow(await pgScheduling.markOnTheWay(req.params.id,req.auth.id)));
   }));
+  app.post("/api/engine/visits/:id/arrival",get(async(req,res)=>{
+    const {rows:[v]}=await pgRepositories.visits.find(req.params.id);
+    assert(v?.appointment_id,"Appointment not found",404);
+    const kind=req.body?.kind;
+    assert(["late","extend","resolve"].includes(kind),"Unknown arrival action",400);
+    if (kind==="late") assert(req.auth.role==="customer" && req.auth.id===v.customer_id,"Forbidden",403);
+    else await authorizeSalon(req,v.salon_id,["owner"],v.branch_id);
+    await pgRepositories.transaction(db=>reconcileSalon(db,v.salon_id,new Date(),{
+      kind,id:v.id,branchId:v.branch_id,actor:req.auth.id,
+    }));
+    res.json({ok:true});
+  }));
   app.post("/api/engine/visits/:id/check-in", get(async (req,res) => {
     const visit=await pgRepositories.visits.find(req.params.id);
     if (!visit.rowCount) return res.status(404).json({error:"Visit not found"});
     await authorizeVisit(req,visit.rows[0],{customerActions:true,barberRoles:["owner","staff","barber"]});
-    res.json(apiRow(await pgScheduling.checkIn(req.params.id,req.auth.id,req.body.at)));
+    res.json(apiRow(await pgScheduling.checkIn(req.params.id,req.auth.id)));
   }));
   app.post("/api/engine/visits/:id/extend", get(async (req,res) => {
     const visit=await pgRepositories.visits.find(req.params.id);
@@ -3659,6 +3700,7 @@ if (postgresMode) {
   app.put("/api/engine/salons/:salonId/policy", get(async (req,res) => {
     await authorizeSalon(req,req.params.salonId,["owner"]);
     const policy=normalizePolicy(req.body);
+    assert(Number.isFinite(policy.graceMinutes) && policy.graceMinutes>=0,"Invalid grace period",400);
     await pgRepositories.salonPolicies.set(req.params.salonId,policy);
     res.json(policy);
   }));
@@ -3695,12 +3737,13 @@ if (postgresMode) {
     else assert(req.auth.role==="customer","Forbidden",403);
     const db=pgRepositories.pool;
     const info=await db.query(`SELECT s.name,b.name branch,b.address,b.latitude,b.longitude,
-      EXISTS(SELECT 1 FROM salon_working_hours h WHERE h.branch_id=b.id AND h.weekday=extract(dow FROM local_time)
-        AND local_time::time>=h.opens_at AND local_time::time<h.closes_at) AS open,
+      EXISTS(SELECT 1 FROM salon_working_hours h CROSS JOIN LATERAL (VALUES(local_time::date),(local_time::date-1)) dates(d)
+        WHERE h.branch_id=b.id AND h.weekday=extract(dow FROM d)
+        AND local_time>=d+h.opens_at AND local_time<d+h.closes_at+(h.closes_at<h.opens_at)::int*interval '1 day') AS open,
       coalesce(c.last_number,0)+1 AS preview
       FROM salons s JOIN salon_branches b ON b.salon_id=s.id
-      CROSS JOIN (SELECT now() AT TIME ZONE 'Asia/Kolkata' local_time) t
-      LEFT JOIN queue_token_counters c ON c.scope_id=b.id AND c.business_day=local_time::date
+      CROSS JOIN LATERAL (SELECT now() AT TIME ZONE coalesce(b.timezone,s.timezone) local_time) t
+      LEFT JOIN queue_token_counters c ON c.scope_id=b.id AND c.business_day=(now() AT TIME ZONE 'Asia/Kolkata')::date
       WHERE s.id=$1 AND b.id=$2 AND s.status='active' AND coalesce(to_jsonb(b)->>'status','active')='active'
       AND coalesce(to_jsonb(b)->>'active','true')='true'`,[salon,branch]);
     assert(info.rowCount,"Branch unavailable",404);
@@ -3748,7 +3791,7 @@ if (postgresMode) {
     await authorizeSalon(req,salonId,["owner","staff"],branch);
     await pgRepositories.transaction(async db=>{
       await db.query("SELECT pg_advisory_xact_lock(hashtext($1))",["salon:"+salonId+":queue"]);
-      const candidates=(await queueRows(db,salonId,branch)).rows;
+      const candidates=(await queueRows(db,salonId,branch)).rows.filter(inLiveWindow);
       if(branch)await plan(db,salonId,branch,candidates);
       const first=candidates.find(v=>["checked_in","waiting"].includes(v.status)&&!v.delayed_at&&v.estimated_wait_minutes!=null);
       assert(first&&!first.called_at&&first.id===req.body.visitId,"Queue changed. Refresh before calling.",409);
@@ -3764,6 +3807,7 @@ if (postgresMode) {
     const result=await queueRows(pgRepositories.pool,req.params.salonId,branchId);
     let rows=result.rows;
     if(req.query.today==="1"&&["owner","staff"].includes(membership.role)){
+      rows=rows.filter(inLiveWindow);
       if(branchId)await plan(pgRepositories.pool,req.params.salonId,branchId,rows);
       const completed=await pgRepositories.pool.query(`SELECT v.*,array_agg(l.service_id) AS service_ids,jsonb_agg(l.booked_service) AS service_snapshot
         FROM visits v LEFT JOIN visit_services l ON l.visit_id=v.id
@@ -4894,6 +4938,8 @@ app.use((error, req, res, _next) => {
 });
 
 export async function closePersistence() {
+  clearInterval(lifecycleTimer);
+  if (pendingLifecycle) await pendingLifecycle;
   if (paymentExpiryTimer) clearInterval(paymentExpiryTimer);
   if (postgresMode) await Promise.all([pgRepositories.close(),pgScheduling.close()]);
 }

@@ -1,5 +1,5 @@
 import {AccountSecurity} from "./PasswordFields.jsx";
-import {Preview,Ticket,MyToken,clock as queueClock} from "./LiveQueue.jsx";
+import {Preview,Ticket,MyToken,arrivalLabel,clock as queueClock} from "./LiveQueue.jsx";
 import "./live-owner.css";
 import {ServiceCard,ServiceEditor} from "./ServiceEditor.jsx";
 import {Setup,NewBarber,BranchList,BranchForm} from "./OwnerSetup.jsx";
@@ -166,7 +166,7 @@ function safeImageUrl(location) {
 function CustomerVisitTracker({
   visit, salon, barbers, services, payment, reviewed, reviewVisitId, reviewRating, reviewComment,
   setReviewRating, setReviewComment, onSubmitReview, onCancelReview, onStartReview,
-  onClose, onTheWay, onCheckIn, onCancel, onReschedule, onScanQr, onViewHistory,
+  onClose, onTheWay, onLate, onCheckIn, onCancel, onReschedule, onScanQr, onViewHistory,
   busy, error, syncError, lastRefreshAt
 }) {
   const dialogRef = useRef(null);
@@ -250,7 +250,7 @@ function CustomerVisitTracker({
   ];
 
   if(!isTerminal)return <dialog ref={dialogRef} className="customer-tracker-overlay" aria-label="Live queue" onCancel={e=>{e.preventDefault();onClose()}}>
-    <MyToken cover={safeImageUrl(salon)} visit={visit} salon={salon} services={services} close={onClose} travel={onTheWay} arrive={onCheckIn} cancel={onCancel} scan={onScanQr} busy={busy} error={error||syncError} reschedule={onReschedule}/>
+    <MyToken cover={safeImageUrl(salon)} visit={visit} salon={salon} services={services} close={onClose} travel={onTheWay} late={onLate} arrive={onCheckIn} cancel={onCancel} scan={onScanQr} busy={busy} error={error||syncError} reschedule={onReschedule}/>
   </dialog>;
   return (
     <dialog ref={dialogRef} className="customer-tracker-overlay" aria-label="Live visit tracker"
@@ -1263,13 +1263,14 @@ function CustomerWorkspace({
     }
   }
 
-  async function markOnTheWay(visit) {
+  async function markOnTheWay(visit, late=false) {
     setBusy(true);
     setError("");
     setSuccess("");
     try {
-      await request(`/api/engine/visits/${visit.id}/on-the-way`, { method: "POST" });
-      setSuccess("The salon has been notified that you're on the way. You are not marked as physically checked in.");
+      if (late) await request(`/api/engine/visits/${visit.id}/arrival`,{method:"POST",body:JSON.stringify({kind:"late"})});
+      else await request(`/api/engine/visits/${visit.id}/on-the-way`, { method: "POST" });
+      setSuccess(late?"Running late recorded. Your check-in deadline is unchanged.":"The salon has been notified that you're on the way. You are not marked as physically checked in.");
       await refresh();
     } catch (requestError) {
       setError(requestError.message);
@@ -2333,11 +2334,12 @@ function CustomerWorkspace({
 
   if (page === "bookings") {
     const activeVisits = data.visits.filter((visit) =>
-      activeVisitStatuses.has(visit.status) &&
-      !(visit.status === "requested" && visit.appointmentId && !visit.physicalCheckedIn));
+      activeVisitStatuses.has(visit.status) && !visit.metadata?.lifecycle?.reviewedAt &&
+      !(visit.status === "requested" && visit.appointmentId && !visit.physicalCheckedIn && !visit.metadata?.lifecycle?.grace && !visit.metadata?.lifecycle?.deferredAt));
     const activeAppointmentIds = new Set(activeVisits.map((visit) => visit.appointmentId).filter(Boolean));
     const trackedVisit = data.visits.find((visit) => visit.id === trackedVisitId);
     const appointmentDetails = data.appointments.find((appointment) => appointment.id === appointmentDetailsId);
+    const detailVisit = appointmentDetails && data.visits.find(v=>v.appointmentId===appointmentDetails.id);
     const appointmentDetailsSalon = appointmentDetails
       ? salons.find((item) => item.id === appointmentDetails.salonId)
       : null;
@@ -2348,13 +2350,13 @@ function CustomerWorkspace({
       || appointmentDetailsSalon?.timezone || "Asia/Kolkata";
     const activeAppointments = data.appointments.filter((appointment) =>
       !["cancelled", "completed", "no_show"].includes(appointment.status) &&
-      !activeAppointmentIds.has(appointment.id));
+      !activeAppointmentIds.has(appointment.id) && !data.visits.some(v=>v.appointmentId===appointment.id && v.metadata?.lifecycle?.reviewedAt));
     const trackedPayment = trackedVisit && data.payments.find((payment) =>
       readField(payment, "visitId", "visit_id") === trackedVisit.id && payment.status === "paid");
     const trackedAppointment = trackedVisit?.appointmentId
       ? data.appointments.find((appointment) => appointment.id === trackedVisit.appointmentId)
       : null;
-    const canRescheduleTrackedAppointment = trackedAppointment
+    const canRescheduleTrackedAppointment = trackedAppointment && !trackedVisit.physicalCheckedIn
       && !["cancelled", "completed", "no_show"].includes(trackedAppointment.status);
     return (
       <section className="workspace customer-bookings">
@@ -2376,7 +2378,7 @@ function CustomerWorkspace({
                 && visit.estimatedWaitMinutes !== "" && Number.isFinite(waitMinutes);
               const queuePosition = Number(visit.position);
               const hasPosition = visit.position != null && Number.isFinite(queuePosition) && queuePosition > 0;
-              const positionLabel = hasPosition
+              const positionLabel = visit.metadata?.lifecycle?.needsReview?"Awaiting salon review":hasPosition
                 ? queuePosition === 1 ? "Next up" : `${queuePosition - 1} ahead`
                 : "Position unavailable";
               return (
@@ -2384,7 +2386,7 @@ function CustomerWorkspace({
                   <div className="booking-live-card-copy">
                     <p className="booking-live-card-label">
                       {visit.tokenNumber ? `${visit.tokenNumber} · ` : ""}
-                      {visit.channel === "appointment" ? "Appointment visit" : "Live queue"}
+                      {arrivalLabel(visit,"Live queue")}
                     </p>
                     <strong className="booking-live-estimate">
                       {hasWaitEstimate ? `${waitMinutes} min estimated` : "Wait estimate unavailable"}
@@ -2421,7 +2423,7 @@ function CustomerWorkspace({
                       <strong>{salon?.name || "Salon appointment"}</strong>
                       <small>{formatAppointmentSummary(appointmentStartAt, appointmentTimeZone)} · <ServiceName serviceIds={appointment.serviceIds} serviceId={appointment.serviceId} services={data.services} /></small>
                     </span>
-                    <StatusPill status={appointment.status} />
+                    <StatusPill status={arrivalLabel(data.visits.find(v=>v.appointmentId===appointment.id),appointment.status)} />
                   </button>
                 </Card>
               );
@@ -2452,10 +2454,11 @@ function CustomerWorkspace({
               <div className="booking-details-sheet">
                 <div className="booking-details-heading">
                   <strong>{salons.find((item) => item.id === appointmentDetails.salonId)?.name || "Salon appointment"}</strong>
-                  <StatusPill status={appointmentDetails.status} />
+                  <StatusPill status={arrivalLabel(detailVisit,appointmentDetails.status)} />
                 </div>
                 <p>{formatDate(readField(appointmentDetails, "startAt", "startsAt"), { timeZone: appointmentDetailsTimeZone })}</p>
                 <p><ServiceName serviceIds={appointmentDetails.serviceIds} serviceId={appointmentDetails.serviceId} services={data.services} /></p>
+                {detailVisit && <button className="button button-primary" onClick={()=>{setAppointmentDetailsId("");openTracker(detailVisit.id)}}>Track visit & check in</button>}
                 {appointmentDetails.offerSnapshot && <p className="booking-offer-detail">
                   {appointmentDetails.offerSnapshot.name} · Combo price {formatCurrency(appointmentDetails.offerPriceInr ?? appointmentDetails.offerSnapshot.offerPriceInr)}
                 </p>}
@@ -2491,7 +2494,7 @@ function CustomerWorkspace({
             onCancelReview={() => setReviewVisitId("")}
             onStartReview={() => { setReviewVisitId(trackedVisit.id); setError(""); setSuccess(""); }}
             onClose={() => window.history.back()}
-            onTheWay={() => markOnTheWay(trackedVisit)}
+            onTheWay={() => markOnTheWay(trackedVisit)} onLate={() => markOnTheWay(trackedVisit,true)}
             onCheckIn={() => checkInVisit(trackedVisit)}
             onCancel={() => cancelVisit(trackedVisit)}
             onReschedule={canRescheduleTrackedAppointment ? () => {
@@ -2522,7 +2525,7 @@ function CustomerWorkspace({
   }
 
   if (page === "history") {
-    const historicalVisits = data.visits.filter((visit) => !activeVisitStatuses.has(visit.status));
+    const historicalVisits = data.visits.filter((visit) => !activeVisitStatuses.has(visit.status) || visit.metadata?.lifecycle?.reviewedAt);
     const historicalAppointments = data.appointments.filter((appointment) =>
       ["cancelled", "completed", "no_show"].includes(appointment.status));
     const normalizeHistoryStatus = (status) => {
@@ -2538,7 +2541,7 @@ function CustomerWorkspace({
       return (!historyStartDate || key >= historyStartDate) && (!historyEndDate || key <= historyEndDate);
     };
     const visibleVisits = historicalVisits
-      .filter((visit) => normalizeHistoryStatus(visit.status) === historyFilter)
+      .filter((visit) => (visit.metadata?.lifecycle?.reviewedAt?"unserved":normalizeHistoryStatus(visit.status)) === historyFilter)
       .filter((visit) => inDateRange(visit.appointmentAt || visit.completedAt || visit.updatedAt || visit.createdAt))
       .sort((a, b) => new Date(b.completedAt || b.updatedAt || b.createdAt) - new Date(a.completedAt || a.updatedAt || a.createdAt));
     const visibleAppointments = historicalAppointments
@@ -2564,7 +2567,8 @@ function CustomerWorkspace({
           {[
             ["completed", "Completed"],
             ["cancelled", "Cancelled"],
-            ["no_show", "No-show"]
+            ["no_show", "No-show"],
+            ...(historicalVisits.some(v=>v.metadata?.lifecycle?.reviewedAt)?[["unserved","Unserved"]]:[])
           ].map(([status, label]) => (
             <button
               type="button"
@@ -2600,7 +2604,7 @@ function CustomerWorkspace({
                       }
                     }}>
                     <div className="history-card-main">
-                      <div className="visit-title"><div><h2>{salon?.name || "Salon visit"}</h2><p><ServiceName serviceIds={visit.serviceIds} serviceId={visit.serviceId} services={data.services} /></p></div><StatusPill status={visit.status} /></div>
+                      <div className="visit-title"><div><h2>{salon?.name || "Salon visit"}</h2><p><ServiceName serviceIds={visit.serviceIds} serviceId={visit.serviceId} services={data.services} /></p></div><StatusPill status={arrivalLabel(visit,visit.status)} /></div>
                       <p className="muted">{visitDate ? formatDate(visitDate) : "Date unavailable"}</p>
                       {visit.status === "completed" && (payment
                         ? <div className="history-payment-summary"><strong>{formatCurrency(payment.amount ?? payment.amountInr)}</strong><span>Paid at salon · {(payment.method || payment.paymentMethod || "recorded").toUpperCase()}</span></div>
@@ -4513,6 +4517,11 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
   const scopedRecord=item=>item.salonId===salonId && (item.branchId===activeBranch || (!item.branchId&&!salon?.branchId&&branches.length===1));
   const scopedAppointments = data.appointments.filter(scopedRecord);
   const scopedVisits = data.visits.filter(scopedRecord);
+  const exceptions=scopedVisits.filter(v=>activeVisitStatuses.has(v.status) && (v.metadata?.lifecycle?.needsReview ||
+    (v.metadata?.lifecycle?.deferredAt && !v.physicalCheckedIn)));
+  const exceptionLinks=exceptions.map(v=><button className="button button-secondary" key={v.id}
+    onClick={()=>{notificationTarget.current={appointmentId:v.appointmentId};setPage("owner-appointments")}}>
+    {v.customerName||v.customer} · {arrivalLabel(v,v.status)}</button>);
   const liveQueueIds = new Set(queue.map((visit) => visit.id));
   const inServiceVisits = scopedVisits
     .filter(item => !queueBranchId || item.branchId === queueBranchId)
@@ -4999,6 +5008,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
               <button onClick={() => { setVisitMode("walk_in"); setPage("owner-queue"); }}>+ Add walk-in</button>
               <button onClick={() => setPage("owner-qr")}>Scan QR</button>
             </div>
+            {exceptionLinks}
             <div className="o06-title"><h2>Live queue</h2><button onClick={() => setPage("owner-queue")}>View all</button></div>
             <div className="o06-list">
               {dashboardQueue.length === 0 && <p>{queueError ? "Queue unavailable" : queueBusy ? "Loading queue…" : "Queue is clear"}</p>}
@@ -5309,6 +5319,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
           {branches.map(b=><option key={b.id} value={b.id}>{b.name===salon.name?b.name:salon.name+" · "+b.name}</option>)}</select></div>
           <button aria-label="Salon alerts" onClick={()=>setPage("owner-alerts")}><svg viewBox="0 0 24 24"><path d="M3 18h18l-2-5V9a7 7 0 0 0-14 0v4zM9 20q3 5 6 0"/></svg></button></header>
         <div className="lq-sync"><span className={queueError?"bad":""}>◉ {queueError?"Updates interrupted":queueUpdated?"Live updates connected":"Connecting…"}</span><button onClick={loadQueue}>{queueUpdated?"Updated "+clock(queueUpdated):"Refresh"}</button></div>
+        {exceptionLinks}
         <div className="lq-stats">{Object.entries(tabs).map(([id,title])=><button key={id} onClick={()=>{setOwnerQueueTab(id);statusFilter("all")}}><b>{queueUpdated?operationalVisits.filter(v=>group(v)===id).length:"—"}</b>{title}</button>)}</div>
         <div className="lq-actions"><button onClick={()=>{setError("");setVisitMode("walk_in")}}>＋ Add walk-in</button><button onClick={scan}>⛶ Scan QR</button></div>
         <div className="lq-search"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input type="search" aria-label="Search name or token" placeholder="Search name or token" value={ownerQueueSearch} onChange={e=>setOwnerQueueSearch(e.target.value)}/><button aria-label="Filters" aria-expanded={ownerQueueFilterOpen} onClick={()=>setOwnerQueueFilterOpen(!ownerQueueFilterOpen)}><svg viewBox="0 0 24 24"><path d="M2 5h20M2 12h20M2 19h20M7 2v6m10 1v6M9 16v6"/></svg></button></div>
@@ -5346,7 +5357,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
             <span>Token<b>{token(v)}</b></span>
             <span><strong>{v.customer||v.customerName||"Guest"}</strong>
             <small>{v.serviceSnapshot?.filter(Boolean).map(s=>s.name).join(", ")||<ServiceName serviceIds={v.serviceIds} services={data.services}/>} · {source(v)==="App"?"Online":source(v)==="Manual"?"Walk-in":source(v)}</small>
-            <small>Joined {clock(v.createdAt)} · {v.delayedAt&&!active?"Delayed":v.calledAt&&!active?"Called":v.status.replaceAll("_"," ")}</small></span>
+            <small>Joined {clock(v.createdAt)} · {v.delayedAt&&!active?"Delayed":v.calledAt&&!active?"Called":arrivalLabel(v,v.status.replaceAll("_"," "))}</small></span>
             <span>{active?clock(v.startedAt):minutes!=null&&queueUpdated?clock(+queueUpdated+minutes*60000):"Pending"}
             <small>{active?"View details":minutes!=null?minutes+" min wait":"Check arrival"}</small></span></button>
             {first===v&&<button className="lq-next" disabled={busy||!!queueError} onClick={v.calledAt?openVisit:()=>callNext(v)}>{v.calledAt?"Open visit controls":"Call next customer"}</button>}
@@ -5416,7 +5427,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
                 onClick={()=>{setSelectedAppointmentId(item.id);window.scrollTo(0,0)}}>
                 <span><strong>{time} · {item.customer || item.customerName || "Customer"}</strong>
                 <small><ServiceName serviceIds={item.serviceIds} serviceId={item.serviceId} services={services}/>{duration>0 && " · "+duration+" min"}</small></span>
-                <StatusPill status={item.status}/>
+                <StatusPill status={arrivalLabel(scopedVisits.find(v=>v.appointmentId===item.id),item.status)}/>
               </button>;
             })}</div>}
           {salonId && <button type="button" className="o11-add" onClick={()=>{
@@ -5436,6 +5447,10 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
           const serviceIds = selectedAppointment.serviceIds || (selectedAppointment.serviceId ? [selectedAppointment.serviceId] : []);
           const selectedServices = selectedAppointment.serviceSnapshot?.length?selectedAppointment.serviceSnapshot:services.filter((service) => serviceIds.includes(service.id));
           const linked = scopedVisits.find(v=>v.appointmentId===selectedAppointment.id);
+          const life=linked?.metadata?.lifecycle;
+          const updateArrival=kind=>runAction(()=>request(`/api/engine/visits/${linked.id}/arrival`,{
+            method:"POST",body:JSON.stringify({kind}),
+          }),kind==="extend"?"Grace period extended.":"Closing exception reviewed.");
           const arrived = linked?.physicalCheckedIn || ["checked_in","serving","assigned","paused","waiting"].includes(linked?.status);
           const closed = terminalStatuses.includes(selectedAppointment.status) || terminalStatuses.includes(linked?.status);
           const total = selectedAppointment.offerPriceInr ?? selectedAppointment.amountInr ?? (selectedServices.length === serviceIds.length && selectedServices.length ? selectedServices.reduce((sum,item)=>sum+Number(item.priceInr ?? item.price),0) : null);
@@ -5450,7 +5465,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
                 <h1>Appointment</h1>
                 <span aria-hidden="true" />
               </div>
-              <div className="o12-status">{String(selectedAppointment.reference || selectedAppointment.id).slice(0,8).toUpperCase()} · {arrived && !closed ? "Arrived" : selectedAppointment.status?.replaceAll("_"," ")}</div>
+              <div className="o12-status">{String(selectedAppointment.reference || selectedAppointment.id).slice(0,8).toUpperCase()} · {arrivalLabel(linked,selectedAppointment.status?.replaceAll("_"," "))}</div>
               <Feedback error={error} success={success}/>
               <Card className="o12-summary">
                 <strong>{selectedAppointment.customer || selectedAppointment.customerName || "Customer"}</strong>
@@ -5479,9 +5494,13 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
               }}>Reschedule</button>
               <button type="button" className="o12-cancel" disabled={busy || ["cancelled","completed","no_show"].includes(selectedAppointment.status)}
                 onClick={() => { if (window.confirm("Cancel this appointment?")) updateAppointment(selectedAppointment, "cancelled"); }}>Cancel appointment</button>
-              <button type="button" className="o12-checkin" disabled={busy || ["cancelled","completed","no_show"].includes(selectedAppointment.status)}
+              <button type="button" className="o12-checkin" disabled={busy || selectedAppointment.status==="payment_pending" || ["cancelled","completed","no_show"].includes(selectedAppointment.status)}
                 onClick={() => checkInAppointment(selectedAppointment)}>Check in customer</button></>}
-              {arrived && !closed && <button className="o12-checkin" onClick={()=>setPage("owner-queue")}>View queue</button>}
+              {linked && !closed && !arrived && user.role==="owner" && selectedAppointment.status!=="payment_pending" && !life?.deferredAt && !life?.extended &&
+                <button disabled={busy} className="button button-secondary" onClick={()=>updateArrival("extend")}>Extend grace by 10 min</button>}
+              {life?.needsReview && user.role==="owner" && !closed &&
+                <button disabled={busy} className="button button-secondary" onClick={()=>updateArrival("resolve")}>Mark closing exception reviewed</button>}
+              {arrived && !closed && !life?.needsReview && !life?.reviewedAt && <button className="o12-checkin" onClick={()=>setPage("owner-queue")}>View queue</button>}
             </section>
           );
         })()}
@@ -5640,7 +5659,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
              publicQueue.some(v=>v.status==="serving")?publicQueue.filter(v=>v.status==="serving").map(v=><strong key={v.id}>{v.reference}</strong>):<p>No active service</p>}
           </div>
           <h2>Up next</h2>
-          {publicQueue.filter(v=>v.status!=="serving").map(v=><div className="op-row" key={v.id}><span>{v.reference}<small>{v.delayedAt&&!active?"Delayed":v.calledAt&&!active?"Called":v.status.replaceAll("_"," ")}</small></span></div>)}
+          {publicQueue.filter(v=>v.status!=="serving").map(v=><div className="op-row" key={v.id}><span>{v.reference}<small>{v.delayedAt&&!active?"Delayed":v.calledAt&&!active?"Called":arrivalLabel(v,v.status.replaceAll("_"," "))}</small></span></div>)}
           {!ownerPublicError&&<small>Updates automatically every 15 seconds.</small>}
           <button className="op-secondary" style={{marginTop:"auto"}} onClick={()=>boardRef.current.close()}>Exit display</button>
         </div>
@@ -5736,7 +5755,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
                 <option value="appointment_priority">Appointment priority</option>
               </SelectField>
               <Field label="Appointment protection (minutes)" name="appointmentProtectedMinutes" type="number" min="0" value={policy.appointmentProtectedMinutes} onChange={(event) => setPolicy({ ...policy, appointmentProtectedMinutes: event.target.value })} required />
-              <Field label="Early-arrival grace (minutes)" name="graceMinutes" type="number" min="0" value={policy.graceMinutes} onChange={(event) => setPolicy({ ...policy, graceMinutes: event.target.value })} required />
+              <Field label="Appointment grace (minutes)" name="graceMinutes" type="number" min="0" value={policy.graceMinutes} onChange={(event) => setPolicy({ ...policy, graceMinutes: event.target.value })} required />
               <Field label="Late-arrival window (minutes)" name="lateMinutes" type="number" min="0" value={policy.lateMinutes} onChange={(event) => setPolicy({ ...policy, lateMinutes: event.target.value })} required />
               <Field label="Appointment priority window (minutes)" name="appointmentPriorityMinutes" type="number" min="0" value={policy.appointmentPriorityMinutes} onChange={(event) => setPolicy({ ...policy, appointmentPriorityMinutes: event.target.value })} required />
               <button className="button" type="submit" disabled={busy}>{busy ? "Saving…" : "Save scheduling policy"}</button>
@@ -6265,7 +6284,7 @@ function OwnerVisitDetails({record,delay,call,canCall,visit, reference, source, 
       {(arrival||waiting||status==="assigned")&&<div className="ov-line">
         {!visit.delayedAt&&<button className="op-link" disabled={busy} onClick={delay}>Mark delayed</button>}
         <button className="ov-cancel" disabled={busy} onClick={()=>confirmChange("cancelled")}>Cancel token</button>
-        <button className="op-link" disabled={busy} onClick={()=>window.confirm("Mark this visit as a no-show?")&&onUpdate(visit,"no_show")}>No-show</button>
+        <button className="op-link" disabled={busy||!!visit.appointmentId} title={visit.appointmentId?"Unclaimed appointments close automatically":undefined} onClick={()=>window.confirm("Mark this visit as a no-show?")&&onUpdate(visit,"no_show")}>No-show</button>
       </div>}
       {status==="completed"?<button className="ov-primary" onClick={payment?onBack:record}>{payment?"Back to queue":"Record payment"}</button>:!(canCall&&!selected)&&<button className="ov-primary" disabled={busy || (waiting && !selected)} onClick={proceed}>{busy ? "Saving…" : title}</button>}
     </section>

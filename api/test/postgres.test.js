@@ -1,3 +1,4 @@
+import { reconcileSalon } from "../appointment-lifecycle.js";
 import { createPaymentService } from "../payments.js";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -898,6 +899,7 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     assert.equal(familyRevoked.status,401);
     assert.ok(newCookie.startsWith("trimtime_refresh="));
     await routeTest.test("combo appointments persist discounts, Bookings and branch queue tokens", async () => {
+      const repoTick=now=>repositories.transaction(db=>reconcileSalon(db,salonId,now));
       const extra = crypto.randomUUID();
       const serviceIds = [serviceId, extra];
       await pool.query("INSERT INTO services(id,salon_id,branch_id,name,duration_minutes,price_inr) VALUES($1,$2,$3,'Trim',15,150)", [extra,salonId,branchId]);
@@ -941,6 +943,15 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
       assert.deepEqual(attempts.map(r=>r.status).sort(),[201,409]);
       const appointment = await attempts.find(r=>r.status===201).json();
       await checkBooking(appointment.id,token);
+      const {rows:[linked]}=await pool.query("SELECT id FROM visits WHERE appointment_id=$1",[appointment.id]);
+      const arrival=(auth,kind)=>fetch(base+"/api/engine/visits/"+linked.id+"/arrival",{
+        method:"POST",headers:headers(auth),body:JSON.stringify({kind}),
+      });
+      assert.equal((await arrival(customerToken,"late")).status,403);
+      assert.equal((await arrival(token,"extend")).status,403);
+      assert.equal((await arrival(token,"late")).status,200);
+      assert.equal((await arrival(ownerToken,"extend")).status,200);
+      assert.equal((await arrival(ownerToken,"extend")).status,409);
       const normal = await fetch(base+"/api/appointments",{
         method:"POST",headers:headers(await devLogin("+19990000602","customer")),
         body:JSON.stringify({...booking,startAt:"2032-02-03T10:00:00Z"}),
@@ -987,6 +998,17 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
         assert.equal((await payments.verifyPayment(proof)).status,"captured");
         await payments.verifyPayment(proof);
         await checkBooking(order.appointmentId,buyer);
+        if (advance) {
+          const before=await pool.query("SELECT * FROM payment_attempts WHERE id=$1",[order.id]);
+          await repoTick(new Date(Date.parse(input.startAt)+11*60000));
+          await repoTick(new Date("2032-02-06T10:00:00Z"));
+          const {rows:[closed]}=await pool.query(`SELECT a.status,v.status visit_status,v.offer_snapshot
+            FROM appointments a JOIN visits v ON v.appointment_id=a.id WHERE a.id=$1`,[order.appointmentId]);
+          assert.equal(closed.status,"no_show");
+          assert.equal(closed.visit_status,"no_show");
+          assert.equal(closed.offer_snapshot.offerPriceInr,350);
+          assert.deepEqual((await pool.query("SELECT * FROM payment_attempts WHERE id=$1",[order.id])).rows,before.rows);
+        }
       }
     });
   });

@@ -43,7 +43,7 @@ export async function pgCapacity(db,salon,branch,exclude,skipVisit,override){
   if(!config)return ()=>true;
   if(!branch)return ()=>false;
   const rows=await db.query(`SELECT id AS key,NULL::uuid AS visit,starts_at AS start,COALESCE(ends_at,starts_at+interval '30 minutes') AS end_time,0 AS minutes
-    FROM appointments WHERE salon_id=$1 AND (branch_id=$2 OR branch_id IS NULL) AND status NOT IN ('completed','cancelled','no_show')
+    FROM reserved_appointments WHERE salon_id=$1 AND (branch_id=$2 OR branch_id IS NULL) AND status NOT IN ('completed','cancelled','no_show')
     AND COALESCE(ends_at,starts_at+interval '30 minutes')>now()
     UNION ALL SELECT COALESCE(v.appointment_id,v.id),v.id,v.started_at,NULL,
       COALESCE((SELECT SUM(COALESCE((vs.booked_service->>'durationMinutes')::int,s.duration_minutes)) FROM visit_services vs JOIN services s ON s.id=vs.service_id WHERE vs.visit_id=v.id),30)+COALESCE(v.duration_extension_minutes,0)

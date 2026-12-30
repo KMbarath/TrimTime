@@ -4,7 +4,7 @@ import "./business-hours.css";
 const days=["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
 const defaults={opensAt:"09:00",closesAt:"21:00"};
 const times=({opensAt,closesAt})=>({opensAt,closesAt});
-const valid=p=>p.opensAt && p.closesAt && p.opensAt<p.closesAt;
+const valid=p=>p.opensAt && p.closesAt && p.opensAt!==p.closesAt;
 
 function TimePair({period,label,change,disabled,common}){
   return ["opensAt","closesAt"].map((key,index)=>{
@@ -37,7 +37,7 @@ export default function BusinessHours({initial,onSave,onBack,busy,branch}){
     setWeek(old=>old.map((d,j)=>j===i?{...d,...changes}:d));
   }
   function apply(){
-    if(!valid(common))return setError("Choose a closing time after opening.");
+    if(!valid(common))return setError("Choose a different closing time.");
     if(week.some(d=>d.periods.length>1)&&!window.confirm("Replace split shifts with these hours on all seven days?"))return;
     setError("");
     setWeek(week.map(d=>({...d,open:true,periods:[common]})));
@@ -50,7 +50,7 @@ export default function BusinessHours({initial,onSave,onBack,busy,branch}){
       if(!d.open)continue;
       const sorted=[...d.periods].sort((a,b)=>a.opensAt.localeCompare(b.opensAt));
       for(const [j,p] of sorted.entries()){
-        if(!valid(p))return setError(days[i]+" needs a closing time after opening.");
+        if(!valid(p))return setError(days[i]+" needs a different closing time.");
         if(j&&sorted[j-1].closesAt>p.opensAt)return setError(days[i]+" has overlapping hours.");
         hours.push({...p,weekday:d.weekday});
       }

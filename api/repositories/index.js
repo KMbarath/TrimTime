@@ -1,3 +1,4 @@
+import {lockSalon,enqueue} from "../appointment-lifecycle.js";
 import {pgCapacity,checkPgVisit} from "../capacity.js";
 import {APPOINTMENT_SLOT_INTERVAL_MINUTES,validateTransition} from "../scheduling.js";
 import pg from "pg";
@@ -35,6 +36,11 @@ export function createRepositories(databaseUrl, options = {}) {
       error.status = 403;
       throw error;
     }
+  }
+
+  async function lockBooking(db,id) {
+    const {rows:[booking]}=await db.query("SELECT salon_id FROM appointments WHERE id=$1",[id]);
+    if (booking) await lockSalon(db,booking.salon_id);
   }
 
   async function availableAppointmentSlots(executor, {
@@ -103,12 +109,12 @@ export function createRepositories(databaseUrl, options = {}) {
     const durationMinutes = services.rows.reduce((total, service) => total + Number(booked.find(x=>x.id===service.id)?.durationMinutes??service.duration_minutes), 0);
     const result = await executor.query(
       `WITH request AS (
-         SELECT $1::uuid AS salon_id,$2::uuid AS branch_id,$3::date AS booking_date,
+         SELECT $1::uuid AS salon_id,$2::uuid AS branch_id,$3::date-offset_days AS booking_date,
                 $4::uuid[] AS service_ids,$5::integer AS duration_minutes,$6::uuid AS barber_id,
-                $7::text AS timezone,$8::uuid AS exclude_appointment_id
+                $7::text AS timezone,$8::uuid AS exclude_appointment_id FROM generate_series(0,1) offset_days
        ),
       operating_hours AS (
-        SELECT request.salon_id,request.branch_id,hours.opens_at,hours.closes_at
+        SELECT request.booking_date,request.salon_id,request.branch_id,hours.opens_at,hours.closes_at
         FROM request
         JOIN salon_working_hours hours
           ON hours.salon_id=request.salon_id
@@ -120,7 +126,7 @@ export function createRepositories(databaseUrl, options = {}) {
                AND branch_hours.branch_id=request.branch_id
            ))
         UNION ALL
-        SELECT request.salon_id,request.branch_id,time '00:00',time '23:59'
+        SELECT request.booking_date,request.salon_id,request.branch_id,time '00:00',time '23:59'
         FROM request
         WHERE NOT EXISTS (
           SELECT 1 FROM salon_working_hours hours
@@ -138,10 +144,11 @@ export function createRepositories(databaseUrl, options = {}) {
        candidates AS (
          SELECT barber.id AS barber_id,barber.name AS barber_name,
                (request.booking_date+GREATEST(sched.starts_at,operating_hours.opens_at)) AT TIME ZONE request.timezone AS opens_at,
-               (request.booking_date+LEAST(sched.ends_at,operating_hours.closes_at)) AT TIME ZONE request.timezone AS closes_at,
+               LEAST(request.booking_date+sched.ends_at+(sched.ends_at<sched.starts_at)::int*interval '1 day',
+                     request.booking_date+operating_hours.closes_at+(operating_hours.closes_at<operating_hours.opens_at)::int*interval '1 day') AT TIME ZONE request.timezone AS closes_at,
                 request.duration_minutes,request.service_ids
          FROM request
-        JOIN operating_hours ON true
+        JOIN operating_hours ON operating_hours.booking_date=request.booking_date
          JOIN barbers barber ON barber.salon_id=request.salon_id AND barber.active=true
          JOIN barber_schedules sched ON sched.barber_id=barber.id
          WHERE sched.weekday=EXTRACT(DOW FROM request.booking_date)::integer
@@ -171,10 +178,10 @@ export function createRepositories(databaseUrl, options = {}) {
        )
        SELECT slots.barber_id,slots.barber_name,slots.start_at,slots.end_at,slots.duration_minutes
        FROM slots
-       WHERE slots.start_at>=now()
+       WHERE slots.start_at>=now() AND (slots.start_at AT TIME ZONE $7)::date=$3::date
          AND NOT EXISTS (
-           SELECT 1 FROM appointments appointment
-           WHERE appointment.id IS DISTINCT FROM (SELECT exclude_appointment_id FROM request)
+           SELECT 1 FROM reserved_appointments appointment
+           WHERE appointment.id IS DISTINCT FROM $8::uuid
              AND appointment.barber_id=slots.barber_id
              AND appointment.status NOT IN ('cancelled','no_show','completed')
              AND appointment.starts_at<slots.end_at
@@ -362,8 +369,9 @@ export function createRepositories(databaseUrl, options = {}) {
                 ) AS "verifiedReviewCount",
                 (
                   SELECT CASE WHEN COUNT(*)=0 THEN NULL::boolean
-                    ELSE BOOL_OR(hours.opens_at <= local_clock.current_time
-                      AND hours.closes_at > local_clock.current_time)
+                    ELSE BOOL_OR(CASE WHEN hours.weekday=local_clock.current_weekday
+                      THEN hours.opens_at<=local_clock.current_time AND (hours.closes_at>local_clock.current_time OR hours.closes_at<hours.opens_at)
+                      ELSE hours.closes_at>local_clock.current_time END)
                     END
                   FROM salon_working_hours hours
                   CROSS JOIN LATERAL (
@@ -371,7 +379,7 @@ export function createRepositories(databaseUrl, options = {}) {
                            EXTRACT(DOW FROM now() AT TIME ZONE COALESCE(b.timezone,s.timezone))::integer AS current_weekday
                   ) local_clock
                   WHERE hours.salon_id=s.id
-                    AND hours.weekday=local_clock.current_weekday
+                    AND (hours.weekday=local_clock.current_weekday OR (hours.opens_at>hours.closes_at AND (hours.weekday+1)%7=local_clock.current_weekday))
                     AND (
                       hours.branch_id=b.id
                       OR (hours.branch_id IS NULL AND NOT EXISTS (
@@ -387,10 +395,10 @@ export function createRepositories(databaseUrl, options = {}) {
                     AND (b.id IS NULL OR barber.branch_id IS NULL OR barber.branch_id=b.id)
                     AND EXISTS (
                       SELECT 1 FROM barber_schedules schedule
-                      WHERE schedule.barber_id=barber.id
-                        AND schedule.weekday=EXTRACT(DOW FROM now() AT TIME ZONE COALESCE(b.timezone,s.timezone))::integer
-                        AND schedule.starts_at <= (now() AT TIME ZONE COALESCE(b.timezone,s.timezone))::time
-                        AND schedule.ends_at > (now() AT TIME ZONE COALESCE(b.timezone,s.timezone))::time
+                      CROSS JOIN LATERAL (SELECT now() AT TIME ZONE COALESCE(b.timezone,s.timezone) t) clock
+                      CROSS JOIN LATERAL (VALUES(t::date),(t::date-1)) dates(d)
+                      WHERE schedule.barber_id=barber.id AND schedule.weekday=extract(dow from d)
+                        AND d+schedule.starts_at<=t AND d+schedule.ends_at+(schedule.ends_at<schedule.starts_at)::int*interval '1 day'>t
                     )
                     AND NOT EXISTS (
                       SELECT 1 FROM barber_breaks break_period
@@ -536,7 +544,7 @@ export function createRepositories(databaseUrl, options = {}) {
              FROM jsonb_array_elements($2::jsonb) entry
            )
            SELECT appointment.id
-           FROM appointments appointment
+           FROM reserved_appointments appointment
            JOIN salons salon ON salon.id=appointment.salon_id
            LEFT JOIN salon_branches branch ON branch.id=$3
            WHERE appointment.barber_id=$1
@@ -544,11 +552,11 @@ export function createRepositories(databaseUrl, options = {}) {
              AND appointment.starts_at>=now()
              AND NOT EXISTS(
                SELECT 1 FROM requested period
-               WHERE period.weekday=EXTRACT(DOW FROM (appointment.starts_at AT TIME ZONE COALESCE(branch.timezone,salon.timezone)))::integer
-                 AND period.starts_at<=(appointment.starts_at AT TIME ZONE COALESCE(branch.timezone,salon.timezone))::time
-                 AND period.ends_at>=(COALESCE(appointment.ends_at,appointment.starts_at+interval '30 minutes') AT TIME ZONE COALESCE(branch.timezone,salon.timezone))::time
-                 AND (appointment.starts_at AT TIME ZONE COALESCE(branch.timezone,salon.timezone))::date
-                     =(COALESCE(appointment.ends_at,appointment.starts_at+interval '30 minutes') AT TIME ZONE COALESCE(branch.timezone,salon.timezone))::date
+               CROSS JOIN LATERAL (SELECT coalesce(branch.timezone,salon.timezone) tz) zone
+               CROSS JOIN LATERAL (VALUES((appointment.starts_at AT TIME ZONE tz)::date),((appointment.starts_at AT TIME ZONE tz)::date-1)) dates(d)
+               WHERE period.weekday=extract(dow FROM d)
+                 AND (d+period.starts_at) AT TIME ZONE tz<=appointment.starts_at
+                 AND (d+period.ends_at+(period.ends_at<period.starts_at)::int*interval '1 day') AT TIME ZONE tz>=coalesce(appointment.ends_at,appointment.starts_at+interval '30 minutes')
              )
            LIMIT 1`,
           [barberId,JSON.stringify(periods),branchId],
@@ -579,7 +587,7 @@ export function createRepositories(databaseUrl, options = {}) {
         await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",[`salon:${barber.rows[0].salon_id}:queue`]);
         const conflict=await client.query(`SELECT 1 FROM barber_leaves WHERE barber_id=$1 AND starts_at<$3 AND ends_at>$2
           UNION ALL SELECT 1 FROM barber_breaks WHERE barber_id=$1 AND starts_at<$3 AND ends_at>$2
-          UNION ALL SELECT 1 FROM appointments WHERE barber_id=$1 AND starts_at<$3 AND ends_at>$2 AND status NOT IN ('cancelled','completed','no_show') LIMIT 1`,[barberId,period.start,period.end]);
+          UNION ALL SELECT 1 FROM reserved_appointments WHERE barber_id=$1 AND starts_at<$3 AND ends_at>$2 AND status NOT IN ('cancelled','completed','no_show') LIMIT 1`,[barberId,period.start,period.end]);
         if(conflict.rowCount) throw Object.assign(new Error("Conflicts with an appointment or time away"),{status:409});
         const result=await client.query("INSERT INTO barber_leaves(barber_id,starts_at,ends_at,reason) VALUES($1,$2,$3,$4) RETURNING *",
           [barberId,period.start,period.end,period.reason||null]);
@@ -791,7 +799,7 @@ export function createRepositories(databaseUrl, options = {}) {
           `SELECT id FROM visits WHERE salon_id=$1
            AND (($2::uuid IS NOT NULL AND customer_id=$2)
              OR ($2::uuid IS NULL AND customer_name=$3))
-           AND status NOT IN ('completed','cancelled','no_show') LIMIT 1`,
+           AND (metadata->'lifecycle' ?| ARRAY['reviewedAt','needsReview']) IS NOT TRUE AND status NOT IN ('completed','cancelled','no_show') LIMIT 1`,
           [record.salonId,record.customerId||null,record.customer||record.customerName||null],
         );
         if (duplicate.rowCount) { const error=new Error("Customer already has an active visit"); error.status=409; throw error; }
@@ -867,7 +875,10 @@ export function createRepositories(databaseUrl, options = {}) {
         return appointment;
       }),
       cancel: (id, actorId = null) => transaction(async (client) => {
-        await client.query("SELECT id FROM appointments WHERE id=$1 FOR UPDATE", [id]);
+        await lockBooking(client,id);
+        const {rows:[booking]}=await client.query("SELECT status FROM appointments WHERE id=$1 FOR UPDATE",[id]);
+        if (["completed","no_show"].includes(booking?.status) || (await client.query("SELECT 1 FROM visits WHERE appointment_id=$1 AND status IN ('serving','paused')",[id])).rowCount)
+          throw Object.assign(Error("Appointment can no longer be cancelled"),{status:409});
         const result=await client.query("UPDATE appointments SET status='cancelled',updated_at=now() WHERE id=$1 RETURNING *",[id]);
         if (!result.rowCount) { const error=new Error("Appointment not found"); error.status=404; throw error; }
         const visits=await client.query("UPDATE visits SET status='cancelled',updated_at=now() WHERE appointment_id=$1 RETURNING id",[id]);
@@ -876,10 +887,11 @@ export function createRepositories(databaseUrl, options = {}) {
         return result.rows[0];
       }),
       reschedule: (id, record, actorId = null) => transaction(async (client) => {
+        await lockBooking(client,id);
         const current=await client.query("SELECT * FROM appointments WHERE id=$1 FOR UPDATE",[id]);
         if (!current.rowCount) { const error=new Error("Appointment not found"); error.status=404; throw error; }
         const appointment=current.rows[0];
-        if (["cancelled","completed","no_show"].includes(appointment.status)) {
+        if (["cancelled","completed","no_show","payment_pending"].includes(appointment.status)) {
           const error=new Error("Terminal appointments cannot be rescheduled"); error.status=409; throw error;
         }
         const start=record.startAt||record.startsAt;
@@ -896,6 +908,10 @@ export function createRepositories(databaseUrl, options = {}) {
           const error=new Error("One or more unique service ids are required"); error.status=400; throw error;
         }
         const branchId=record.branchId||appointment.branch_id||null;
+        if (branchId!==appointment.branch_id) throw Object.assign(Error("Reschedule within the original branch"),{status:409});
+        const sameServices=serviceIds.length===appointment.service_ids?.length && serviceIds.every(id=>appointment.service_ids.includes(id));
+        if (!sameServices && (appointment.offer_id || (await client.query("SELECT 1 FROM payment_attempts WHERE appointment_id=$1",[id])).rowCount))
+          throw Object.assign(Error("Preserve the original booked services"),{status:409});
         const barberId=Object.hasOwn(record,"barberId") ? record.barberId||null : appointment.barber_id;
         const bookingDate=await client.query(
           `SELECT to_char(($3::timestamptz AT TIME ZONE COALESCE(branch.timezone,salon.timezone))::date,'YYYY-MM-DD') AS date
@@ -919,9 +935,11 @@ export function createRepositories(databaseUrl, options = {}) {
         );
         for (const visit of linkedVisits.rows) {
           await client.query(
-            "UPDATE visits SET branch_id=$2,assigned_barber_id=$3,appointment_at=$4,updated_at=now() WHERE id=$1",
+            "UPDATE visits SET branch_id=$2,assigned_barber_id=$3,appointment_at=$4,metadata=metadata-'lifecycle',status='requested',called_at=NULL,turn_alert_at=NULL,last_eta=NULL,updated_at=now() WHERE id=$1",
             [visit.id,availability.branchId,slot.barberId,slot.startAt],
           );
+          await enqueue(client,{...visit,branch_id:availability.branchId});
+          if (sameServices) continue;
           await client.query("DELETE FROM visit_services WHERE visit_id=$1",[visit.id]);
           for (const serviceId of serviceIds) {
             await client.query("INSERT INTO visit_services(visit_id,service_id) VALUES($1,$2)",[visit.id,serviceId]);
@@ -934,8 +952,10 @@ export function createRepositories(databaseUrl, options = {}) {
         return updated.rows[0];
       }),
       setStatus: (id,status,actorId = null) => transaction(async (client) => {
+        await lockBooking(client,id);
+        if (status==="no_show") throw Object.assign(Error("Unclaimed appointments close automatically"),{status:409});
         const current=await client.query("SELECT status FROM appointments WHERE id=$1 FOR UPDATE",[id]);
-        if (["completed","cancelled","no_show"].includes(current.rows[0]?.status)) {
+        if (["payment_pending","completed","cancelled","no_show"].includes(current.rows[0]?.status)) {
           throw Object.assign(new Error("Appointment is terminal"),{status:409});
         }
         const result=await client.query("UPDATE appointments SET status=$2,updated_at=now() WHERE id=$1 RETURNING *",[id,status]);
@@ -957,7 +977,7 @@ export function createRepositories(databaseUrl, options = {}) {
         if (record.appointmentId && !(await client.query("SELECT 1 FROM appointments WHERE id=$1 AND salon_id=$2",[record.appointmentId,record.salonId])).rowCount) { const error=new Error("Appointment not found in salon"); error.status=400; throw error; }
         await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",[`${record.salonId}:${record.customer}`]);
         const duplicate=await client.query(
-          `SELECT id FROM visits WHERE salon_id=$1 AND customer_name=$2 AND status NOT IN ('completed','cancelled','no_show') LIMIT 1`,
+          `SELECT id FROM visits WHERE salon_id=$1 AND customer_name=$2 AND (metadata->'lifecycle' ?| ARRAY['reviewedAt','needsReview']) IS NOT TRUE AND status NOT IN ('completed','cancelled','no_show') LIMIT 1`,
           [record.salonId,record.customer || record.customerName]);
         if (duplicate.rowCount) { const error=new Error("Customer already has an active visit"); error.status=409; throw error; }
         const result=await client.query(

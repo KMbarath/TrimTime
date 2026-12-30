@@ -75,10 +75,10 @@ export function waitingEstimate(data, visit) {
 export function sortedQueue(data, salonId) {
   const salonPolicy = normalizePolicy((data.salonPolicies || []).find((policy) => policy.salonId === salonId)?.policy);
   const entries = (data.visits || []).filter((visit) =>
-    visit.salonId === salonId && ["waiting", "checked_in", "assigned", "on_the_way", "serving", "paused"].includes(visit.status));
+    visit.salonId === salonId && (!visit.metadata?.lifecycle?.deferredAt || visit.physicalCheckedIn) && ["waiting", "checked_in", "assigned", "on_the_way", "serving", "paused"].includes(visit.status));
   return entries.sort((a, b) => {
-    const aAppointment = a.channel === "appointment" || a.appointmentId;
-    const bAppointment = b.channel === "appointment" || b.appointmentId;
+    const aAppointment = !a.metadata?.lifecycle?.deferredAt && Boolean(a.channel === "appointment" || a.appointmentId);
+    const bAppointment = !b.metadata?.lifecycle?.deferredAt && Boolean(b.channel === "appointment" || b.appointmentId);
     if (salonPolicy.type === "appointment_priority" && aAppointment !== bAppointment) return aAppointment ? -1 : 1;
     if (salonPolicy.type === "hybrid" && aAppointment !== bAppointment) {
       const minutesUntilA = aAppointment ? (new Date(a.appointmentAt).getTime() - Date.now()) / 60000 : Infinity;
@@ -86,7 +86,8 @@ export function sortedQueue(data, salonId) {
       if (minutesUntilA <= salonPolicy.appointmentPriorityMinutes || minutesUntilB <= salonPolicy.appointmentPriorityMinutes)
         return minutesUntilA - minutesUntilB;
     }
-    return new Date(a.createdAt) - new Date(b.createdAt);
+    const joined = v => new Date(v.metadata?.lifecycle?.deferredAt ? v.checkedInAt : v.createdAt);
+    return joined(a) - joined(b);
   });
 }
 

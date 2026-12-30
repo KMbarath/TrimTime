@@ -75,7 +75,32 @@ export function Ticket({visit,branch,salon,services,back}){
     <div className="lf-grid"><button onClick={share}>↗ Share token</button><button onClick={()=>window.print()}>▣ Print token</button></div>
     {message&&<small>{message}</small>}<button className="lf-purple" onClick={back}>Back to live queue</button></section>
 }
-export function MyToken({cover,visit,salon,services,close,travel,arrive,cancel,scan,busy,error,reschedule}){
+export function arrivalLabel(v, fallback) {
+  if (!v?.appointmentId) return fallback;
+  const life=v.metadata?.lifecycle;
+  if (["cancelled","completed","no_show"].includes(v.status)) return v.status==="no_show"?"No-show":v.status;
+  if (["serving","paused"].includes(v.status)) return "In service";
+  if (life?.needsReview) return "Awaiting salon review";
+  if (life?.reviewedAt) return "Reviewed at closing";
+  if (v.physicalCheckedIn) return life?.deferredAt?"Late arrival · Waiting":v.status==="waiting"?"Waiting":"Arrived";
+  if (life?.deferredAt) return "Deferred";
+  if (life?.grace) return "Grace period";
+  if (life?.runningLate) return "Running late";
+  return v.status==="on_the_way"?"On my way":"Upcoming";
+}
+
+export function ArrivalNote({visit}) {
+  const life=visit?.metadata?.lifecycle;
+  if (!life) return null;
+  const time=value=>new Date(value).toLocaleTimeString([], {hour:"numeric",minute:"2-digit",timeZone:life.timezone,timeZoneName:"short"});
+  if (life.needsReview || life.reviewedAt) return <p>You checked in before closing. Contact the salon about your unserved booking.</p>;
+  if (life.deferredAt) return <p>{visit.physicalCheckedIn
+    ? "You joined the end of the queue at check-in. Your original token stays the same."
+    : "Reserved priority ended. Check in before "+time(life.closing)+" to join the end of the queue. Service depends on availability."}</p>;
+  return !visit.physicalCheckedIn && life.deadline ? <p>Check in by {time(life.deadline)} to keep appointment priority.</p> : null;
+}
+
+export function MyToken({cover,visit,salon,services,close,travel,late,arrive,cancel,scan,busy,error,reschedule}){
   const [data,failed,reload]=useQueue(visit.salonId,visit.branchId);
   useEffect(()=>{reload()},[visit.status]);
   const [leaving,confirmLeave]=useState(false);
@@ -88,22 +113,23 @@ export function MyToken({cover,visit,salon,services,close,travel,arrive,cancel,s
   const active=["serving","paused"].includes(status);
   return <section className="lf lf-token customer-token">
     <header><button onClick={close} aria-label="Back to bookings">‹</button><h2>Live queue</h2>
-      <small role="status">{failed?"Disconnected":mine?"Live":"Updating"}</small></header>
+      <small role="status">{failed?"Disconnected":visit.metadata?.lifecycle?.deferredAt&&!visit.physicalCheckedIn?"Deferred":mine?"Live":"Updating"}</small></header>
     <div className="token-salon">
       <div className="token-cover">{cover&&<img alt="" src={cover}/>}</div>
       <div><b>{data?.name||salon?.name}</b>
       <small>{data?.branch||data?.address||salon?.address}</small>
-      <small>{items.map(s=>s.name).join(", ")} · {items.reduce((n,s)=>n+Number(s.durationMinutes??s.duration??0),0)} min · ₹{items.reduce((n,s)=>n+Number(s.priceInr??s.price),0)}</small></div>
+      <small>{items.map(s=>s.name).join(", ")} · {items.reduce((n,s)=>n+Number(s.durationMinutes??s.duration??0),0)} min · ₹{visit.offerPriceInr??items.reduce((n,s)=>n+Number(s.priceInr??s.price),0)}</small></div>
     </div>
     <section className="lf-hero">
       <b>Your token</b><strong>{token(visit.tokenNumber)}</strong>
-      <span>{visit.customer||visit.customerName} · {mine?.delayed?"Delayed":mine?.called&&["checked_in","waiting"].includes(status)?"Called":label(status)}</span>
+      <span>{visit.customer||visit.customerName} · {mine?.delayed?"Delayed":mine?.called&&["checked_in","waiting"].includes(status)?"Called":arrivalLabel(visit,label(status))}</span>
       <div className="token-stats">
         <span><b>{mine?.ahead??"—"}</b> ahead of you</span>
         <span>{active?"Started":"Est. wait"}<b>{active?clock(visit.startedAt):wait(mine?.minutes)}</b></span>
       </div>
       {!active&&<small>Estimated start · {eta(data,mine?.minutes)}</small>}
     </section>
+    <ArrivalNote visit={visit}/>
     <div className="token-serving">Now serving <b>{data?.serving.map(s=>token(s.token)).join(", ")||"—"}</b></div>
     {!active&&mine&&<section className="token-line">
       <h3>Queue ahead of you</h3>
@@ -116,6 +142,8 @@ export function MyToken({cover,visit,salon,services,close,travel,arrive,cancel,s
     </section>}
     <small role="status">{failed?"Disconnected · Last known estimates":!active&&mine?.minutes!=null&&mine.minutes<=10?"Your turn is close. Please be ready.":"Keep this page open for queue updates."}</small>
     {error&&<p role="alert">{error}</p>}
+    {visit.appointmentId && !visit.physicalCheckedIn && !visit.metadata?.lifecycle?.deferredAt && !visit.metadata?.lifecycle?.runningLate &&
+      <button className="lf-light" disabled={busy} onClick={late}>Running late</button>}
     {status==="requested"&&<button className="lf-yellow" disabled={busy} onClick={travel}>I’m on my way</button>}
     {["requested","on_the_way"].includes(status)&&<div className="lf-grid"><button disabled={busy} className="lf-purple" onClick={arrive}>I've arrived</button><button onClick={scan}>Scan salon QR</button></div>}
     {dest&&<a className="lf-light" href={"https://www.google.com/maps/dir/?api=1&destination="+encodeURIComponent(dest)} target="_blank" rel="noreferrer">Get directions</a>}
