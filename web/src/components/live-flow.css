@@ -66,6 +66,13 @@ dialog.customer-tracker-overlay:has(.customer-token),
   .lf-red { background: transparent; border:0; color:var(--danger); }
   .lf-hero { background:var(--navy); color:var(--paper); gap:5px; padding:16px; }
   .lf-hero small { color:var(--cream); }
+  .token-staff-overview { display:grid; gap:6px; margin-bottom:5px; padding:8px 10px; border:1px solid color-mix(in srgb,var(--paper) 22%,transparent); border-radius:10px; text-align:left; }
+  .token-staff-overview>b { font-size:.8rem; }
+  .token-staff-overview>span,.token-barber-card>span { color:var(--cream); font-size:.74rem; font-variant-numeric:tabular-nums; }
+  .token-barber-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; }
+  .token-barber-card { display:grid; align-content:start; gap:3px; min-width:0; padding:7px; border-radius:8px; background:color-mix(in srgb,var(--paper) 9%,transparent); }
+  .token-barber-card>b { overflow-wrap:anywhere; font-size:.75rem; }
+  .token-barber-card>span { overflow-wrap:anywhere; }
   .lf-hero>strong { font-size:clamp(40px,13vw,56px); line-height:1.08; letter-spacing:-.03em; }
   .lf-row { background:var(--paper); border:1px solid var(--line); padding:9px 12px; border-radius:11px; }
   .lf-row b { color:var(--ink); padding:0; background:none; font-size:17px; }

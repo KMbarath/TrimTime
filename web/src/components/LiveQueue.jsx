@@ -126,12 +126,16 @@ export function MyToken({cover,visit,salon,services,close,travel,late,arrive,can
   const status=mine?.status||visit.status;
   const startedAt=visit.startedAt||visit.started_at;
   const [timerNow,setTimerNow]=useState(()=>Date.now());
+  const servingClockKey=data?.barbers?.map(item=>
+    [item.id,item.status,item.token,item.startedAt,item.durationMinutes].join(":")).join("|")||"";
   useEffect(()=>{
-    if(status!=="serving"||!startedAt)return undefined;
+    const hasRunningTimer=(status==="serving"&&startedAt)||
+      data?.barbers?.some(item=>item.status==="serving"&&item.startedAt);
+    if(!hasRunningTimer)return undefined;
     setTimerNow(Date.now());
     const timer=window.setInterval(()=>setTimerNow(Date.now()),1000);
     return()=>window.clearInterval(timer);
-  },[status,startedAt]);
+  },[status,startedAt,servingClockKey]);
   const startedAtMs=startedAt?Date.parse(startedAt):NaN;
   const plannedSeconds=items.reduce((total,item)=>
     total+Math.max(0,Number(item.durationMinutes??item.duration)||0)*60,0)
@@ -144,6 +148,13 @@ export function MyToken({cover,visit,salon,services,close,travel,late,arrive,can
   const servingAhead=mine&&!["serving","paused"].includes(status)?data.serving:[];
   const ahead=[...servingAhead.map(item=>({...item,queueState:"In service"})),
     ...waitingAhead.map(item=>({...item,queueState:"Waiting"}))];
+  const serviceTime=item=>{
+    if(item.status==="paused")return "Paused";
+    if(!item.startedAt||item.durationMinutes==null)return "Time unavailable";
+    const seconds=Math.max(0,Number(item.durationMinutes)*60-
+      Math.max(0,Math.floor((timerNow-Date.parse(item.startedAt))/1000)));
+    return countdownLabel(seconds);
+  };
   const [expanded,setExpanded]=useState(false);
   const active=["serving","paused"].includes(status);
   return <section className="lf lf-token customer-token">
@@ -156,6 +167,27 @@ export function MyToken({cover,visit,salon,services,close,travel,late,arrive,can
       <small>{items.map(s=>s.name).join(", ")} · {items.reduce((n,s)=>n+Number(s.durationMinutes??s.duration??0),0)} min · ₹{visit.offerPriceInr??items.reduce((n,s)=>n+Number(s.priceInr??s.price),0)}</small></div>
     </div>
     <section className="lf-hero">
+      <div className="token-staff-overview">
+        <b>{data?.barberCount!=null
+          ?`${data.barberCount} ${data.barberCount===1?"barber":"barbers"} at this salon`
+          :"Barbers at this salon"}</b>
+        <div className="token-barber-grid">
+          {data?.barbers?.length
+            ?data.barbers.map((barber,index)=><div className="token-barber-card" key={barber.id||index}>
+                <b>{barber.name||`Barber ${index+1}`}</b>
+                {barber.status==="serving"
+                  ?<span>{token(barber.token)} · {serviceTime(barber)}</span>
+                  :barber.status==="paused"
+                    ?<span>{token(barber.token)} · Service paused</span>
+                    :barber.status==="break"
+                      ?<span>On break</span>
+                      :barber.status==="leave"
+                        ?<span>On leave</span>
+                        :<span>Not serving</span>}
+              </div>)
+            :<span>Barber details unavailable</span>}
+        </div>
+      </div>
       <b>Your token</b><strong>{token(visit.tokenNumber)}</strong>
       <span>{visit.customer||visit.customerName} · {mine?.delayed?"Delayed":mine?.called&&["checked_in","waiting"].includes(status)?"Called":arrivalLabel(visit,label(status))}</span>
       <div className="token-stats">

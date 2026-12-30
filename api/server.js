@@ -3737,6 +3737,8 @@ if (postgresMode) {
     else assert(req.auth.role==="customer","Forbidden",403);
     const db=pgRepositories.pool;
     const info=await db.query(`SELECT s.name,b.name branch,b.address,b.latitude,b.longitude,
+      (SELECT count(*)::integer FROM barbers barber WHERE barber.salon_id=s.id AND barber.active=true
+        AND (barber.branch_id IS NULL OR barber.branch_id=b.id)) AS "barberCount",
       EXISTS(SELECT 1 FROM salon_working_hours h CROSS JOIN LATERAL (VALUES(local_time::date),(local_time::date-1)) dates(d)
         WHERE h.branch_id=b.id AND h.weekday=extract(dow FROM d)
         AND local_time>=d+h.opens_at AND local_time<d+h.closes_at+(h.closes_at<h.opens_at)::int*interval '1 day') AS open,
@@ -3747,6 +3749,16 @@ if (postgresMode) {
       WHERE s.id=$1 AND b.id=$2 AND s.status='active' AND coalesce(to_jsonb(b)->>'status','active')='active'
       AND coalesce(to_jsonb(b)->>'active','true')='true'`,[salon,branch]);
     assert(info.rowCount,"Branch unavailable",404);
+    const barberRows=await db.query(`SELECT barber.id,barber.name,
+      EXISTS(SELECT 1 FROM barber_breaks period WHERE period.barber_id=barber.id
+        AND period.starts_at<=now() AND period.ends_at>now()) AS on_break,
+      EXISTS(SELECT 1 FROM barber_leaves period WHERE period.barber_id=barber.id
+        AND period.starts_at<=now() AND period.ends_at>now() AND lower(coalesce(period.reason,''))='break') AS leave_break,
+      EXISTS(SELECT 1 FROM barber_leaves period WHERE period.barber_id=barber.id
+        AND period.starts_at<=now() AND period.ends_at>now() AND lower(coalesce(period.reason,''))<>'break') AS on_leave
+      FROM barbers barber WHERE barber.salon_id=$1 AND barber.active=true
+        AND (barber.branch_id IS NULL OR barber.branch_id=$2)
+      ORDER BY barber.name,barber.id`,[salon,branch]);
     const ids=String(req.query.services||"").split(",").filter(Boolean);
     const services=await db.query("SELECT id,duration_minutes FROM services WHERE salon_id=$1 AND (branch_id=$2 OR branch_id IS NULL) AND active AND (cardinality($3::uuid[])=0 OR id=ANY($3)) ORDER BY duration_minutes",[salon,branch,ids]);
     assert(!ids.length||services.rowCount===ids.length,"Invalid service",400);
@@ -3757,7 +3769,8 @@ if (postgresMode) {
     let mine=null;
     for(const r of rows){
       const ongoing=["serving","paused"].includes(r.status);
-      const entry={token:r.token_number,minutes:r.estimated_wait_minutes};
+      const entry={token:r.token_number,minutes:r.estimated_wait_minutes,status:r.status,
+        barberId:r.assigned_barber_id,startedAt:r.started_at,durationMinutes:r.service_minutes};
       if(r.customer_id===req.auth.id){
         mine={...entry,id:r.id,ahead:ongoing?0:waiting.length,status:r.status,called:r.called_at,delayed:r.delayed_at,items:r.service_snapshot};
         if(!ongoing&&entry.minutes!=null){
@@ -3775,8 +3788,18 @@ if (postgresMode) {
       }
       (ongoing?serving:waiting).push(entry);
     }
+    const barbers=barberRows.rows.map(barber=>{
+      const active=serving.find(item=>item.barberId===barber.id);
+      return {
+        id:barber.id,name:barber.name,
+        status:barber.on_break||barber.leave_break?"break":barber.on_leave?"leave":
+          active?.status==="paused"?"paused":active?"serving":"available",
+        token:active?.token??null,startedAt:active?.startedAt??null,
+        durationMinutes:active?.durationMinutes??null,
+      };
+    });
     const {preview,...location}=info.rows[0];
-    res.set("Cache-Control","private, no-store").json({...location,preview:owner?preview:undefined,waiting,serving,mine,minutes:services.rowCount?extra.estimated_wait_minutes:null,at:Date.now()});
+    res.set("Cache-Control","private, no-store").json({...location,preview:owner?preview:undefined,barbers,waiting,serving,mine,minutes:services.rowCount?extra.estimated_wait_minutes:null,at:Date.now()});
   }));
   app.post("/api/engine/visits/:id/delay",get(async(req,res)=>{
     const v=(await pgRepositories.visits.find(req.params.id)).rows[0];
@@ -4238,13 +4261,44 @@ if(!postgresMode)app.get("/api/engine/salons/:salonId/live",get(async(req,res)=>
   let mine=null;
   for(const visit of visits){
     const ongoing=["serving","paused"].includes(visit.status);
-    const entry={token:visit.tokenNumber,minutes:waitingEstimate(queueData,visit)};
+    const entry={token:visit.tokenNumber,minutes:waitingEstimate(queueData,visit),
+      status:visit.status,barberId:visit.assignedBarberId||null,
+      startedAt:visit.startedAt||null,durationMinutes:visitDuration(queueData,visit)};
     if(visit.customerId===req.auth.id){
       mine={...entry,id:visit.id,ahead:ongoing?0:waiting.length,status:visit.status,
         called:visit.calledAt,delayed:visit.delayedAt,items:visit.serviceSnapshot};
     }
     (ongoing?serving:waiting).push(entry);
   }
+  const activePeriod=(periods,barberId)=>{
+    const period=periods.find(item=>{
+      if(item.barberId&&item.barberId!==barberId)return false;
+      const start=Date.parse(item.start||item.startsAt||item.starts_at||"");
+      const end=Date.parse(item.end||item.endsAt||item.ends_at||"");
+      return Number.isFinite(start)&&Number.isFinite(end)&&start<=Date.now()&&end>Date.now();
+    });
+    return period||null;
+  };
+  const barbers=branchBarbers.map(barber=>{
+    const breakPeriod=activePeriod([
+      ...(barber.breaks||[]),
+      ...(data.barberBreaks||[]).filter(period=>period.barberId===barber.id),
+    ],barber.id);
+    const leavePeriod=activePeriod([
+      ...(barber.leaves||[]),
+      ...(barber.unavailability||[]),
+      ...(data.barberLeaves||[]).filter(period=>period.barberId===barber.id),
+    ],barber.id);
+    const isLeaveBreak=String(leavePeriod?.reason||"").toLowerCase()==="break";
+    const active=serving.find(item=>item.barberId===barber.id);
+    return {
+      id:barber.id,name:barber.name||"Barber",
+      status:breakPeriod||isLeaveBreak?"break":leavePeriod?"leave":
+        active?.status==="paused"?"paused":active?"serving":"available",
+      token:active?.token??null,startedAt:active?.startedAt??null,
+      durationMinutes:active?.durationMinutes??null,
+    };
+  });
   const plannedServices=selectedServices.map(service=>({
     id:service.id,name:service.name,priceInr:Number(service.priceInr??service.price??0),
     durationMinutes:Number(service.durationMinutes??service.duration??30),
@@ -4277,7 +4331,7 @@ if(!postgresMode)app.get("/api/engine/salons/:salonId/live",get(async(req,res)=>
   res.set("Cache-Control","private, no-store").json({
     name:salon.name,branch:branch.name,address:branch.address||salon.address||"",
     latitude:branch.latitude??salon.latitude??null,longitude:branch.longitude??salon.longitude??null,
-    open,preview:maximumToken+1,waiting,serving,mine,
+    open,preview:maximumToken+1,barberCount:branchBarbers.length,barbers,waiting,serving,mine,
     minutes:waitingEstimate(previewData,extra),at:Date.now(),
   });
 }));

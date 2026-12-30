@@ -717,9 +717,25 @@ test("customers get live queue positions in JSON storage and move up after cance
     id: "LIVE-CUT", salonId: "LIVE-SALON", branchId: "LIVE-BRANCH",
     name: "Cut", active: true, durationMinutes: 30, priceInr: 200,
   });
+  data.barbers.push({
+    id: "LIVE-BARBER", salonId: "LIVE-SALON", branchId: "LIVE-BRANCH",
+    name: "Barber One", active: true,
+  }, {
+    id: "LIVE-BREAK", salonId: "LIVE-SALON", branchId: "LIVE-BRANCH",
+    name: "Barber Two", active: true,
+    breaks: [{ start: new Date(joinedAt - 60000).toISOString(),
+      end: new Date(joinedAt + 600000).toISOString() }],
+  }, {
+    id: "LIVE-LEAVE", salonId: "LIVE-SALON", branchId: "LIVE-BRANCH",
+    name: "Barber Three", active: true,
+    unavailability: [{ start: new Date(joinedAt - 60000).toISOString(),
+      end: new Date(joinedAt + 600000).toISOString(), reason: "Personal leave" }],
+  });
   data.visits.push(
     { id: "LIVE-SERVING", salonId: "LIVE-SALON", branchId: "LIVE-BRANCH", customerId: "OTHER-1",
-      status: "serving", tokenNumber: 7, serviceIds: ["LIVE-CUT"], createdAt: new Date(joinedAt - 180000).toISOString() },
+      status: "serving", tokenNumber: 7, assignedBarberId: "LIVE-BARBER", serviceIds: ["LIVE-CUT"],
+      startedAt: new Date(joinedAt - 600000).toISOString(),
+      createdAt: new Date(joinedAt - 180000).toISOString() },
     { id: "LIVE-AHEAD", salonId: "LIVE-SALON", branchId: "LIVE-BRANCH", customerId: "OTHER-2",
       status: "checked_in", tokenNumber: 8, serviceIds: ["LIVE-CUT"], createdAt: new Date(joinedAt - 120000).toISOString() },
     { id: "LIVE-MINE", salonId: "LIVE-SALON", branchId: "LIVE-BRANCH", customerId: login.body.user.id,
@@ -729,7 +745,13 @@ test("customers get live queue positions in JSON storage and move up after cance
   const path = "/api/engine/salons/LIVE-SALON/live?branchId=LIVE-BRANCH&services=LIVE-CUT";
   const initial = await api("GET", path, undefined, customerHeaders);
   assert.equal(initial.status, 200);
+  assert.equal(initial.body.barberCount, 3);
   assert.deepEqual(initial.body.serving.map(item => item.token), [7]);
+  assert.equal(initial.body.serving[0].status, "serving");
+  assert.equal(initial.body.serving[0].durationMinutes, 30);
+  assert.ok(initial.body.serving[0].startedAt);
+  assert.deepEqual(initial.body.barbers.map(item=>item.status),["serving","break","leave"]);
+  assert.equal(initial.body.barbers[0].token,7);
   assert.equal(initial.body.mine.id, "LIVE-MINE");
   assert.equal(initial.body.mine.ahead, 1);
   assert.equal(initial.body.waiting.length, 2);
