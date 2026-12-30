@@ -55,15 +55,21 @@ export function Preview({salon,branch,ids,barber,customer=false,book,back}){
     <div className="lf-grid">{data.serving.map((r,i)=><b key={i}>{token(r.token)}<small>In service</small></b>)}{!data.serving.length&&"No active services"}</div>
     <b>Upcoming tokens</b>
     {data.waiting.slice(0,3).map((r,i)=><div className="lf-row" key={i}><b>{token(r.token)}</b><span>{i?"Waiting":"Up next"}<small>Est. {eta(data,r.minutes)}</small></span>{wait(r.minutes)}</div>)}
-    <button type="button" className="lf-yellow" onClick={e=>e.currentTarget.closest(".booking-card").querySelector("form").scrollIntoView({block:"start"})}>Join live queue ↓</button>
     <button type="button" className="lf-light" onClick={book}>Book an appointment instead</button>
-    <small>Continue below to confirm. Estimates change as services progress.</small>
+    <small>Choose your services below, then continue to add visit details. Estimates change as services progress.</small>
   </section>
 }
 export function Ticket({visit,branch,salon,services,back}){
   const [data,failed]=useQueue(visit.salonId,visit.branchId);
   const [message,set]=useState("");
   const n=data?.waiting.find(x=>x.token===visit.tokenNumber)?.minutes;
+  const waitingIndex=data?.waiting.findIndex(x=>x.token===visit.tokenNumber)??-1;
+  const isServing=data?.serving.some(x=>x.token===visit.tokenNumber)??false;
+  const position=data
+    ? isServing?"Now serving"
+      : waitingIndex>=0?`${waitingIndex+1} of ${data.waiting.length} waiting`:"Updating…"
+    : failed?"Unavailable":"Loading…";
+  const nowServing=data?.serving.map(x=>token(x.token)).join(", ")||"No active service";
   const number=token(visit.tokenNumber);
   async function share(){
     let text="Could not share this token. Please retry.";
@@ -77,7 +83,12 @@ export function Ticket({visit,branch,salon,services,back}){
     <section className="lf-panel"><b>BYS</b><small>{salon.name} · {branch?.name}</small><hr/>YOUR TOKEN NUMBER
     <strong>{number}</strong><h2>{visit.customer||visit.customerName}</h2>{services.map(s=>s.name).join(", ")}
     <div className="lf-grid"><div>Joined at<br/><b>{clock(visit.createdAt)}</b></div><div>Estimated start<br/><b>{eta(data,n)}</b></div></div>
+    <div className="lf-grid lf-ticket-queue">
+      <div><small>Now serving</small><b>{nowServing}</b></div>
+      <div><small>Your live position</small><b>{position}</b></div>
+    </div>
     <mark>{failed?"Offline · ":""}Estimated wait · {wait(n)}</mark></section>
+    <small>Your token number stays the same. Your place moves forward as earlier visits finish or are cancelled.</small>
     <div className="lf-grid"><button onClick={share}>↗ Share token</button><button onClick={()=>window.print()}>▣ Print token</button></div>
     {message&&<small>{message}</small>}<button className="lf-purple" onClick={back}>Back to live queue</button></section>
 }
@@ -129,7 +140,10 @@ export function MyToken({cover,visit,salon,services,close,travel,late,arrive,can
     ? Math.max(0,plannedSeconds-Math.max(0,Math.floor((timerNow-startedAtMs)/1000)))
     : null;
   const dest=data?.latitude!=null&&data?.longitude!=null?data.latitude+","+data.longitude:data?.address||salon?.address;
-  const ahead=mine?data.waiting.slice(0,mine.ahead):[];
+  const waitingAhead=mine?data.waiting.slice(0,mine.ahead):[];
+  const servingAhead=mine&&!["serving","paused"].includes(status)?data.serving:[];
+  const ahead=[...servingAhead.map(item=>({...item,queueState:"In service"})),
+    ...waitingAhead.map(item=>({...item,queueState:"Waiting"}))];
   const [expanded,setExpanded]=useState(false);
   const active=["serving","paused"].includes(status);
   return <section className="lf lf-token customer-token">
@@ -145,10 +159,10 @@ export function MyToken({cover,visit,salon,services,close,travel,late,arrive,can
       <b>Your token</b><strong>{token(visit.tokenNumber)}</strong>
       <span>{visit.customer||visit.customerName} · {mine?.delayed?"Delayed":mine?.called&&["checked_in","waiting"].includes(status)?"Called":arrivalLabel(visit,label(status))}</span>
       <div className="token-stats">
-        <span><b>{mine?.ahead??"—"}</b> ahead of you</span>
-        <span>{active?"Started":"Est. wait"}<b>{active?clock(visit.startedAt):wait(mine?.minutes)}</b></span>
+        <span><b>{mine?(active?0:ahead.length):"—"}</b> tokens ahead</span>
+        <span>{active?"Started":"Approx. wait"}<b>{active?clock(visit.startedAt):wait(mine?.minutes)}</b></span>
       </div>
-      {!active&&<small>Estimated start · {eta(data,mine?.minutes)}</small>}
+      {!active&&<small>Approx. start · {eta(data,mine?.minutes)}</small>}
     </section>
     <ArrivalNote visit={visit}/>
     <div className="token-serving">
@@ -156,12 +170,12 @@ export function MyToken({cover,visit,salon,services,close,travel,late,arrive,can
       {active&&<span className="token-service-countdown" role="timer">{status==="paused"?"Timer paused":countdownLabel(remainingSeconds)}</span>}
     </div>
     {!active&&mine&&<section className="token-line">
-      <h3>Queue ahead of you</h3>
-      <progress aria-label="Queue progress" max={Math.max(1,data.waiting.length)} value={Math.max(1,data.waiting.length-mine.ahead)}/>
-      {ahead.slice(0,expanded?ahead.length:3).map((r,i)=><div className="lf-row" key={i}>
-        <b>{token(r.token)}</b><small>Waiting · {eta(data,r.minutes)}</small>
+      <h3>Tokens ahead of you</h3>
+      <progress aria-label="Queue progress" max={Math.max(1,data.serving.length+data.waiting.length)} value={Math.max(1,data.serving.length+mine.ahead+1)}/>
+      {ahead.slice(0,expanded?ahead.length:3).map((r,i)=><div className="lf-row" key={`${r.queueState}-${r.token}-${i}`}>
+        <b>{token(r.token)}</b><small>{r.queueState}{r.queueState==="Waiting"&&r.minutes!=null?` · Approx. start ${eta(data,r.minutes)}`:""}</small>
       </div>)}
-      {!ahead.length&&<small>No waiting customers ahead of you.</small>}
+      {!ahead.length&&<small>No tokens ahead of you.</small>}
       {ahead.length>3&&<button aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?"Show fewer":"Show "+(ahead.length-3)+" more"}</button>}
     </section>}
     <small role="status">{failed?"Disconnected · Last known estimates":!active&&mine?.minutes!=null&&mine.minutes<=10?"Your turn is close. Please be ready.":"Keep this page open for queue updates."}</small>

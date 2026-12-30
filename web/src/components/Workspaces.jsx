@@ -1735,7 +1735,7 @@ function CustomerWorkspace({
                         </div>
                         <div className="customer-salon-footer">
                           <button type="button" className="button explore-appointment" disabled={!location.services.length} onClick={() => {setMode("appointment");chooseSalon(location.salonId, location.branchId);}}>Book Now</button>
-                          <button type="button" className="button customer-book-button" disabled={!location.services.length} onClick={() => {setMode("walk_in");chooseSalon(location.salonId, location.branchId);}}>Join queue</button>
+                          <button type="button" className="button customer-book-button" disabled={!location.services.length} onClick={() => {chooseSalon(location.salonId, location.branchId);setMode("walk_in");}}>Join queue</button>
                         </div>
                       </div>
                     </Card>
@@ -2057,8 +2057,8 @@ function CustomerWorkspace({
       ? availabilitySlots
       : [...new Map(availabilitySlots.map((slot) => [slot.startAt, slot])).values()];
     const slotsToShow = showAllSlots ? appointmentSlots : appointmentSlots.slice(0, 3);
-    const showBookingDetails = mode !== "appointment" || bookingStep === "details";
-    const showServiceChoices = (mode === "appointment" && bookingStep === "services")
+    const showBookingDetails = bookingStep === "details";
+    const showServiceChoices = bookingStep === "services"
       || servicePickerOpen || selectedServiceIds.length === 0;
     const moveToBookingStep = (step) => {
       setBookingStep(step);
@@ -2069,25 +2069,24 @@ function CustomerWorkspace({
     if (!user.phone && user.email) return <SignIn onMobileVerified={onMobileVerified} />;
     return (
       <section className="workspace customer-booking">
-        {(mode!=="walk_in"||!salonId)&&<div className="page-intro compact-intro">
+        {(mode!=="walk_in"||!salonId||bookingStep==="details")&&<div className="page-intro compact-intro">
           <button
             type="button"
             className="booking-back-button"
-            aria-label={selectedOfferId ? "Back to combo offers" : mode === "appointment" && bookingStep === "details" ? "Back to services" : "Back to explore"}
-            onClick={() => selectedOfferId ? setPage("explore") : mode === "appointment" && bookingStep === "details" ? moveToBookingStep("services") : setPage("explore")}
+            aria-label={selectedOfferId ? "Back to combo offers" : bookingStep === "details" ? "Back to services" : "Back to explore"}
+            onClick={() => selectedOfferId ? setPage("explore") : bookingStep === "details" ? moveToBookingStep("services") : setPage("explore")}
           >
             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M19 12H5M12 19l-7-7 7-7" />
             </svg>
           </button>
-          <div><h1>{mode === "appointment" ? bookingStep === "services" ? "Choose services" : "Choose date & time" : "Plan your visit"}</h1><p>{selectedSalon ? `${selectedSalon.name}${selectedSalonLocation ? ` · ${selectedSalonLocation}` : ""}` : "Choose a salon to see real availability."}</p></div>
+          <div><h1>{mode === "appointment" ? bookingStep === "services" ? "Choose services" : "Choose date & time" : bookingStep === "services" ? "Choose services" : "Visit details"}</h1><p>{selectedSalon ? `${selectedSalon.name}${selectedSalonLocation ? ` · ${selectedSalonLocation}` : ""}` : "Choose a salon to see real availability."}</p></div>
         </div>}
         <Card className="booking-card">
           {(mode!=="walk_in"||!salonId)&&!selectedOfferId&&<div className="booking-mode-switch" role="tablist" aria-label="Visit type">
             <button type="button" role="tab" aria-selected={mode === "appointment"} className={mode === "appointment" ? "selected" : ""} onClick={() => { setMode("appointment"); moveToBookingStep("services"); }}>Appointment</button>
-            <button type="button" role="tab" aria-selected={mode === "walk_in"} className={mode === "walk_in" ? "selected" : ""} onClick={() => setMode("walk_in")}>Join live queue</button>
+            <button type="button" role="tab" aria-selected={mode === "walk_in"} className={mode === "walk_in" ? "selected" : ""} onClick={() => { setMode("walk_in"); moveToBookingStep("services"); }}>Join live queue</button>
           </div>}
-          {mode==="walk_in"&&salonId&&<Preview customer back={()=>setPage("explore")} salon={salonId} branch={branchId||selectedSalon?.branchId} ids={selectedServiceIds} barber={barberId} book={()=>{setMode("appointment");moveToBookingStep("services");}}/>}
           <form className="stack-form" onSubmit={submitBooking}>
             {!salonId && <SalonSelect salons={salons} value={salonId} onChange={(event) => {
               const nextSalonId = event.target.value;
@@ -2109,7 +2108,9 @@ function CustomerWorkspace({
                 <div className="booking-section-heading">
                   <h2 id="booking-services-heading">Choose services</h2>
                 </div>
-                <p className="booking-service-hint">Select one or more services. Add everything you want before choosing an appointment time.</p>
+                <p className="booking-service-hint">{mode === "walk_in"
+                  ? "Select all services you want before joining the live queue."
+                  : "Select one or more services. Add everything you want before choosing an appointment time."}</p>
                 <div className="booking-service-options">
                   {salonServices.map((service) => {
                     const selected = selectedServiceIds.includes(service.id);
@@ -2147,7 +2148,7 @@ function CustomerWorkspace({
                 </SelectField>
               </div>
             )}
-            {nameEditorOpen && showBookingDetails && <Field label="Name for this visit" autoComplete="name" value={customerName} onChange={(event) => setCustomerName(event.target.value)} required />}
+            {(nameEditorOpen || mode === "walk_in") && showBookingDetails && <Field label="Name for this visit" autoComplete="name" value={customerName} onChange={(event) => setCustomerName(event.target.value)} required />}
             {mode === "appointment" && bookingStep === "details" && (
               <>
                 <section id="booking-date-section" className="booking-section" aria-labelledby="booking-date-heading">
@@ -2298,7 +2299,7 @@ function CustomerWorkspace({
               <div>
                 <span>Services</span>
                 <strong>{selectedServices.length ? selectedServices.map((service) => service.name).join(" + ") : "Choose services"}
-                  {salonServices.length > 0 && !selectedOfferId && <button type="button" className="booking-summary-edit" aria-label="Edit services" title="Edit services" onClick={() => mode === "appointment" ? moveToBookingStep("services") : setServicePickerOpen((open) => !open)}>
+                {salonServices.length > 0 && !selectedOfferId && <button type="button" className="booking-summary-edit" aria-label="Edit services" title="Edit services" onClick={() => moveToBookingStep("services")}>
                     <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="m15 5 4 4M4 20l4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20Z" /></svg>
                   </button>}
                 </strong>
@@ -2306,7 +2307,7 @@ function CustomerWorkspace({
               <div>
                 <span>Barber</span>
                 <strong>{selectedBarber?.name || selectedBarber?.barberName || "Any available"}
-                  {salonBarbers.length > 0 && !selectedOfferId && <button type="button" className="booking-summary-edit" aria-label="Change barber" title="Change barber" onClick={() => mode === "appointment" ? moveToBookingStep("services") : setServicePickerOpen((open) => !open)}>
+                {salonBarbers.length > 0 && !selectedOfferId && <button type="button" className="booking-summary-edit" aria-label="Change barber" title="Change barber" onClick={() => moveToBookingStep("services")}>
                     <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="m15 5 4 4M4 20l4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20Z" /></svg>
                   </button>}
                 </strong>
@@ -2332,6 +2333,16 @@ function CustomerWorkspace({
             </div>}
           </form>
           {mode === "appointment" && bookingStep === "services" && salonServices.length > 0 && (
+            <button
+              type="button"
+              className="booking-step-action"
+              disabled={!salonId || selectedServiceIds.length === 0}
+              onClick={() => moveToBookingStep("details")}
+            >
+              Continue <span aria-hidden="true">→</span>
+            </button>
+          )}
+          {mode === "walk_in" && bookingStep === "services" && salonServices.length > 0 && (
             <button
               type="button"
               className="booking-step-action"
@@ -5831,8 +5842,25 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     const receipt=completedVisits.find(v=>v.id===paymentVisitId);
     if(receipt && !paymentsByVisit.has(receipt.id)){
       const ids=receipt.serviceIds?.length?receipt.serviceIds:[receipt.serviceId].filter(Boolean);
-      const prices=ids.map(id=>data.services.find(item=>item.id===id&&item.salonId===salonId)).map(item=>item?.priceInr??item?.price);
-      const estimate=receipt.offerPriceInr??receipt.amountInr??receipt.totalPrice??(prices.length&&prices.every(v=>v!=null)?prices.reduce((a,b)=>a+Number(b),0):"");
+      const snapshot=Array.isArray(receipt.serviceSnapshot)?receipt.serviceSnapshot:[];
+      const servicePrice=id=>{
+        const item=snapshot.find(service=>service.id===id)
+          ||data.services.find(service=>service.id===id&&service.salonId===salonId);
+        const price=Number(item?.priceInr??item?.price??item?.price_inr);
+        return Number.isFinite(price)?price:null;
+      };
+      const offerSnapshot=readField(receipt,"offerSnapshot","offer_snapshot");
+      const offerPrice=Number(readField(receipt,"offerPriceInr","offer_price_inr")
+        ??readField(offerSnapshot||{},"offerPriceInr","offer_price_inr"));
+      const hasOffer=Number.isFinite(offerPrice)&&offerPrice>0;
+      const offerServiceIds=readField(offerSnapshot||{},"serviceIds","service_ids")||[];
+      const extraServiceIds=hasOffer?ids.filter(id=>!offerServiceIds.includes(id)):[];
+      const extraPrices=extraServiceIds.map(servicePrice);
+      const prices=ids.map(servicePrice);
+      const estimate=hasOffer
+        ? extraPrices.every(price=>price!==null)?offerPrice+extraPrices.reduce((sum,price)=>sum+price,0):""
+        : prices.length&&prices.every(price=>price!==null)?prices.reduce((sum,price)=>sum+price,0)
+          :receipt.amountInr??receipt.totalPrice??"";
       return <form className="owner-page tail-page" onSubmit={e=>recordVisitPayment(e,receipt)}>
         <OwnerHeading title="Record payment" subtitle={visitReference(receipt)+" · "+(receipt.customer||receipt.customerName||"Guest")} back={()=>{if(!busy)setPaymentVisitId("");}}/>
         <div className="tail-hero"><label>Amount received (₹)<input name="amount" required type="number" inputMode="decimal" defaultValue={estimate} min="0.01" max="9999999999.99" step="0.01"/></label>

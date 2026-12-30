@@ -4210,6 +4210,78 @@ app.post("/api/engine/barbers/:barberId/unavailability", get(async (req, res) =>
   res.json(result);
 }));
 
+if(!postgresMode)app.get("/api/engine/salons/:salonId/live",get(async(req,res)=>{
+  const {salonId}=req.params;
+  const branchId=req.query.branchId||null;
+  if(!["customer","owner","staff"].includes(req.auth.role))return res.status(403).json({error:"Forbidden"});
+  const data=await readData();
+  const salon=(data.salons||[]).find(item=>item.id===salonId);
+  const branch=(data.branches||data.salonBranches||[]).find(item=>
+    item.id===branchId&&item.salonId===salonId);
+  assert(salon&&branch&&salon.status==="active"&&branch.active!==false&&branch.status!=="inactive",
+    "Branch unavailable",404);
+  if(req.auth.role!=="customer")await authorizeSalon(req,salonId,["owner","staff"],branchId);
+  const ids=String(req.query.services||"").split(",").filter(Boolean);
+  const branchServices=(data.services||[]).filter(service=>
+    service.salonId===salonId&&service.active!==false&&(!service.branchId||service.branchId===branchId));
+  const selectedServices=ids.length
+    ?branchServices.filter(service=>ids.includes(service.id))
+    :branchServices.slice().sort((a,b)=>
+      Number(a.durationMinutes??a.duration??30)-Number(b.durationMinutes??b.duration??30)).slice(0,1);
+  assert(!ids.length||selectedServices.length===ids.length,"Invalid service",400);
+  const visits=sortedQueue({...data,visits:(data.visits||[]).filter(visit=>
+    (visit.branchId||null)===branchId)},salonId);
+  const branchBarbers=(data.barbers||[]).filter(barber=>
+    barber.salonId===salonId&&barber.active!==false&&(!barber.branchId||barber.branchId===branchId));
+  const queueData={...data,visits,barbers:branchBarbers};
+  const waiting=[],serving=[];
+  let mine=null;
+  for(const visit of visits){
+    const ongoing=["serving","paused"].includes(visit.status);
+    const entry={token:visit.tokenNumber,minutes:waitingEstimate(queueData,visit)};
+    if(visit.customerId===req.auth.id){
+      mine={...entry,id:visit.id,ahead:ongoing?0:waiting.length,status:visit.status,
+        called:visit.calledAt,delayed:visit.delayedAt,items:visit.serviceSnapshot};
+    }
+    (ongoing?serving:waiting).push(entry);
+  }
+  const plannedServices=selectedServices.map(service=>({
+    id:service.id,name:service.name,priceInr:Number(service.priceInr??service.price??0),
+    durationMinutes:Number(service.durationMinutes??service.duration??30),
+  }));
+  const extra={id:"__live_queue_preview__",salonId,branchId,status:"checked_in",
+    channel:"walk_in",serviceIds:plannedServices.map(service=>service.id),
+    serviceSnapshot:plannedServices,createdAt:now()};
+  const previewData={...queueData,visits:[...visits,extra]};
+  const weekdayNames=["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
+  const localParts=Object.fromEntries(new Intl.DateTimeFormat("en-US",{
+    timeZone:branch.timezone||salon.timezone||"Asia/Kolkata",
+    weekday:"short",hour:"2-digit",minute:"2-digit",hourCycle:"h23",
+  }).formatToParts(new Date()).filter(part=>part.type!=="literal").map(part=>[part.type,part.value]));
+  const weekday=weekdayNames.indexOf(localParts.weekday);
+  const minute=Number(localParts.hour)*60+Number(localParts.minute);
+  const hours=(data.salonWorkingHours||[]).filter(item=>
+    item.salonId===salonId&&item.branchId===branchId);
+  const open=hours.some(item=>{
+    const start=Number(item.opensAt.slice(0,2))*60+Number(item.opensAt.slice(3,5));
+    const end=Number(item.closesAt.slice(0,2))*60+Number(item.closesAt.slice(3,5));
+    return start<=end
+      ?item.weekday===weekday&&minute>=start&&minute<end
+      :item.weekday===weekday&&minute>=start
+        ||(item.weekday+1)%7===weekday&&minute<end;
+  });
+  const maximumToken=visits.reduce((maximum,visit)=>{
+    const number=Number(String(visit.tokenNumber??"").replace(/^T-/i,""));
+    return Number.isFinite(number)?Math.max(maximum,number):maximum;
+  },0);
+  res.set("Cache-Control","private, no-store").json({
+    name:salon.name,branch:branch.name,address:branch.address||salon.address||"",
+    latitude:branch.latitude??salon.latitude??null,longitude:branch.longitude??salon.longitude??null,
+    open,preview:maximumToken+1,waiting,serving,mine,
+    minutes:waitingEstimate(previewData,extra),at:Date.now(),
+  });
+}));
+
 if(!postgresMode)app.post("/api/engine/salons/:salonId/queue/call",get(async(req,res)=>{
   const {salonId}=req.params,branch=req.body.branchId||null;
   await authorizeSalon(req,salonId,["owner","staff"],branch);

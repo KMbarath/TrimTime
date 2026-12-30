@@ -62,14 +62,132 @@ export function visitDuration(data, visit) {
   return Number(visit.durationExtensionMinutes || 0) + (base || Number(visit.durationMinutes || 30));
 }
 
-export function waitingEstimate(data, visit) {
+export function waitingEstimate(data, visit, at = Date.now()) {
   const queue = sortedQueue(data, visit.salonId);
   const position = queue.findIndex((item) => item.id === visit.id);
   if (position < 0) return 0;
-  const ahead = queue.slice(0, position);
-  const uniqueBarbers = new Set((data.barbers || []).filter((barber) => barber.salonId === visit.salonId).map((barber) => barber.id)).size || 1;
-  const minutesAhead = ahead.reduce((total, item) => total + visitDuration(data, item), 0);
-  return Math.max(0, Math.ceil(minutesAhead / uniqueBarbers));
+  const now = at instanceof Date ? at.getTime() : at;
+  const branchId = visit.branchId || null;
+  const barbers = (data.barbers || []).filter((barber) =>
+    barber.salonId === visit.salonId && barber.active !== false &&
+    (!barber.branchId || barber.branchId === branchId));
+  const lanes = (barbers.length ? barbers : [{ id: null }]).map((barber) => ({
+    barber,
+    freeAt: now,
+    reservations: [],
+  }));
+  const activeStatuses = ["assigned", "serving", "paused"];
+  const isActive = (item) => activeStatuses.includes(item.status);
+  if (isActive(visit)) return 0;
+
+  const activeAppointments = (data.appointments || []).filter((appointment) =>
+    appointment.salonId === visit.salonId &&
+    (!appointment.branchId || appointment.branchId === branchId) &&
+    !(data.visits || []).some((appointmentVisit) =>
+      appointmentVisit.appointmentId === appointment.id &&
+      (appointmentVisit.physicalCheckedIn || isActive(appointmentVisit))) &&
+    !TERMINAL_VISIT_STATUSES.includes(appointment.status));
+  const appointmentIds = new Set(activeAppointments.map((appointment) => appointment.id));
+  const reservations = activeAppointments.map((appointment) => {
+    const start = Date.parse(appointment.startAt || appointment.startsAt || "");
+    const end = Date.parse(appointment.endsAt || appointment.endAt || "");
+    return {
+      id: appointment.id,
+      barberId: appointment.barberId || null,
+      start: Number.isFinite(start) ? start : now,
+      end: Number.isFinite(end) && end > start
+        ? end
+        : (Number.isFinite(start) ? start : now) + visitDuration(data, appointment) * 60000,
+    };
+  });
+  for (const appointmentVisit of data.visits || []) {
+    if (appointmentVisit.salonId === visit.salonId &&
+      (!appointmentVisit.branchId || appointmentVisit.branchId === branchId) &&
+      appointmentVisit.channel === "appointment" &&
+      appointmentVisit.appointmentAt &&
+      !appointmentVisit.physicalCheckedIn &&
+      !isActive(appointmentVisit) &&
+      !TERMINAL_VISIT_STATUSES.includes(appointmentVisit.status) &&
+      !appointmentIds.has(appointmentVisit.appointmentId)) {
+      const start = Date.parse(appointmentVisit.appointmentAt || "");
+      if (Number.isFinite(start)) {
+        reservations.push({
+          id: appointmentVisit.appointmentId || appointmentVisit.id,
+          barberId: appointmentVisit.assignedBarberId || null,
+          start,
+          end: start + visitDuration(data, appointmentVisit) * 60000,
+        });
+      }
+    }
+  }
+  for (const lane of lanes) {
+    lane.reservations = reservations
+      .filter((reservation) =>
+        !reservation.barberId || !lane.barber.id || reservation.barberId === lane.barber.id)
+      .sort((a, b) => a.start - b.start);
+  }
+
+  const eligibleLanes = (item) => {
+    const serviceIds = item.serviceIds?.length
+      ? item.serviceIds
+      : item.serviceId ? [item.serviceId] : [];
+    const preferredId = item.assignedBarberId || item.preferredBarberId;
+    return lanes.filter(({ barber }) =>
+      (!preferredId || barber.id === preferredId) &&
+      (!barber.id || !serviceIds.length || serviceIds.every((id) => hasSkill(barber, id))));
+  };
+  const startOnLane = (item, lane, startAt) => {
+    const duration = visitDuration(data, item) * 60000;
+    let start = Math.max(lane.freeAt, startAt);
+    for (const reservation of lane.reservations) {
+      if (reservation.end <= start) continue;
+      if (reservation.start >= start + duration) break;
+      start = reservation.end;
+    }
+    return start;
+  };
+  const place = (item, startAt) => {
+    const eligible = eligibleLanes(item);
+    const candidates = eligible.length ? eligible : lanes;
+    const starts = candidates.map((lane) => ({ lane, start: startOnLane(item, lane, startAt) }));
+    const { lane, start } = starts.reduce((best, current) =>
+      current.start < best.start ? current : best);
+    lane.freeAt = start + visitDuration(data, item) * 60000;
+    return start;
+  };
+
+  for (const item of queue) {
+    if (!isActive(item)) continue;
+    const eligible = eligibleLanes(item);
+    const candidates = eligible.length ? eligible : lanes;
+    const lane = item.assignedBarberId
+      ? candidates.find(({ barber }) => barber.id === item.assignedBarberId) || candidates[0]
+      : candidates.reduce((best, current) =>
+        current.freeAt < best.freeAt ? current : best);
+    const duration = visitDuration(data, item);
+    const startedAt = Date.parse(item.startedAt || item.started_at || "");
+    const elapsed = item.status === "serving" && Number.isFinite(startedAt)
+      ? Math.max(0, now - startedAt)
+      : 0;
+    lane.freeAt = Math.max(lane.freeAt, now + Math.max(0, duration * 60000 - elapsed));
+  }
+
+  for (const item of queue.slice(0, position)) {
+    if (isActive(item)) continue;
+    const appointmentAt = item.appointmentAt && !item.physicalCheckedIn
+      ? Date.parse(item.appointmentAt)
+      : now;
+    place(item, Number.isFinite(appointmentAt) ? Math.max(now, appointmentAt) : now);
+  }
+
+  const appointmentAt = visit.appointmentAt && !visit.physicalCheckedIn
+    ? Date.parse(visit.appointmentAt)
+    : now;
+  const eligible = eligibleLanes(visit);
+  if (!eligible.length) return null;
+  const start = Math.min(...eligible.map((lane) =>
+    startOnLane(visit, lane, Number.isFinite(appointmentAt) ? appointmentAt : now)));
+  return Math.max(0, Math.ceil((start - now) / 60000));
 }
 
 export function sortedQueue(data, salonId) {

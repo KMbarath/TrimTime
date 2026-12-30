@@ -700,6 +700,49 @@ test("25 waiting estimates are recalculated from active visits and barber capaci
   assert.ok(queue.body.every((visit) => Number.isFinite(visit.estimatedWaitMinutes)));
 });
 
+test("customers get live queue positions in JSON storage and move up after cancellations", async () => {
+  const login = await api("POST", "/api/auth/dev-login", {
+    phone: "+19990000088", role: "customer",
+  }, {});
+  const customerHeaders = { authorization: `Bearer ${login.body.token}` };
+  const data = JSON.parse(await fs.readFile(dataFile, "utf8"));
+  const joinedAt = Date.now();
+  data.salons.push({ id: "LIVE-SALON", name: "Live Salon", status: "active" });
+  data.branches ||= [];
+  data.branches.push({
+    id: "LIVE-BRANCH", salonId: "LIVE-SALON", name: "Main branch", active: true,
+    timezone: "Asia/Kolkata",
+  });
+  data.services.push({
+    id: "LIVE-CUT", salonId: "LIVE-SALON", branchId: "LIVE-BRANCH",
+    name: "Cut", active: true, durationMinutes: 30, priceInr: 200,
+  });
+  data.visits.push(
+    { id: "LIVE-SERVING", salonId: "LIVE-SALON", branchId: "LIVE-BRANCH", customerId: "OTHER-1",
+      status: "serving", tokenNumber: 7, serviceIds: ["LIVE-CUT"], createdAt: new Date(joinedAt - 180000).toISOString() },
+    { id: "LIVE-AHEAD", salonId: "LIVE-SALON", branchId: "LIVE-BRANCH", customerId: "OTHER-2",
+      status: "checked_in", tokenNumber: 8, serviceIds: ["LIVE-CUT"], createdAt: new Date(joinedAt - 120000).toISOString() },
+    { id: "LIVE-MINE", salonId: "LIVE-SALON", branchId: "LIVE-BRANCH", customerId: login.body.user.id,
+      status: "checked_in", tokenNumber: 9, serviceIds: ["LIVE-CUT"], createdAt: new Date(joinedAt - 60000).toISOString() },
+  );
+  await fs.writeFile(dataFile, JSON.stringify(data, null, 2));
+  const path = "/api/engine/salons/LIVE-SALON/live?branchId=LIVE-BRANCH&services=LIVE-CUT";
+  const initial = await api("GET", path, undefined, customerHeaders);
+  assert.equal(initial.status, 200);
+  assert.deepEqual(initial.body.serving.map(item => item.token), [7]);
+  assert.equal(initial.body.mine.id, "LIVE-MINE");
+  assert.equal(initial.body.mine.ahead, 1);
+  assert.equal(initial.body.waiting.length, 2);
+
+  const updated = JSON.parse(await fs.readFile(dataFile, "utf8"));
+  updated.visits.find(item => item.id === "LIVE-AHEAD").status = "cancelled";
+  await fs.writeFile(dataFile, JSON.stringify(updated, null, 2));
+  const afterCancellation = await api("GET", path, undefined, customerHeaders);
+  assert.equal(afterCancellation.status, 200);
+  assert.equal(afterCancellation.body.mine.ahead, 0);
+  assert.deepEqual(afterCancellation.body.waiting.map(item => item.token), [9]);
+});
+
 test("public database limits ignore spoofed forwarding headers and exclude health",async t=>{
   const previous=process.env.PUBLIC_READS_PER_MINUTE;
   process.env.PUBLIC_READS_PER_MINUTE="2";

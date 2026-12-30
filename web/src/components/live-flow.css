@@ -25,6 +25,8 @@
 .lf-ticket,.lf-token{padding:18px 16px 110px;text-align:center}
 .lf-ticket>strong{background:var(--success);color:white;border-radius:50%;justify-self:center;width:54px;line-height:54px}
 .lf-panel{color:var(--navy);padding:22px 12px;gap:18px}
+.lf-ticket-queue>div{min-width:0;padding:12px;border-radius:14px;background:var(--cream)}
+.lf-ticket-queue b{display:block;margin-top:5px;overflow-wrap:anywhere;font-size:1rem}
 .lf-panel strong,.lf-preview b{font-size:36px;color:var(--navy)}
 .lf hr{border:none;border-top:1px solid currentColor;opacity:.18;width:100%;margin:0}
 .lf-preview{padding:12px;gap:5px}
