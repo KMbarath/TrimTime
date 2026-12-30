@@ -173,12 +173,18 @@ function CustomerVisitTracker({
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
   const [now, setNow] = useState(Date.now());
   const [isOnline, setIsOnline] = useState(() => typeof navigator === "undefined" || navigator.onLine);
+  const status = visit.status;
+  const isComplete = status === "completed";
+  const isNoShow = status === "no_show";
+  const isCancelled = status === "cancelled";
+  const isTerminal = isComplete || isNoShow || isCancelled;
   useEffect(() => {
     const dialog = dialogRef.current;
     dialog.showModal();
     return () => dialog.close();
   }, []);
   useEffect(() => {
+    if (isTerminal) return undefined;
     const timer = window.setInterval(() => setNow(Date.now()), 10000);
     const updateOnline = () => setIsOnline(typeof navigator === "undefined" || navigator.onLine);
     window.addEventListener("online", updateOnline);
@@ -188,16 +194,11 @@ function CustomerVisitTracker({
       window.removeEventListener("online", updateOnline);
       window.removeEventListener("offline", updateOnline);
     };
-  }, []);
+  }, [isTerminal]);
 
   const imageUrl = safeImageSource(salon?.imageUrl || salon?.coverImageUrl || salon?.photoUrl);
   const address = [salon?.locality, salon?.city].filter(Boolean).join(", ") || salon?.address;
   const timeZone = salon?.timezone || "Asia/Kolkata";
-  const status = visit.status;
-  const isComplete = status === "completed";
-  const isNoShow = status === "no_show";
-  const isCancelled = status === "cancelled";
-  const isTerminal = isComplete || isNoShow || isCancelled;
   const isOnTheWay = ["on_the_way", "checked_in", "waiting", "assigned", "serving", "paused", "completed"].includes(status);
   const isArrived = Boolean(visit.physicalCheckedIn);
   const serviceStarted = ["serving", "paused", "completed"].includes(status);
@@ -271,23 +272,34 @@ function CustomerVisitTracker({
           <div className="tracker-salon-name"><h2>{salon?.name || "Salon visit"}</h2><p>{address || "Location details unavailable"}</p></div>
           {visit.tokenNumber && <div className="tracker-token"><span>Token</span><strong>{visit.tokenNumber}</strong></div>}
         </section>
-        <section className="tracker-wait-card" aria-label="Server-provided queue wait estimate">
-          <div className="tracker-wait-ring">
-            <svg aria-hidden="true" viewBox="0 0 180 180"><circle cx="90" cy="90" r="77" /></svg>
-            <div><span>Estimated wait</span><strong>{hasWaitEstimate ? `${waitMinutes} min` : "Unavailable"}</strong></div>
-          </div>
-          <p>Server estimate · not a guaranteed start time</p>
-        </section>
-        <section className="tracker-queue-facts">
-          <article><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><circle cx="9" cy="8" r="3" /><path d="M3.5 19v-1.2a5.5 5.5 0 0 1 11 0V19M16 5.5a3 3 0 0 1 0 5.8M18 14a4 4 0 0 1 2.5 3.8V19" /></svg><strong>{hasPosition ? queuePosition === 1 ? "Next" : `${queuePosition - 1}` : "—"}</strong><small>{hasPosition ? queuePosition === 1 ? "Next up" : "Ahead of you" : "Position unavailable"}</small></article>
-          <article><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="3.5" y="5" width="17" height="16" rx="3" /><path d="M7.5 3v4M16.5 3v4M3.5 10h17" /></svg><strong>{estimatedTurn ? timeLabel(estimatedTurn) : "—"}</strong><small>{estimatedTurn ? "Estimated turn" : "Turn time unavailable"}</small></article>
-        </section>
+        {isTerminal
+          ? <section className={`tracker-terminal-summary${isComplete ? " complete" : ""}`} role="status">
+              <span aria-hidden="true">{isComplete ? "✓" : isNoShow ? "!" : "×"}</span>
+              <div>
+                <strong>{isComplete ? "Visit completed" : isNoShow ? "Visit marked as no-show" : "Visit cancelled"}</strong>
+                <small>{isComplete
+                  ? completedAt ? `Completed ${timeLabel(completedAt)}` : "The salon marked this visit complete."
+                  : isNoShow ? "The salon recorded this visit as a no-show."
+                    : "This visit was cancelled by the server."}</small>
+              </div>
+            </section>
+          : <>
+              <section className="tracker-wait-card" aria-label="Server-provided queue wait estimate">
+                <div className="tracker-wait-ring">
+                  <svg aria-hidden="true" viewBox="0 0 180 180"><circle cx="90" cy="90" r="77" /></svg>
+                  <div><span>Estimated wait</span><strong>{hasWaitEstimate ? `${waitMinutes} min` : "Unavailable"}</strong></div>
+                </div>
+                <p>Server estimate · not a guaranteed start time</p>
+              </section>
+              <section className="tracker-queue-facts">
+                <article><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><circle cx="9" cy="8" r="3" /><path d="M3.5 19v-1.2a5.5 5.5 0 0 1 11 0V19M16 5.5a3 3 0 0 1 0 5.8M18 14a4 4 0 0 1 2.5 3.8V19" /></svg><strong>{hasPosition ? queuePosition === 1 ? "Next" : `${queuePosition - 1}` : "—"}</strong><small>{hasPosition ? queuePosition === 1 ? "Next up" : "Ahead of you" : "Position unavailable"}</small></article>
+                <article><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="3.5" y="5" width="17" height="16" rx="3" /><path d="M7.5 3v4M16.5 3v4M3.5 10h17" /></svg><strong>{estimatedTurn ? timeLabel(estimatedTurn) : "—"}</strong><small>{estimatedTurn ? "Estimated turn" : "Turn time unavailable"}</small></article>
+              </section>
+            </>}
         <p className="tracker-barber"><span>Barber</span><strong>{assignedBarber?.name || "Not assigned yet"}</strong></p>
         <p className="tracker-service"><span>YOUR SERVICE</span><strong><ServiceName serviceIds={visit.serviceIds} serviceId={visit.serviceId} services={services} /></strong></p>
-        <p className={`tracker-freshness${offline || stale ? " stale" : ""}`} role="status" aria-live="polite">{freshnessMessage}</p>
+        {!isTerminal && <p className={`tracker-freshness${offline || stale ? " stale" : ""}`} role="status" aria-live="polite">{freshnessMessage}</p>}
         {arrivalClassification && <p className="tracker-arrival-result">{arrivalLabels[arrivalClassification] || `Arrival recorded: ${arrivalClassification.replaceAll("_", " ")}.`}</p>}
-        {isNoShow && <p className="tracker-terminal-note">The salon recorded this visit as a no-show. Any follow-up or rebooking must be confirmed by the salon.</p>}
-        {isCancelled && <p className="tracker-terminal-note">This visit was cancelled by the server.</p>}
         <ol className="tracker-timeline" aria-label="Visit progress">
           {steps.map((step) => (
             <li className={`${step.complete ? "complete" : ""}${step.current ? " current" : ""}`} key={step.title}>
@@ -857,7 +869,7 @@ function CustomerWorkspace({
     setDetailLocationId(null);
     setSalonId(id);
     setBranchId(selectedBranchId);
-    setServiceId("");
+    setServiceId(serviceIds[0] || "");
     setSelectedServiceIds(serviceIds);
     setSelectedOfferId(offerId);
     setServicePickerOpen(serviceIds.length > 0);
@@ -865,7 +877,8 @@ function CustomerWorkspace({
     setStartAt("");
     setShowAllSlots(false);
     setServicePickerOpen(false);
-    setBookingStep("services");
+    setMode("appointment");
+    setBookingStep(offerId ? "details" : "services");
     setReschedulingAppointmentId("");
     setBookingChannel("walk_in");
     const salon = salons.find((item) => item.id === id)
@@ -1508,8 +1521,8 @@ function CustomerWorkspace({
                     <span className="combo-offer-category">{offer.category}</span>
                     {saved > 0 && <span className="combo-offer-savings">Save {formatCurrency(saved)}</span>}
                   </div>
-                  <h3>{offer.name}</h3>
-                  <p className="combo-offer-salon">{offer.salonName || salon?.name || "Salon"}</p>
+                  <h3 className="combo-offer-salon">{offer.salonName || salon?.name || "Salon"}</h3>
+                  <p className="combo-offer-name" title={offer.name}>{offer.name}</p>
                   <p className="combo-offer-services">{includedServices.map((service) => service.name).join(" + ")}</p>
                   <div className="combo-offer-card-footer">
                     <div className="combo-offer-price">
@@ -2060,8 +2073,8 @@ function CustomerWorkspace({
           <button
             type="button"
             className="booking-back-button"
-            aria-label={mode === "appointment" && bookingStep === "details" ? "Back to services" : "Back to explore"}
-            onClick={() => mode === "appointment" && bookingStep === "details" ? moveToBookingStep("services") : setPage("explore")}
+            aria-label={selectedOfferId ? "Back to combo offers" : mode === "appointment" && bookingStep === "details" ? "Back to services" : "Back to explore"}
+            onClick={() => selectedOfferId ? setPage("explore") : mode === "appointment" && bookingStep === "details" ? moveToBookingStep("services") : setPage("explore")}
           >
             <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M19 12H5M12 19l-7-7 7-7" />
@@ -2070,7 +2083,7 @@ function CustomerWorkspace({
           <div><h1>{mode === "appointment" ? bookingStep === "services" ? "Choose services" : "Choose date & time" : "Plan your visit"}</h1><p>{selectedSalon ? `${selectedSalon.name}${selectedSalonLocation ? ` · ${selectedSalonLocation}` : ""}` : "Choose a salon to see real availability."}</p></div>
         </div>}
         <Card className="booking-card">
-          {(mode!=="walk_in"||!salonId)&&<div className="booking-mode-switch" role="tablist" aria-label="Visit type">
+          {(mode!=="walk_in"||!salonId)&&!selectedOfferId&&<div className="booking-mode-switch" role="tablist" aria-label="Visit type">
             <button type="button" role="tab" aria-selected={mode === "appointment"} className={mode === "appointment" ? "selected" : ""} onClick={() => { setMode("appointment"); moveToBookingStep("services"); }}>Appointment</button>
             <button type="button" role="tab" aria-selected={mode === "walk_in"} className={mode === "walk_in" ? "selected" : ""} onClick={() => setMode("walk_in")}>Join live queue</button>
           </div>}
@@ -2285,7 +2298,7 @@ function CustomerWorkspace({
               <div>
                 <span>Services</span>
                 <strong>{selectedServices.length ? selectedServices.map((service) => service.name).join(" + ") : "Choose services"}
-                  {salonServices.length > 0 && <button type="button" className="booking-summary-edit" aria-label="Edit services" title="Edit services" onClick={() => mode === "appointment" ? moveToBookingStep("services") : setServicePickerOpen((open) => !open)}>
+                  {salonServices.length > 0 && !selectedOfferId && <button type="button" className="booking-summary-edit" aria-label="Edit services" title="Edit services" onClick={() => mode === "appointment" ? moveToBookingStep("services") : setServicePickerOpen((open) => !open)}>
                     <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="m15 5 4 4M4 20l4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20Z" /></svg>
                   </button>}
                 </strong>
@@ -2293,7 +2306,7 @@ function CustomerWorkspace({
               <div>
                 <span>Barber</span>
                 <strong>{selectedBarber?.name || selectedBarber?.barberName || "Any available"}
-                  {salonBarbers.length > 0 && <button type="button" className="booking-summary-edit" aria-label="Change barber" title="Change barber" onClick={() => mode === "appointment" ? moveToBookingStep("services") : setServicePickerOpen((open) => !open)}>
+                  {salonBarbers.length > 0 && !selectedOfferId && <button type="button" className="booking-summary-edit" aria-label="Change barber" title="Change barber" onClick={() => mode === "appointment" ? moveToBookingStep("services") : setServicePickerOpen((open) => !open)}>
                     <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="m15 5 4 4M4 20l4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20Z" /></svg>
                   </button>}
                 </strong>
@@ -2305,6 +2318,9 @@ function CustomerWorkspace({
                   : hasCompletePrice ? formatCurrency(totalPrice) : "Price unavailable"}
               </strong></div>
             </section>}
+            {selectedOfferId && showBookingDetails && (
+              <p className="inline-note booking-offer-note">This combo includes the services shown above. The discounted offer price is locked for this booking.</p>
+            )}
             {mode === "appointment" && bookingStep === "details" && (
               <p className="booking-policy-note">Arrival window, grace period, and changes are set by the salon. Appointment availability is rechecked when you book.</p>
             )}
@@ -2998,19 +3014,35 @@ function AccountWorkspace({
   const initials = accountName.trim().split(/\s+/).slice(0, 2).map((part) => part[0]).join("").toUpperCase() || "B";
   const maskedPhone = user.phone ? `•••• ${user.phone.slice(-4)}` : "Phone number unavailable";
   const complaints = Array.isArray(data.complaints) ? data.complaints : [];
-  const settingIcon = <span className="profile-setting-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M5 5h14v14H5z" /><path d="M8 9h8M8 13h8M8 17h5" /></svg></span>;
+  const settingIcon = (name) => {
+    const icons = {
+      edit: <><path d="m15 5 4 4" /><path d="M4 20l4.3-.9L19 8.4a2.1 2.1 0 0 0-3-3L5.3 16.1 4 20Z" /></>,
+      language: <><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" /></>,
+      notifications: <><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4" /></>,
+      privacy: <><path d="M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11Z" /><path d="m9 12 2 2 4-4" /></>,
+      salon: <><path d="M3 10h18l-1.5-6h-15L3 10Z" /><path d="M5 10v10h14V10M9 20v-6h6v6" /></>,
+      support: <><circle cx="12" cy="12" r="9" /><path d="M9.6 9a2.5 2.5 0 1 1 4.7 1.2c-.8 1.2-2.3 1.4-2.3 3.3M12 17h.01" /></>,
+      workspace: <><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8" /></>,
+      data: <><path d="M5 3h10l4 4v14H5z" /><path d="M14 3v5h5M8 13h8M8 17h8" /></>,
+    };
+    return <span className="profile-setting-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">{icons[name]}</svg></span>;
+  };
 
   if (!isCustomer) {
     return (
       <section className="workspace narrow-workspace owner-account-workspace">
-        <div className="page-intro compact-intro"><div><p className="eyebrow">Your account</p><h1>Profile</h1><p>Verified identity and account role.</p></div></div>
-        <Card className="profile-card">
-          <div className="profile-avatar">{(user.phone || "B").slice(-2)}</div>
-          <div><h2>{user.displayName || user.name || "BYS account"}</h2><p className="muted">{maskedPhone}</p><StatusPill status={user.role} /></div>
+        <div className="page-intro compact-intro"><div><p className="eyebrow">Your account</p><h1>Profile</h1><p>Manage your identity and account settings.</p></div></div>
+        <Card className="profile-identity-card owner-account-identity-card">
+          <div className="profile-identity-avatar">{initials}</div>
+          <div className="profile-identity-copy">
+            <h2>{accountName}</h2>
+            <p>{maskedPhone}</p>
+            <StatusPill status={user.role} />
+          </div>
         </Card>
-        <AccountSecurity/>
+        <div className="owner-account-security"><AccountSecurity/></div>
         {onSwitchWorkspace && <button type="button" className="profile-setting-row" onClick={() => onSwitchWorkspace("customer")}>
-          {settingIcon}
+          {settingIcon("workspace")}
           <span><strong>Customer Mode</strong><small>Book and manage your personal visits</small></span>
           <span className="profile-setting-chevron" aria-hidden="true">›</span>
         </button>}
@@ -3046,35 +3078,35 @@ function AccountWorkspace({
           setProfileFeedback("");
           setEditing(true);
         }}>
-          {settingIcon}
+          {settingIcon("edit")}
           <span><strong>Edit profile</strong><small>Name and verified contact</small></span>
           <span className="profile-setting-chevron" aria-hidden="true">›</span>
         </button>
         <button type="button" className="profile-setting-row" onClick={() => { setLocale(profile?.locale || "en"); setLanguageOpen(true); }}>
-          {settingIcon}
+          {settingIcon("language")}
           <span><strong>Language</strong><small>{profile?.locale === "ta" ? "Tamil" : "English"} · preferred language</small></span>
           <span className="profile-setting-chevron" aria-hidden="true">›</span>
         </button>
         <button type="button" className="profile-setting-row" onClick={() => { setNotificationPreferences(profile?.notificationPreferences || notificationPreferences); setNotificationOpen(true); }}>
-          {settingIcon}
+          {settingIcon("notifications")}
           <span><strong>Notifications</strong><small>Booking, queue and promotion preferences</small></span>
           <span className="profile-setting-chevron" aria-hidden="true">›</span>
         </button>
         <button type="button" className="profile-setting-row" onClick={() => setPrivacyOpen(true)}>
-          {settingIcon}
+          {settingIcon("privacy")}
           <span><strong>Privacy &amp; account</strong><small>Ask support about your data</small></span>
           <span className="profile-setting-chevron" aria-hidden="true">›</span>
         </button>
         <button type="button" className="profile-setting-row" onClick={() => hasOwnerAccess
           ? onSwitchWorkspace?.("owner")
           : setPage("onboarding")}>
-          {settingIcon}
+          {settingIcon("salon")}
           <span><strong>{hasOwnerAccess ? "Manage My Salon" : "Set Up My Salon"}</strong>
             <small>{hasOwnerAccess ? "Switch to Salon Owner Mode" : "Create your salon in a few steps"}</small></span>
           <span className="profile-setting-chevron" aria-hidden="true">›</span>
         </button>
         <button type="button" className="profile-setting-row" onClick={() => openSupport("support")}>
-          {settingIcon}
+          {settingIcon("support")}
           <span><strong>Help &amp; support</strong><small>Contact support and view requests</small></span>
           <span className="profile-setting-chevron" aria-hidden="true">›</span>
         </button>
@@ -3164,14 +3196,14 @@ function AccountWorkspace({
         <div className="profile-privacy-content">
           <p>BYS retains account and visit records according to the applicable data-retention policy. Requests are reviewed by support and are not deleted automatically.</p>
           <button type="button" className="profile-setting-row" onClick={() => openSupport("privacy_request")}>
-            {settingIcon}<span><strong>Request data export or review</strong><small>Ask support about your account data</small></span><span className="profile-setting-chevron" aria-hidden="true">›</span>
+            {settingIcon("data")}<span><strong>Request data export or review</strong><small>Ask support about your account data</small></span><span className="profile-setting-chevron" aria-hidden="true">›</span>
           </button>
           <button type="button" className="profile-setting-row profile-delete-row" onClick={() => {
             setPrivacyOpen(false);
             setDeleteConfirmed(false);
             setDeleteOpen(true);
           }}>
-            {settingIcon}<span><strong>Request account deletion</strong><small>Creates a confirmed support request</small></span><span className="profile-setting-chevron" aria-hidden="true">›</span>
+            {settingIcon("privacy")}<span><strong>Request account deletion</strong><small>Creates a confirmed support request</small></span><span className="profile-setting-chevron" aria-hidden="true">›</span>
           </button>
         </div>
       </BottomSheet>}
@@ -4456,7 +4488,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
   }
 
   async function checkInAppointment(appointment) {
-    await runAction(async () => {
+    const checkedIn = await runAction(async () => {
       let visit = (await request("/api/visits")).find((item) =>
         readField(item, "appointmentId", "appointment_id") === appointment.id);
       if (!visit) {
@@ -4482,6 +4514,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
       }
       setSelectedAppointmentId("");
     }, "Customer checked in.");
+    if (checkedIn) setPage("owner-queue");
   }
 
   async function createOwnerAppointment(event) {
@@ -5382,7 +5415,12 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
       if (appointmentView === "today") return Number.isFinite(start) && dateAtTimezone(timezone,new Date(start)) === calendarDate;
       if (appointmentView === "history") return terminal || start < now;
       return start >= now && !terminal;
-    }).sort((a,b) => (startOf(a)-startOf(b)) * (appointmentView === "history" ? -1 : 1));
+    }).sort((a,b) => {
+      const statusOrder = appointmentView === "today"
+        ? Number(terminalStatuses.includes(a.status)) - Number(terminalStatuses.includes(b.status))
+        : 0;
+      return statusOrder || (startOf(a)-startOf(b)) * (appointmentView === "history" ? -1 : 1);
+    });
     const selectedDay = new Date(calendarDate + "T12:00:00Z");
     const dateLabel = selectedDay.toLocaleDateString("en-GB",{weekday:"long",day:"numeric",month:"long",timeZone:"UTC"});
     return (

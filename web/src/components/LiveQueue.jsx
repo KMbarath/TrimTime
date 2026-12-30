@@ -6,6 +6,12 @@ const token=n=>n?"T-"+String(n).padStart(3,"0"):"Pending";
 export const clock=value=>value?new Date(value).toLocaleTimeString("en-US",{hour:"numeric",minute:"2-digit",hour12:true,timeZone:"Asia/Kolkata"}):"—";
 const eta=(data,n)=>n==null?"Pending":clock(data.at+n*60000);
 const wait=n=>n==null?"Pending":n+" min";
+const countdownLabel=seconds=>{
+  if(seconds==null)return "Timer unavailable";
+  if(seconds<=0)return "Estimated time reached";
+  const hours=Math.floor(seconds/3600),minutes=Math.floor((seconds%3600)/60),remainder=seconds%60;
+  return `${hours?String(hours).padStart(2,"0")+":" : ""}${String(minutes).padStart(2,"0")}:${String(remainder).padStart(2,"0")} remaining`;
+};
 function useQueue(salon,branch,ids=[],barber=""){
   const [state,set]=useState({}),[version,reload]=useState(0);
   const path=salon&&branch&&"/api/engine/salons/"+salon+"/live?"+new URLSearchParams({branchId:branch,services:ids.join(","),barber:barber||""});
@@ -107,6 +113,21 @@ export function MyToken({cover,visit,salon,services,close,travel,late,arrive,can
   const mine=data?.mine?.id===visit.id?data.mine:null;
   const items=mine?.items?.filter(Boolean)||visit.serviceSnapshot||services.filter(s=>visit.serviceIds?.includes(s.id));
   const status=mine?.status||visit.status;
+  const startedAt=visit.startedAt||visit.started_at;
+  const [timerNow,setTimerNow]=useState(()=>Date.now());
+  useEffect(()=>{
+    if(status!=="serving"||!startedAt)return undefined;
+    setTimerNow(Date.now());
+    const timer=window.setInterval(()=>setTimerNow(Date.now()),1000);
+    return()=>window.clearInterval(timer);
+  },[status,startedAt]);
+  const startedAtMs=startedAt?Date.parse(startedAt):NaN;
+  const plannedSeconds=items.reduce((total,item)=>
+    total+Math.max(0,Number(item.durationMinutes??item.duration)||0)*60,0)
+    +Math.max(0,Number(visit.durationExtensionMinutes||0))*60;
+  const remainingSeconds=status==="serving"&&Number.isFinite(startedAtMs)&&plannedSeconds>0
+    ? Math.max(0,plannedSeconds-Math.max(0,Math.floor((timerNow-startedAtMs)/1000)))
+    : null;
   const dest=data?.latitude!=null&&data?.longitude!=null?data.latitude+","+data.longitude:data?.address||salon?.address;
   const ahead=mine?data.waiting.slice(0,mine.ahead):[];
   const [expanded,setExpanded]=useState(false);
@@ -130,7 +151,10 @@ export function MyToken({cover,visit,salon,services,close,travel,late,arrive,can
       {!active&&<small>Estimated start · {eta(data,mine?.minutes)}</small>}
     </section>
     <ArrivalNote visit={visit}/>
-    <div className="token-serving">Now serving <b>{data?.serving.map(s=>token(s.token)).join(", ")||"—"}</b></div>
+    <div className="token-serving">
+      <span className="token-serving-label">Now serving <b>{data?.serving.map(s=>token(s.token)).join(", ")||(status==="serving"&&visit.tokenNumber?token(visit.tokenNumber):"—")}</b></span>
+      {active&&<span className="token-service-countdown" role="timer">{status==="paused"?"Timer paused":countdownLabel(remainingSeconds)}</span>}
+    </div>
     {!active&&mine&&<section className="token-line">
       <h3>Queue ahead of you</h3>
       <progress aria-label="Queue progress" max={Math.max(1,data.waiting.length)} value={Math.max(1,data.waiting.length-mine.ahead)}/>

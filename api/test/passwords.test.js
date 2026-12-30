@@ -12,9 +12,10 @@ const replacement="Silver hills above the ocean";
 const fields=password=>({password,confirmPassword:password});
 const rejected=status=>error=>error.status===status;
 
-test("password policy accepts long phrases and rejects compromised patterns and mismatches",()=>{
+test("password policy accepts six-character passwords and rejects shorter or compromised passwords",()=>{
+  validatePassword("R!ver8","R!ver8");
   validatePassword(pass.repeat(7),pass.repeat(7));
-  for(const value of ["short","Password123456789","123456789012345678","abcabcabcabcabcabc"])
+  for(const value of ["R!ver","Password123456789","123456789012345678","abcabcabcabcabcabc"])
     assert.throws(()=>validatePassword(value,value));
   assert.throws(()=>validatePassword(pass,replacement));
 });

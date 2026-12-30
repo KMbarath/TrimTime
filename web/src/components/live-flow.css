@@ -73,6 +73,9 @@ dialog.customer-tracker-overlay:has(.customer-token),
 .customer-token {
   .token-salon,.token-serving { display:flex; align-items:center; gap:12px; background:color-mix(in srgb,var(--sandal) 50%,var(--cream)); border-radius:14px; padding:10px 12px; text-align:left; }
   .token-salon b,.token-serving b { font-size:18px; }
+  .token-serving-label { display:flex; min-width:0; align-items:center; gap:7px; }
+  .token-serving-label b { margin-left:0; }
+  .token-service-countdown { margin-left:auto; color:var(--navy); font-size:.78rem; font-weight:800; font-variant-numeric:tabular-nums; white-space:nowrap; }
   .token-cover { background:var(--sandal) url('./salon-placeholder.svg') center/cover; flex:none; width:64px; height:64px; border-radius:10px; overflow:hidden; }
   .token-cover img { width:100%; height:100%; object-fit:cover; }
   .token-stats { display:grid; grid-template-columns:1fr 1fr; align-items:center; margin-top:6px; padding:10px 0 3px; border-top:1px solid color-mix(in srgb, var(--paper) 32%, transparent); }

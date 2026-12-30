@@ -7,13 +7,13 @@ export function PasswordField({label,value,onChange,current=false}){
   const [visible,set]=useState(false);
   return <div className="credential-field"><label>{label}
     <input type={visible?"text":"password"} required autoComplete={current?"current-password":"new-password"}
-      minLength={current?1:15} maxLength={512} value={value} onChange={e=>onChange(e.target.value)}/>
+      minLength={current?1:6} maxLength={512} value={value} onChange={e=>onChange(e.target.value)}/>
   </label><button type="button" aria-label={(visible?"Hide ":"Show ")+label} aria-pressed={visible} onClick={()=>set(!visible)}>{visible?"Hide":"Show"}</button></div>
 }
 export function NewPassword({password,setPassword,confirm,setConfirm,label="New password"}){
   return <>
     <PasswordField label={label} value={password} onChange={setPassword}/>
-    <small>Use at least 15 characters. Try four unrelated words. Avoid common passwords.</small>
+    <small>Use at least 6 characters. Avoid common or easily guessed passwords.</small>
     <PasswordField label="Confirm password" value={confirm} onChange={setConfirm}/>
     {confirm&&confirm!==password&&<small role="alert">Passwords do not match.</small>}
   </>
@@ -31,7 +31,11 @@ export function AccountSecurity(){
       clear();setDone(true);
     }catch(e){setError(e.message)}finally{setBusy(false)}
   }
-  return <><button className="security-link" onClick={()=>{setDone(false);show(true)}}>Account settings · Change password <span>›</span></button>
+  return <><button type="button" className="profile-setting-row profile-security-setting-row" onClick={()=>{setDone(false);show(true)}}>
+      <span className="profile-setting-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="4" y="10" width="16" height="11" rx="2" /><path d="M8 10V7a4 4 0 1 1 8 0v3M12 14v3" /></svg></span>
+      <span><strong>Account settings</strong><small>Change password</small></span>
+      <span className="profile-setting-chevron" aria-hidden="true">›</span>
+    </button>
     {open&&<BottomSheet title="Change password" onClose={()=>{if(!busy){clear();show(false)}}}>
       {done?<p role="status">Password changed. Other sessions have been signed out.</p>:
       <form className="credentials" onSubmit={submit}>

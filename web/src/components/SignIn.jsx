@@ -310,8 +310,8 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
           {newPassword&&<NewPassword {...{password,setPassword,confirm,setConfirm}} label={registration?"Password":"New password"}/>}
           {login&&<><PasswordField current label="Password" value={password} onChange={setPassword}/>
             <button type="button" className="forgot" onClick={()=>chooseMode("reset")}>Forgot password?</button></>}
-          {registration&&<div className="credential-terms"><input type="checkbox" required aria-label="Accept terms and privacy policy" checked={customerTermsAgreed} onChange={e=>setCustomerTermsAgreed(e.target.checked)}/>
-            <button type="button" onClick={()=>setCustomerTermsOpen(true)}>I agree to the Terms &amp; Conditions and Privacy Policy</button></div>}
+          {registration&&<div className="credential-terms"><input type="checkbox" required aria-label="Accept terms and privacy policy" checked={customerTermsAgreed} disabled={!customerTermsAgreed} onChange={e=>setCustomerTermsAgreed(e.target.checked)}/>
+            <button type="button" onClick={()=>setCustomerTermsOpen(true)}>Read the Terms &amp; Conditions and Privacy Policy</button></div>}
           <button className="credential-action" disabled={busy||resendSeconds>0&&stage==="details"&&!login}>
             {busy?"Please wait…":registration?"Create account":login?"Sign in":stage==="password"?(mode==="reset"?"Reset password":"Save and sign in"):"Send OTP"}
           </button>
@@ -380,11 +380,14 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
               <h3>15. Contact Information</h3>
               <p>Platform: BYS. Questions or complaints may be sent through BYS support.</p>
 
-              <p className="customer-terms-confirmation">By selecting “I Agree”, you confirm that you have read and accepted these Customer Terms &amp; Conditions.</p>
-              {customerTermsReachedEnd && <button type="button" className="auth-primary-button customer-terms-agree" onClick={() => { setCustomerTermsAgreed(true); setCustomerTermsReachedEnd(false); setCustomerTermsOpen(false); }}>
-                <span>I Agree</span><span aria-hidden="true">✓</span>
-              </button>}
+              <p className="customer-terms-confirmation">By selecting “Agree”, you confirm that you have read and accepted these Customer Terms &amp; Conditions and Privacy Policy.</p>
             </article>
+            <div className="customer-terms-actions">
+              <small>{customerTermsReachedEnd ? "You’ve reached the end of the terms." : "Scroll to the end to enable agreement."}</small>
+              <button type="button" className="auth-primary-button customer-terms-agree" disabled={!customerTermsReachedEnd} onClick={() => { setCustomerTermsAgreed(true); setCustomerTermsReachedEnd(false); setCustomerTermsOpen(false); }}>
+                <span>Agree &amp; continue</span><span aria-hidden="true">✓</span>
+              </button>
+            </div>
           </BottomSheet>
         )}
       </section>

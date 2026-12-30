@@ -13,8 +13,8 @@ const blocked=new Set(dictionary.passwords);
 let dummy;
 
 export function validatePassword(password, confirmPassword) {
-  if(typeof password!=="string" || [...password].length<15 || password.length>512)
-    throw new AuthError("Use 15–512 characters.",400);
+  if(typeof password!=="string" || [...password].length<6 || password.length>512)
+    throw new AuthError("Use 6–512 characters.",400);
   if(password!==confirmPassword) throw new AuthError("Passwords do not match.",400);
   const simple=password.toLowerCase().replace(/[0@!3$]/g,c=>({"0":"o","@":"a","!":"i","3":"e","$":"s"})[c]).replace(/[^a-z0-9]/g,"");
   if(blocked.has(password.toLowerCase()) || blocked.has(simple) || /^(password|qwerty|letmein|iloveyou|welcome|admin|abc123|changeme|trustnoone|football|monkey|dragon|sunshine|princess|passw[o0]rd|p[a@]ssw[o0]rd|bookyoursaloon|correcthorsebatterystaple)/.test(simple)
