@@ -1,0 +1,130 @@
+import {dictionary} from "@zxcvbn-ts/language-common";
+import crypto from "node:crypto";
+import argon2 from "argon2";
+import { AuthError } from "./errors.js";
+import { normalizeEmail } from "./email-login.js";
+
+const options = {type:argon2.argon2id, memoryCost:65536, timeCost:3, parallelism:1};
+const digest = token => crypto.createHash("sha256").update(token).digest("hex");
+const invalid = () => new AuthError("Invalid or expired verification. Please start again.",400);
+const conflict = () => new AuthError("Unable to save these details. Try signing in or recovering your account.",409);
+// Offline blocklist. No password material is sent to a third party.
+const blocked=new Set(dictionary.passwords);
+let dummy;
+
+export function validatePassword(password, confirmPassword) {
+  if(typeof password!=="string" || [...password].length<15 || password.length>512)
+    throw new AuthError("Use 15–512 characters.",400);
+  if(password!==confirmPassword) throw new AuthError("Passwords do not match.",400);
+  const simple=password.toLowerCase().replace(/[0@!3$]/g,c=>({"0":"o","@":"a","!":"i","3":"e","$":"s"})[c]).replace(/[^a-z0-9]/g,"");
+  if(blocked.has(password.toLowerCase()) || blocked.has(simple) || /^(password|qwerty|letmein|iloveyou|welcome|admin|abc123|changeme|trustnoone|football|monkey|dragon|sunshine|princess|passw[o0]rd|p[a@]ssw[o0]rd|bookyoursaloon|correcthorsebatterystaple)/.test(simple)
+    || /^(.)\1+$|^(.{1,10})\2+.{0,3}$|^\d+$|^\s+$/su.test(password))
+    throw new AuthError("Choose a less common passphrase.",400);
+}
+
+export function passwords(pool, secret, createSession) {
+  async function budget(ip, purpose, identity) {
+    if(!pool) throw new AuthError("Password authentication requires PostgreSQL.",503);
+    for(const [value,limit] of [["ip:"+ip,40],["account:"+identity,10]]){
+      const bucket=crypto.createHmac("sha256",secret).update(purpose+":"+value).digest("hex");
+      const result=await pool.query(`INSERT INTO password_limits VALUES($1,1,now()+interval '15 minutes')
+        ON CONFLICT(bucket) DO UPDATE SET
+          hits=CASE WHEN password_limits.until_at<=now() THEN 1 ELSE password_limits.hits+1 END,
+          until_at=CASE WHEN password_limits.until_at<=now() THEN excluded.until_at ELSE password_limits.until_at END
+        RETURNING hits`,[bucket]);
+      if(result.rows[0].hits>limit)throw new AuthError("Too many attempts. Try again later.",429);
+    }
+    if(crypto.randomInt(64)===0)await pool.query("DELETE FROM password_limits WHERE until_at<now()");
+  }
+
+  async function transaction(fn){
+    const db=await pool.connect();
+    try{
+      await db.query("BEGIN");
+      const value=await fn(db);
+      await db.query("COMMIT");
+      return value;
+    }catch(error){
+      await db.query("ROLLBACK");
+      if(error.code==="23505")throw conflict();
+      throw error;
+    }finally{db.release()}
+  }
+
+  async function attach(db,user,email,hash){
+    await db.query("SELECT pg_advisory_xact_lock(hashtext($1))",[email]);
+    const other=await db.query(`SELECT 1 FROM users WHERE lower(btrim(email))=$1 AND id<>$2
+      UNION ALL SELECT 1 FROM verified_email_logins WHERE (email=$1 AND user_id<>$2) OR (user_id=$2 AND email<>$1)`,[email,user.id]);
+    if(other.rowCount)throw conflict();
+    await db.query("INSERT INTO password_credentials VALUES($1,$2,$3)",[user.id,email,hash]);
+    await db.query("UPDATE users SET email=$2 WHERE id=$1",[user.id,email]);
+    user.email=email;
+  }
+
+  async function verified(db,mode,user,fields){
+    const existing=mode!=="register" && user && (await db.query("SELECT 1 FROM password_credentials WHERE user_id=$1",[user.id])).rowCount;
+    if(mode==="register"){
+      const hash=await argon2.hash(fields.password,options);
+      if(user) return {error:conflict()};
+      const email=normalizeEmail(fields.email);
+      validatePassword(fields.password,fields.confirmPassword);
+      await db.query("SAVEPOINT registration");
+      try{
+        const {rows:[created]}=await db.query("INSERT INTO users(id,phone,role,status) VALUES(gen_random_uuid(),$1,'customer','active') RETURNING *",[fields.mobile]);
+        await attach(db,created,email,hash);
+        await db.query("INSERT INTO customer_profiles(user_id,phone) VALUES($1,$2)",[created.id,created.phone]);
+        await db.query("INSERT INTO user_profiles(user_id,display_name,metadata) VALUES($1,$2,$3)",[created.id,fields.displayName.trim(),{termsAcceptedAt:new Date().toISOString(),termsVersion:"customer-2026-12-25",privacyAccepted:true}]);
+        return {result:{...await createSession(db,created),created:true}};
+      }catch(e){
+        if(e.code!=="23505"&&e.status!==409)throw e;
+        await db.query("ROLLBACK TO registration");
+        return {error:conflict()};
+      }
+    }
+    if(!user||user.status!=="active")return {error:invalid()};
+    if(mode==="setup"&&existing)return {result:await createSession(db,user)};
+    if(mode==="reset"&&!existing)return {error:invalid()};
+    const grant=crypto.randomBytes(32).toString("hex");
+    await db.query(`INSERT INTO password_grants VALUES($1,$2,$3,now()+interval '5 minutes')
+      ON CONFLICT(user_id,purpose) DO UPDATE SET digest=excluded.digest,expires_at=excluded.expires_at`,[digest(grant),user.id,mode]);
+    return {result:{grant,purpose:mode}};
+  }
+
+  async function handle(action,body,ip,actor){
+    const login=action==="login", change=action==="change-password", setup=action==="setup-password";
+    const email=login||setup?normalizeEmail(body.email):null;
+    const grant=typeof body.grant==="string"?digest(body.grant):"";
+    await budget(ip,action,login?email:change?actor.id:grant);
+    if(!login)validatePassword(body.password,body.confirmPassword);
+    let current;
+    if(login||change){
+      const password=login?body.password:body.currentPassword;
+      if(typeof password!=="string"||password.length>512)throw new AuthError("Invalid credentials.",400);
+      const result=await pool.query("SELECT user_id,digest FROM password_credentials WHERE "+(login?"email":"user_id")+"=$1",[login?email:actor.id]);
+      current=result.rows[0];
+      dummy??=argon2.hash(crypto.randomBytes(32),options);
+      const valid=await argon2.verify(current?.digest||await dummy,password);
+      if(!valid||!current)throw new AuthError(login?"Invalid email or password.":"Check your current password or use mobile OTP to set up credentials.",login?401:400);
+    }else{
+      current=(await pool.query("SELECT user_id FROM password_grants WHERE digest=$1 AND purpose=$2 AND expires_at>now()",[grant,setup?"setup":"reset"])).rows[0];
+      if(!current)throw invalid();
+    }
+    const hash=login?null:await argon2.hash(body.password,options);
+    return transaction(async db=>{
+      const id=current.user_id;
+      const {rows:[user]}=await db.query("SELECT * FROM users WHERE id=$1 AND status='active' FOR UPDATE",[id]);
+      if(!user)throw new AuthError("Invalid email or password.");
+      if(login||change){
+        if(!(await db.query("SELECT 1 FROM password_credentials WHERE user_id=$1 AND digest=$2",[id,current.digest])).rowCount)throw invalid();
+        if(login)return createSession(db,user);
+        if(!(await db.query("SELECT 1 FROM auth_sessions WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL AND expires_at>now()",[actor.sessionId,id])).rowCount)throw invalid();
+      }else if(!(await db.query("DELETE FROM password_grants WHERE digest=$1 AND user_id=$2 AND purpose=$3 AND expires_at>clock_timestamp()",[grant,id,setup?"setup":"reset"])).rowCount)throw invalid();
+      if(setup)await attach(db,user,email,hash);
+      else if(!(await db.query("UPDATE password_credentials SET digest=$1 WHERE user_id=$2",[hash,id])).rowCount)throw invalid();
+      await db.query("DELETE FROM password_grants WHERE user_id=$1",[id]);
+      await db.query("UPDATE auth_sessions SET revoked_at=now() WHERE user_id=$1 AND revoked_at IS NULL AND id IS DISTINCT FROM $2::uuid",[id,change?actor.sessionId:null]);
+      return setup?createSession(db,user):{ok:true};
+    });
+  }
+  return {verified,handle,budget};
+}

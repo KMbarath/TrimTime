@@ -610,7 +610,7 @@ function isPublicRequest(req) {
   if (req.method === "POST" && ["/api/public/branch-preview","/api/public/visit-token"].includes(routePath)) return true;
   if (req.method === "POST" && routePath === "/api/webhooks/razorpay") return true;
   return req.method === "POST" && [
-    "/api/auth/request-otp", "/api/auth/verify-otp", "/api/auth/refresh", "/api/auth/dev-login",
+    "/api/auth/login", "/api/auth/reset-password", "/api/auth/setup-password", "/api/auth/request-otp", "/api/auth/verify-otp", "/api/auth/refresh", "/api/auth/dev-login",
   ].includes(routePath);
 }
 
@@ -975,12 +975,21 @@ app.post("/api/auth/verify-mobile", get(async (req, res) => {
   res.json(await authService.verifyOtp(req.body?.phone, req.body?.code, req.body || {}, req.auth));
 }));
 
+for(const action of ["login","setup-password","reset-password","change-password"]){
+  app.post("/api/auth/"+action,get(async(req,res)=>{
+    const result=await authService.password(action,req.body||{},req.otpClientIp||req.ip,req.auth);
+    if(!result.token)return res.json({ok:true});
+    res.setHeader("Set-Cookie",refreshCookie(result.refreshToken,result.expiresAt));
+    res.json({token:result.token,user:result.user});
+  }));
+}
 app.post("/api/auth/request-otp", get(async (req, res) => {
   const result = await authService.requestOtp(req.body?.identifier ?? req.body?.phone, req.otpClientIp || req.ip, req.body?.requestId, undefined, req.body);
   res.json(result);
 }));
 app.post("/api/auth/verify-otp", get(async (req, res) => {
   const result = await authService.verifyOtp(req.body?.identifier ?? req.body?.phone, req.body?.code, req.body || {});
+  if(result.grant)return res.json(result);
   res.setHeader("Set-Cookie", refreshCookie(result.refreshToken, result.expiresAt));
   res.json({ token: result.token, user: result.user, created: result.created });
 }));
@@ -1088,11 +1097,11 @@ app.patch("/api/me/profile", get(async (req, res) => {
     const email = req.body.email?.trim().toLowerCase() || null;
     assert(!email || (email.length <= 320 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)),
       "email must be a valid email address", 400);
-    if (postgresMode && (runtimeConfig.isolated || process.env.OTP_PROVIDER === "msg91-widget")) {
+    if (postgresMode) {
       const identity = await pgRepositories.pool.query(
-        "SELECT user_id,email FROM verified_email_logins WHERE user_id=$1 OR email=$2", [req.auth.id, email]);
+        `SELECT user_id,email FROM verified_email_logins WHERE user_id=$1 OR email=$2 UNION ALL SELECT user_id,email FROM password_credentials WHERE user_id=$1 OR email=$2`, [req.auth.id, email]);
       assert(identity.rows.every(row => row.user_id === req.auth.id && row.email === email),
-        "A verified login email cannot be changed through Profile.", 409);
+        "A login email cannot be changed through Profile.", 409);
     }
     updates.email = email;
   }

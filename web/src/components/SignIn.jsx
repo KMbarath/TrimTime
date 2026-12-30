@@ -1,12 +1,16 @@
+import {NewPassword, PasswordField} from "./PasswordFields.jsx";
 import { openWidget } from "../widget.js";
 import React, { useEffect, useRef, useState } from "react";
 import { request, startSession } from "../api.js";
-import { Feedback } from "./ui.jsx";
+
 import BottomSheet from "./BottomSheet.jsx";
 
 export default function SignIn({ onSignedIn, onMobileVerified }) {
-  const [mode, setMode] = useState("signin");
+  const [mode, setMode] = useState(onMobileVerified?"signin":"register");
+  const [password,setPassword]=useState(""),[confirm,setConfirm]=useState(""),[grant,setGrant]=useState("");
+  const registration=mode==="register", login=mode==="login";
   const [stage, setStage] = useState("details");
+  const newPassword=registration||stage==="password";
   const [testOtp, setTestOtp] = useState(false);
   useEffect(() => {
     if (import.meta.env.DEV && ["localhost", "127.0.0.1"].includes(location.hostname)) {
@@ -67,7 +71,7 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
     if (!viewport) return;
     function revealInput() {
       const input = document.activeElement;
-      if (!input?.matches(".auth-sheet input")) return;
+      if (!input?.matches(".credential-card input")) return;
       const rect = input.getBoundingClientRect();
       const top = viewport.offsetTop + 16;
       const bottom = viewport.offsetTop + viewport.height - 16;
@@ -87,6 +91,8 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
     sdkSession.current = null;
     widget.current = null;
     setMode(nextMode);
+    setByEmail(nextMode==="email");
+    setPassword("");setConfirm("");setGrant("");
     setStage("details");
     setCode("");
     setCodeDigits(["", "", "", "", "", ""]);
@@ -103,7 +109,9 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
   async function requestCode(event) {
     event?.preventDefault();
     if (submitting.current || resendSeconds || !validPhone) return;
-    if (mode === "signup" && !customerTermsAgreed) {
+    if(registration&&(!name.trim()||!email.trim())){setError("Enter your name and email.");return}
+    if(registration&&password!==confirm){setError("Passwords do not match.");return}
+    if (registration && !customerTermsAgreed) {
       setError("Please read and accept the Customer Terms & Conditions to create your account.");
       return;
     }
@@ -123,7 +131,7 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
       const security = browserSdk ? { browserSdk } : {};
       const result = await request(linking ? "/api/auth/request-mobile" : "/api/auth/request-otp", {
         method: "POST",
-        body: JSON.stringify({ ...security, mode, requestId: lastRequest.current.requestId,
+        body: JSON.stringify({ ...security, mode:byEmail||mode==="mobile"?"signin":mode, requestId: lastRequest.current.requestId,
           ...(byEmail ? { identifier } : { phone: number }) })
       });
       if (browserSdk) {
@@ -175,28 +183,22 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
         body: JSON.stringify({
           ...(byEmail ? { identifier } : { phone: identifier }),
           ...proof,
-          mode,
+          mode:byEmail||mode==="mobile"?"signin":mode,
+          ...(registration?{email,password,confirmPassword:confirm}:{}),
           displayName: name.trim(),
-          termsAccepted: mode === "signup" ? customerTermsAgreed : undefined,
-          termsAcceptedAt: mode === "signup" ? new Date().toISOString() : undefined,
+          termsAccepted: registration ? customerTermsAgreed : undefined,
+          termsAcceptedAt: registration ? new Date().toISOString() : undefined,
         })
       });
       if (linking) {
         onMobileVerified(result.phone);
         return;
       }
-      startSession(result);
-      let signedInUser = result.user;
-      if (!byEmail && result.created && email.trim()) {
-        try {
-          await request("/api/me/profile", { method: "PATCH", body: JSON.stringify({ email: email.trim() }) });
-          signedInUser = { ...result.user, email: email.trim() };
-        } catch {
-          onSignedIn(result.user, "Your account is ready. Please check your email address in Profile.");
-          return;
-        }
+      if(result.grant){
+        setGrant(result.grant);setStage("password");setMessage("");setCode("");setDevelopmentCode("");return;
       }
-      onSignedIn(signedInUser);
+      startSession(result);
+      onSignedIn(result.user);
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -205,134 +207,34 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
     }
   }
 
-  const title = mode === "signup"
-    ? "Create your account"
-    : locale === "ta" ? "மீண்டும் வருக" : "Welcome back.";
-
-  return (
-    <main className={`auth-page auth-page--${mode}${stage === "verify" ? " auth-stage-verify" : ""}`}>
-      {mode === "signin" ? (
-        <div className="auth-hero">
-          <div className="auth-brand"><span className="auth-scissors" aria-hidden="true">✂</span><strong>BYS</strong></div>
-          <span className="auth-hero-clock" aria-hidden="true"><span>✂</span></span>
-          <h1>{locale === "ta" ? <>உங்கள் மிடுக்கு.<br />உங்கள் நடை.</> : <>Your time.<br />Your style.</>}</h1>
-        </div>
-      ) : (
-        <>
-          <header className="auth-signup-header">
-            <div className="auth-brand auth-brand-compact"><span className="auth-scissors" aria-hidden="true">✂</span><strong>BYS</strong></div>
-          </header>
-          {stage === "details" && <div className="auth-signup-heading">
-            <span className="auth-signup-icon" aria-hidden="true">✂</span>
-            <h1><span>Good hair.</span><br /><strong>Great timing.</strong></h1>
-            <p>Book Your Saloon</p>
-          </div>}
-        </>
-      )}
-
-      <section className="auth-sheet" aria-labelledby="auth-title">
-        <div className="auth-sheet-grabber" aria-hidden="true"><span /></div>
-        {testOtp && <strong role="status">TEST MODE — No real OTP will be sent.</strong>}
-        <h2 id="auth-title">{stage === "verify" ? (byEmail ? "Verify your email" : "Verify your number") : linking ? "Verify your mobile" : title}</h2>
-        <p className="auth-sheet-subtitle">
-          {stage === "verify"
-            ? `Enter the 6-digit code sent to ${identifier}`
-            : linking ? "Verify your mobile before booking or joining a queue."
-            : mode === "signup"
-              ? "Create your BYS account."
-            : locale === "ta" ? "உங்கள் அடுத்த சேவையை முன்பதிவு செய்ய உள்நுழைக." : "Sign in to book your next look."}
-        </p>
-
-        {stage === "details" ? (
-          <form onSubmit={requestCode} className="stack-form auth-form">
-            {mode === "signup" && (
-              <label className="field" htmlFor="auth-full-name">
-                <span>Full name</span>
-                <input
-                  id="auth-full-name"
-                  type="text"
-                  autoComplete="name"
-                  value={name}
-                  onChange={(event) => setName(event.target.value)}
-                  placeholder="Enter your name"
-                  maxLength={80}
-                  required
-                />
-              </label>
-            )}
-            <div className="auth-contact">
-              {!linking && (testOtp || import.meta.env.VITE_MSG91_WIDGET_TOKEN) && (
-                <button type="button" className="auth-change-number contact-switch" disabled={busy}
-                  onClick={() => { chooseMode(mode); setByEmail(!byEmail); }}>
-                  {byEmail ? "Use mobile" : "Use email"}
-                </button>
-              )}
-              {byEmail ? (
-                <label className="field" htmlFor="login-email">
-                  <span>Email address</span>
-                  <input id="login-email" type="email" autoComplete="email" disabled={busy}
-                    maxLength={254} required value={loginEmail} placeholder="Your email address"
-                    onChange={event => setLoginEmail(event.target.value)} />
-                </label>
-              ) : (
-            <label className="field" htmlFor="auth-phone">
-              <span>{locale === "ta" ? "மொபைல் எண்" : "Mobile number"}</span>
-              <span className="auth-phone-control">
-                <span className="auth-phone-prefix" aria-label="India country code">🇮🇳 <strong>+91</strong></span>
-                <input
-                  disabled={busy}
-                  id="auth-phone"
-                  type="tel"
-                  autoComplete="tel-national"
-                  inputMode="numeric"
-                  pattern="[0-9]{10}"
-                  maxLength={24}
-                  value={phone}
-                  onChange={(event) => {
-                    const input = event.target.value.replace(/[()\s.-]/g, "");
-                    const national = input.replace(/^(?:\+91|0091|91|0)(?=\d{10}$)/, "");
-                    setPhone(national);
-                    if (lastRequest.current?.phone !== "+91" + national) lastRequest.current = null;
-                  }}
-                  placeholder="Enter mobile number"
-                  required
-                />
-              </span>
-            </label>
-              )}
-            </div>
-            {!byEmail && mode === "signup" && (
-              <label className="field" htmlFor="auth-email">
-                <span>Email <span className="auth-optional">Optional</span></span>
-                <input
-                  id="auth-email"
-                  type="email"
-                  autoComplete="email"
-                  value={email}
-                  onChange={(event) => setEmail(event.target.value)}
-                  placeholder="Your email address"
-                  maxLength={320}
-                />
-              </label>
-            )}
-            {!byEmail && phone.length >= 10 && !validPhone && <span role="alert">Enter a valid 10-digit Indian mobile number.</span>}
-            {mode === "signup" && (
-              <div className="auth-terms-agreement">
-                <label>
-                  <input type="checkbox" checked={customerTermsAgreed} disabled aria-label="Customer Terms accepted" />
-                  <span>I have read and agree to the Customer Terms &amp; Conditions.</span>
-                </label>
-                <button type="button" onClick={() => { setCustomerTermsReachedEnd(false); setCustomerTermsOpen(true); }}>Read full terms</button>
-              </div>
-            )}
-            <button type="submit" className="auth-primary-button" disabled={busy || resendSeconds > 0 || !validPhone || (mode === "signup" && (!name.trim() || !customerTermsAgreed))}>
-              <span className="auth-button-label">
-                {busy ? "Sending code…" : resendSeconds ? `Retry in ${resendSeconds}s` : mode === "signup" ? "Create account" : "Continue"}
-              </span>
-              <span className="auth-button-arrow" aria-hidden="true">→</span>
-            </button>
-          </form>
-        ) : (
+  async function save(event){
+    event.preventDefault();
+    if(submitting.current)return;
+    if(newPassword&&password!==confirm){setError("Passwords do not match.");return}
+    submitting.current=true;setBusy(true);setError("");setMessage("");
+    try{
+      const action=login?"login":mode==="reset"?"reset-password":"setup-password";
+      const result=await request("/api/auth/"+action,{method:"POST",body:JSON.stringify({
+        password,...(login?{email}:{grant,confirmPassword:confirm,...(mode==="setup"?{email}:{})})
+      })});
+      if(mode==="reset"){
+        chooseMode("login");setMessage("Password reset successfully.");return;
+      }
+      startSession(result);onSignedIn(result.user);
+    }catch(e){setError(e.message)}finally{submitting.current=false;setBusy(false)}
+  }
+  const title=stage==="verify"?(mode==="reset"?"Verify recovery OTP":byEmail?"Verify email":"Verify mobile number"):
+    stage==="password"?(mode==="reset"?"Reset password":"Set up email sign-in"):
+    linking?"Verify mobile number":({login:"Sign in",register:"Create account",reset:"Forgot password?",setup:"Mobile sign-in",mobile:"Sign in with mobile OTP",email:"Verified email sign-in"})[mode];
+  const mobile=stage==="details"&&!login&&!byEmail;
+  const needsEmail=login||registration||stage==="password"&&mode==="setup";
+  return (<main className="credential-page">
+    <section className="credential-card" aria-labelledby="auth-title">
+      <div className="credential-brand"><img src="/favicon.svg" alt=""/>BYS <small>Book Your Saloon</small></div>
+      <h1 id="auth-title">{title}</h1>
+      {testOtp&&!login&&stage!=="password"&&<small>Local test mode · No SMS sent</small>}
+      {message&&<p role="status">{message}</p>}
+      {stage==="verify"?<><p>Enter the 6-digit code for <b>{identifier}</b>.</p>
           <form onSubmit={verifyCode} className="stack-form auth-form">
             <label className="field" htmlFor="auth-code">
               <span>{locale === "ta" ? "சரிபார்ப்பு குறியீடு" : "Verification code"}</span>
@@ -386,7 +288,7 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
               <button type="button" className="auth-resend" disabled={busy || resendSeconds > 0} onClick={requestCode}>
                 {sending ? "Sending…" : resendSeconds > 0 ? `Resend in ${resendSeconds}s` : "Resend code"}
               </button>
-              <button type="button" className="auth-change-number" disabled={busy} onClick={() => chooseMode(mode)}>
+              <button type="button" className="auth-change-number" disabled={busy} onClick={() => {setStage("details");setError("");setMessage("");setCode("");setResendSeconds(0);sdkSession.current?.close();sdkSession.current=null;widget.current=null}}>
                 {byEmail ? "Change email" : "Change number"}
               </button>
             </div>
@@ -395,27 +297,36 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
               <span className="auth-button-arrow" aria-hidden="true">→</span>
             </button>
           </form>
-        )}
-
-        <Feedback error={error} success={message} />
-        {import.meta.env.DEV && developmentCode && <p className="dev-code">Development code: <strong>{developmentCode}</strong></p>}
-        {!linking && (stage === "details" || error) && (
-          <p className="auth-mode-switch">
-            {mode === "signup" ? "Already registered?" : locale === "ta" ? "BYS-க்கு புதியவரா?" : "New to BYS?"}{" "}
-            <button type="button" disabled={busy} onClick={() => chooseMode(mode === "signup" ? "signin" : "signup")}>
-              {mode === "signup" ? "Sign in" : "Create account"}
-            </button>
-          </p>
-        )}
-        <p className="auth-terms">
-          {mode === "signup"
-            ? "By creating an account, you agree to our Terms of Service and Privacy Policy."
-            : locale === "ta"
-              ? "தொடர்வதன் மூலம் விதிமுறைகள் மற்றும் தனியுரிமைக் கொள்கையை ஏற்கிறீர்கள்."
-              : "By continuing, you agree to our Terms of Service and Privacy Policy."}
-        </p>
+        </>:<form className="credentials" onSubmit={login||stage==="password"?save:requestCode}>
+          {registration&&<label>Full name<input autoComplete="name" value={name} maxLength={80} required pattern=".*[^ ].*" onChange={e=>setName(e.target.value)}/></label>}
+          {(needsEmail||byEmail)&&<label>Email address<input type="email" maxLength={254} autoComplete={login?"username":"email"} required
+            pattern="[^@ ]+@[^@ ]+[.][^@ ]+" value={byEmail?loginEmail:email} onChange={e=>(byEmail?setLoginEmail:setEmail)(e.target.value)}/></label>}
+          {mobile&&<>
+            {mode==="reset"&&<small>Enter the mobile number registered to your account.</small>}
+            <label>Mobile number<span className="credential-phone">+91<input type="tel" inputMode="numeric" autoComplete="tel-national" required pattern="[6-9][0-9]{9}"
+              placeholder="10-digit mobile number" value={phone} onChange={e=>setPhone(e.target.value.replace(/\D/g,"").replace(/^91(?=\d{10}$)/,"").slice(0,10))}/></span></label>
+            {phone.length===10&&!validPhone&&<small role="alert">Enter a valid Indian mobile number.</small>}
+          </>}
+          {newPassword&&<NewPassword {...{password,setPassword,confirm,setConfirm}} label={registration?"Password":"New password"}/>}
+          {login&&<><PasswordField current label="Password" value={password} onChange={setPassword}/>
+            <button type="button" className="forgot" onClick={()=>chooseMode("reset")}>Forgot password?</button></>}
+          {registration&&<div className="credential-terms"><input type="checkbox" required aria-label="Accept terms and privacy policy" checked={customerTermsAgreed} onChange={e=>setCustomerTermsAgreed(e.target.checked)}/>
+            <button type="button" onClick={()=>setCustomerTermsOpen(true)}>I agree to the Terms &amp; Conditions and Privacy Policy</button></div>}
+          <button className="credential-action" disabled={busy||resendSeconds>0&&stage==="details"&&!login}>
+            {busy?"Please wait…":registration?"Create account":login?"Sign in":stage==="password"?(mode==="reset"?"Reset password":"Save and sign in"):"Send OTP"}
+          </button>
+        </form>}
+        {error&&<p role="alert">{error}</p>}
+        {import.meta.env.DEV&&developmentCode&&<small>Development code: {developmentCode}</small>}
+        {!linking&&<footer>
+          {mode==="setup"&&stage==="details"&&<button disabled={busy} onClick={()=>chooseMode("mobile")}>Continue with OTP only</button>}
+          {login&&<><button disabled={busy} onClick={()=>chooseMode("setup")}>Previously signed in with mobile OTP?</button>
+            <button disabled={busy} onClick={()=>chooseMode("email")}>Use verified email OTP</button></>}
+          <div>{registration?"Already have an account? ":login?"Don't have an account? ":""}
+          <button disabled={busy} onClick={()=>chooseMode(login?"register":"login")}>{login?"Create account":registration?"Sign in":"Back to sign in"}</button></div>
+        </footer>}
         {customerTermsOpen && (
-          <BottomSheet title="BYS Customer Terms & Conditions" className="customer-terms-sheet" onClose={() => setCustomerTermsOpen(false)}>
+          <BottomSheet title="Customer Terms & Privacy Policy" className="customer-terms-sheet" onClose={() => setCustomerTermsOpen(false)}>
             <article className="customer-terms-content" ref={customerTermsContentRef} onScroll={(event) => {
               const element = event.currentTarget;
               if (element.scrollHeight - element.scrollTop - element.clientHeight < 24) setCustomerTermsReachedEnd(true);

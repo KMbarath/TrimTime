@@ -425,9 +425,10 @@ function App() {
       setApiWorkspaceMode("customer");
       return;
     }
-    let savedMode = "customer";
+    let savedMode = user.role==="owner"?"owner":"customer";
     try {
-      savedMode = localStorage.getItem(`trimtime.workspace-mode.${user.id}`) === "owner" ? "owner" : "customer";
+      const saved=localStorage.getItem(`trimtime.workspace-mode.${user.id}`);
+      if(saved==="owner"||saved==="customer")savedMode=saved;
     } catch {}
     workspaceScope.current = user.id + "/" + savedMode;
     setWorkspaceModeState(savedMode);

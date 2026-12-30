@@ -1,3 +1,4 @@
+import {AccountSecurity} from "./PasswordFields.jsx";
 import {Preview,Ticket,MyToken,clock as queueClock} from "./LiveQueue.jsx";
 import "./live-owner.css";
 import {ServiceCard,ServiceEditor} from "./ServiceEditor.jsx";
@@ -2866,6 +2867,7 @@ function AccountWorkspace({
           <div className="profile-avatar">{(user.phone || "B").slice(-2)}</div>
           <div><h2>{user.displayName || user.name || "BYS account"}</h2><p className="muted">{maskedPhone}</p><StatusPill status={user.role} /></div>
         </Card>
+        <AccountSecurity/>
         {onSwitchWorkspace && <button type="button" className="profile-setting-row" onClick={() => onSwitchWorkspace("customer")}>
           {settingIcon}
           <span><strong>Customer Mode</strong><small>Book and manage your personal visits</small></span>
@@ -2951,6 +2953,7 @@ function AccountWorkspace({
           ))}
         </section>
       )}
+      <AccountSecurity/>
       {onSignOut && <button type="button" className="profile-signout-button" onClick={() => setSignOutConfirmOpen(true)}>Sign out <span aria-hidden="true">→</span></button>}
       {signOutConfirmOpen && <BottomSheet title="Sign out of BYS?" onClose={() => setSignOutConfirmOpen(false)}>
         <div className="profile-preference-form">
@@ -6279,6 +6282,7 @@ function BarberWorkspace({ page, data, user, refresh, setPage, signOut, dataLoad
           <button type="button" role="tab" aria-selected="false" onClick={() => setSignOutConfirmOpen(true)}>Profile</button>
         </div>
         <Feedback error={error || scheduleError} success={success} />
+        <AccountSecurity/>
         <Card className="barber-calendar-card">
           <div className="barber-calendar-title"><strong>December 2026</strong><div><button type="button" aria-label="Previous month">‹</button><button type="button" aria-label="Next month">›</button></div></div>
           <div className="barber-calendar-grid">
@@ -7155,6 +7159,7 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
         )}{false && <>
           <Card className="admin-rule-card"><h2>Runtime settings</h2><p>Storage: {settings.storage || "Unavailable"}</p><p>Development auth: {settings.developmentAuth ? "Enabled" : "Disabled"}</p><p>OTP delivery URL: {settings.otpDeliveryConfigured ? "Configured" : "Not configured"}</p></Card>
         </>}
+        {tab === "security" && <AccountSecurity/>}
         {tab === "security" && <button type="button" className="profile-signout-button" onClick={() => setSignOutConfirmOpen(true)}>Sign out <span aria-hidden="true">→</span></button>}
         {signOutConfirmOpen && <BottomSheet title="Sign out of BYS?" onClose={() => setSignOutConfirmOpen(false)}>
           <div className="profile-preference-form">

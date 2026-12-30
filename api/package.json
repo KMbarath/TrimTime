@@ -10,6 +10,8 @@
     "db:import": "node import-json.js"
   },
   "dependencies": {
+    "@zxcvbn-ts/language-common": "^3.0.4",
+    "argon2": "^0.44.0",
     "aws4fetch": "^1.0.20",
     "cors": "^2.8.5",
     "express": "^5.1.0",

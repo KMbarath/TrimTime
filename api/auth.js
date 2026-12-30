@@ -1,3 +1,4 @@
+import { passwords, validatePassword } from "./passwords.js";
 import { normalizeEmail, emailLogin, attachMobile } from "./email-login.js";
 import { checkWidgetClient, dispatchWidget, redeemWidget, verifyWidgetIdentity, widgetProofDeadline, WIDGET_ID } from "./widget.js";
 import crypto from "node:crypto";
@@ -104,7 +105,13 @@ export function createAuthService({
     throw new Error("Widget requires PostgreSQL, MSG91_AUTH_KEY and disabled development auth");
   }
   const strict = (widget && browserWidget) || isolated;
+  const credentials=passwords(pool,secret,createPgSession);
+  const passwordIntent=mode=>["register","setup","reset"].includes(mode)?mode:null;
   function purpose(mode, actor) {
+    if(!actor && passwordIntent(mode)){
+      if(!pool)throw new AuthError("Password authentication needs PostgreSQL.",503);
+      return mode;
+    }
     if (!strict) return "";
     if (actor) return "link";
     if (!["signin", "signup"].includes(mode)) throw new AuthError("Choose Sign In or Create Account.", 400);
@@ -191,6 +198,10 @@ export function createAuthService({
     if (widget && !browser) checkWidgetClient(widgetClient);
     const intent = purpose(widgetClient?.mode, actor);
     const { phone, email } = challengeIdentity(rawPhone, actor);
+    if(passwordIntent(intent)){
+      if(email)throw new AuthError("Mobile verification required.",400);
+      await credentials.budget(ip,"mobile",phone);
+    }
     const code = widget ? null : isolated ? testCode : String(crypto.randomInt(100000, 1000000));
     if (requestId != null && (typeof requestId !== "string" ||
         !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(requestId))) {
@@ -225,6 +236,7 @@ export function createAuthService({
           [otpId, phone, otpDigest(phone, widget ? (actor ? actor.id + ":" + otpId : otpId) : isolated ? JSON.stringify([intent, actor?.id, actor?.sessionId, otpId, code]) : code), new Date(Date.now() + OTP_SECONDS * 1000), ipHash],
         );
         if (!inserted.rowCount) throw cooldown();
+        if(passwordIntent(intent)) await client.query("UPDATE otp_verifications SET password_intent=$1 WHERE id=$2",[intent,otpId]);
         await client.query("COMMIT");
       } catch (error) {
         await client.query("ROLLBACK").catch(() => {});
@@ -295,18 +307,24 @@ export function createAuthService({
       });
       throw error;
     }
-    return { accepted: true, resendAfterSeconds: RESEND_SECONDS, ...deliveryResult };
+    return { accepted: true, ...(passwordIntent(intent)?{challengeId:otpId}:{}), resendAfterSeconds: RESEND_SECONDS, ...deliveryResult };
   }
 
   async function verifyOtp(rawPhone, rawCode, registration = {}, actor) {
     const { phone, email } = challengeIdentity(rawPhone, actor);
-    const name = registration.mode === "signup" && typeof registration.displayName === "string" ? registration.displayName.trim() : null;
-    if (registration.mode === "signup" && (!name || name.length > 80)) throw new AuthError("Enter your full name.", 400);
-    if (registration.mode === "signup" && registration.termsAccepted !== true) {
+    const registering=["signup","register"].includes(registration.mode);
+    if(registration.mode==="register"){
+      normalizeEmail(registration.email);
+      validatePassword(registration.password,registration.confirmPassword);
+    }
+    const name = registering && typeof registration.displayName === "string" ? registration.displayName.trim() : null;
+    if (registering && (!name || name.length > 80)) throw new AuthError("Enter your full name.", 400);
+    if (registering && registration.termsAccepted !== true) {
       throw new AuthError("Accept the Customer Terms & Conditions to create an account.", 400);
     }
     const code = typeof rawCode === "string" || typeof rawCode === "number" ? String(rawCode) : "";
     const intent = purpose(registration.mode, actor);
+    if(passwordIntent(intent)&&email)throw new AuthError("Mobile verification required.",400);
     let proof, proofExpires;
     if (widget && browserWidget) {
       const { challengeId, widgetToken, exchangeKey } = registration;
@@ -356,12 +374,12 @@ export function createAuthService({
       try {
         await client.query("BEGIN");
         const otp = await client.query(
-          `SELECT id,otp_hash,expires_at,attempts FROM otp_verifications
+          `SELECT id,otp_hash,expires_at,attempts,password_intent FROM otp_verifications
            WHERE phone=$1 AND consumed_at IS NULL ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
           [phone],
         );
         const record = otp.rows[0];
-        if ((widget || isolated) && (!record || record.id !== registration.challengeId)) {
+        if ((record?.password_intent??null)!==passwordIntent(intent) || (widget || isolated || passwordIntent(intent)) && (!record || record.id !== registration.challengeId)) {
           throw new AuthError("Verification expired. Request a new code.", 401);
         }
         if (!record || new Date(record.expires_at).getTime() <= Date.now()) {
@@ -407,6 +425,10 @@ export function createAuthService({
               );
               if (ambiguous.rowCount) outcome = { error: new AuthError("Please contact support to verify your account.", 409) };
             }
+            if(passwordIntent(intent)){
+              if(!outcome&&result.rowCount<=1)outcome=await credentials.verified(client,intent,result.rows[0],{...registration,mobile:phone});
+              else outcome={error:new AuthError("Invalid or expired verification.",400)};
+            }else{
             let created = false;
             if (intent === "signin" && !result.rowCount) outcome ||= { error: new AuthError("No account found. Please create an account to continue.", 409) };
             if (!outcome && !result.rowCount && (intent === "signup" || (!strict && (widget || registration.mode !== "signin")))) {
@@ -443,6 +465,7 @@ export function createAuthService({
             else if (result.rowCount > 1) outcome = { error: new AuthError("Please contact support to verify your account.", 409) };
             else if (user.status !== "active") outcome = { error: new AuthError("Account is disabled", 403) };
             else outcome = { result: { ...await createPgSession(client, user), created } };
+            }
           }
         }
         await client.query("COMMIT");
@@ -626,6 +649,8 @@ export function createAuthService({
       try {
         await client.query("BEGIN");
         const hash = refreshHash(rawToken);
+        // Serialize refresh with password revocation before locking any session rows.
+        await client.query("SELECT id FROM users WHERE id=(SELECT user_id FROM auth_sessions WHERE refresh_token_hash=$1) FOR SHARE",[hash]);
         // Serialize logout and rotation for this device even if the presented token is stale.
         await client.query("SELECT pg_advisory_xact_lock(hashtext(family_id::text)) FROM auth_sessions WHERE refresh_token_hash=$1", [hash]);
         const result = await client.query(
@@ -722,5 +747,5 @@ export function createAuthService({
     });
   }
 
-  return { requestOtp, verifyOtp, devLogin, authenticate, refresh, logout };
+  return { password:credentials.handle, requestOtp, verifyOtp, devLogin, authenticate, refresh, logout };
 }
