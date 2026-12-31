@@ -76,6 +76,17 @@ export function waitingEstimate(data, visit, at = Date.now()) {
     freeAt: now,
     reservations: [],
   }));
+  const timeAway = barbers.flatMap((barber) => [
+    ...(barber.breaks || []),
+    ...(barber.leaves || []),
+    ...(barber.unavailability || []),
+    ...(data.barberBreaks || []).filter((period) => (period.barberId || period.barber_id) === barber.id),
+    ...(data.barberLeaves || []).filter((period) => (period.barberId || period.barber_id) === barber.id),
+  ].map((period) => ({
+    barberId: barber.id,
+    start: Date.parse(period.start || period.startsAt || period.starts_at || ""),
+    end: Date.parse(period.end || period.endsAt || period.ends_at || ""),
+  })).filter((period) => Number.isFinite(period.start) && Number.isFinite(period.end) && period.end > period.start));
   const activeStatuses = ["assigned", "serving", "paused"];
   const isActive = (item) => activeStatuses.includes(item.status);
   if (isActive(visit)) return 0;
@@ -121,9 +132,11 @@ export function waitingEstimate(data, visit, at = Date.now()) {
     }
   }
   for (const lane of lanes) {
-    lane.reservations = reservations
-      .filter((reservation) =>
-        !reservation.barberId || !lane.barber.id || reservation.barberId === lane.barber.id)
+    lane.reservations = [
+      ...reservations.filter((reservation) =>
+        !reservation.barberId || !lane.barber.id || reservation.barberId === lane.barber.id),
+      ...timeAway.filter((period) => period.barberId === lane.barber.id),
+    ]
       .sort((a, b) => a.start - b.start);
   }
 

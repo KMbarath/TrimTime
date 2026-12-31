@@ -182,6 +182,11 @@ function apiRow(row) {
   if (mapped.startsAt !== undefined) mapped.startAt=mapped.startsAt;
   return mapped;
 }
+function sameVisitCustomer(visit, customerId, customerName) {
+  const existingId=visit.customerId||visit.customer_id||null;
+  if(customerId)return existingId===customerId;
+  return !existingId&&(visit.customer||visit.customerName||visit.customer_name)===customerName;
+}
 const apiRows = (rows) => rows.map(apiRow);
 
 async function staffDetails(body){
@@ -3123,7 +3128,7 @@ if (!postgresMode) {
         assert(serviceIds.every((serviceId)=>hasSkill(barber,serviceId)),"Barber lacks requested skill",409);
       }
       assert(!data.visits.some((item)=>item.salonId===req.body.salonId
-        && (item.customerId===req.auth.id||item.customer===req.body.customer)
+        && sameVisitCustomer(item,req.auth.id,req.body.customer)
         && ACTIVE_VISIT_STATUSES.includes(item.status)),"Customer already has an active visit",409);
       const item={
         id:id(),salonId:req.body.salonId,branchId,
@@ -3213,7 +3218,7 @@ async function createJsonAppointment(req,res,staffCreated=false) {
     const slot=availability.slots.find((item)=>new Date(item.startAt).getTime()===parsedStart.getTime());
     assert(slot,"Appointment slot is unavailable or outside the barber schedule",409);
     assert(!data.visits.some((visit)=>visit.salonId===salonId
-      && (customerId?visit.customerId===customerId:!visit.customerId&&visit.customer===customer.trim())
+      && sameVisitCustomer(visit,customerId,customer.trim())
       && ACTIVE_VISIT_STATUSES.includes(visit.status)),"Customer already has an active visit",409);
     const record={
       id:id(),salonId,branchId:availability.branchId,customerId,customer:customer.trim(),
@@ -3844,9 +3849,10 @@ if (postgresMode) {
       await db.query("SELECT pg_advisory_xact_lock(hashtext($1))",["salon:"+salonId+":queue"]);
       const candidates=(await queueRows(db,salonId,branch)).rows.filter(inLiveWindow);
       if(branch)await plan(db,salonId,branch,candidates);
-      const first=candidates.find(v=>["checked_in","waiting"].includes(v.status)&&!v.delayed_at&&v.estimated_wait_minutes!=null);
+      const first=candidates.find(v=>["checked_in","waiting","assigned"].includes(v.status)&&!v.delayed_at
+        &&(v.channel!=="appointment"||v.physical_checked_in)&&v.estimated_wait_minutes!=null);
       assert(first&&!first.called_at&&first.id===req.body.visitId,"Queue changed. Refresh before calling.",409);
-      const changed=await db.query("UPDATE visits SET called_at=now() WHERE id=$1 AND called_at IS NULL AND status IN ('waiting','checked_in')",[first.id]);
+      const changed=await db.query("UPDATE visits SET called_at=now() WHERE id=$1 AND called_at IS NULL AND status IN ('waiting','checked_in','assigned')",[first.id]);
       assert(changed.rowCount,"Customer already called or unavailable",409);
       if(first.customer_id)await db.query("INSERT INTO notifications(id,user_id,salon_id,type,payload) VALUES(gen_random_uuid(),$1,$2,'queue_called',$3)",[first.customer_id,salonId,{visitId:first.id,message:"Your turn is ready. Please see the salon team."}]);
     });
@@ -4008,7 +4014,7 @@ app.post("/api/engine/visits", get(async (req, res) => {
     assert(salon, "Salon not found", 404);
    const customerId=req.auth.role==="customer"?req.auth.id:body.customerId||null;
    assert(!data.visits.some((visit)=>visit.salonId===body.salonId
-     && ((customerId && visit.customerId===customerId) || visit.customer===body.customer)
+     && sameVisitCustomer(visit,customerId,body.customer)
      && ACTIVE_VISIT_STATUSES.includes(visit.status)), "Customer already has an active visit");
     const visit = {
       id: id(),
@@ -4369,7 +4375,8 @@ if(!postgresMode)app.post("/api/engine/salons/:salonId/queue/call",get(async(req
   await authorizeSalon(req,salonId,["owner","staff"],branch);
   await mutate(async()=>{
     const data=await readData();
-    const first=sortedQueue(data,salonId).find(v=>(!branch||v.branchId===branch)&&["checked_in","waiting"].includes(v.status));
+    const first=sortedQueue(data,salonId).find(v=>(!branch||v.branchId===branch)
+      &&["checked_in","waiting","assigned"].includes(v.status)&& (v.channel!=="appointment"||v.physicalCheckedIn));
     assert(first&&!first.calledAt&&first.id===req.body.visitId,"Queue changed. Refresh before calling.",409);
     first.calledAt=now();
     if(first.customerId)data.notifications.push({id:id(),userId:first.customerId,salonId,type:"queue_called",payload:{visitId:first.id,message:"Your turn is ready. Please see the salon team."},createdAt:now()});

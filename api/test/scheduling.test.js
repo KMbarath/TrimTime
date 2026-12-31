@@ -390,6 +390,14 @@ test("customer appointment booking creates a linked visit and rescheduling reval
   const login = await api("POST", "/api/auth/verify-otp", { phone, code: challenge.body.developmentCode }, {});
   assert.equal(login.status, 200);
   const customerAuth = { authorization: `Bearer ${login.body.token}` };
+  const dataWithOtherAshwin=JSON.parse(await fs.readFile(dataFile,"utf8"));
+  const otherAshwinVisit={
+    id:"OTHER-ASHWIN-VISIT",salonId:"SALON",customerId:"OTHER-ASHWIN-ACCOUNT",
+    customer:"Booked Customer",channel:"walk_in",status:"checked_in",
+    serviceIds:["CUT"],createdAt:new Date().toISOString(),
+  };
+  dataWithOtherAshwin.visits.push(otherAshwinVisit);
+  await fs.writeFile(dataFile,JSON.stringify(dataWithOtherAshwin,null,2));
   const discovery = await api("GET", "/api/discovery?q=Test", undefined, customerAuth);
   assert.ok(discovery.body.items.some(item => item.salonId === "SALON"));
   const booking = await api("POST", "/api/appointments", {
@@ -399,6 +407,10 @@ test("customer appointment booking creates a linked visit and rescheduling reval
     startAt: "2030-01-03T10:00:00.000Z",
   }, customerAuth);
   assert.equal(booking.status, 201);
+  const dataWithoutOtherAshwin=JSON.parse(await fs.readFile(dataFile,"utf8"));
+  dataWithoutOtherAshwin.visits=dataWithoutOtherAshwin.visits.filter(
+    visit=>visit.id!=="OTHER-ASHWIN-VISIT");
+  await fs.writeFile(dataFile,JSON.stringify(dataWithoutOtherAshwin,null,2));
   assert.deepEqual(booking.body.serviceIds, ["CUT", "COLOR"]);
   const data = JSON.parse(await fs.readFile(dataFile, "utf8"));
   const linked = data.visits.find((visit) => visit.appointmentId === booking.body.id);
@@ -533,6 +545,21 @@ test("03 manual and staff visits use same lifecycle", async () => {
 test("04 duplicate active visits are prevented", async () => {
   const result = await api("POST", "/api/engine/visits", { customer: "A", salonId: "SALON", channel: "walk_in", serviceId: "CUT" });
   assert.equal(result.status, 409);
+});
+
+test("customers with the same display name do not block each other's visits",async()=>{
+  const firstLogin=await api("POST","/api/auth/dev-login",{phone:"+19990000091",role:"customer"},{});
+  const secondLogin=await api("POST","/api/auth/dev-login",{phone:"+19990000092",role:"customer"},{});
+  const body={customer:"Ashwin",salonId:"SALON",channel:"walk_in",serviceId:"CUT"};
+  const first=await api("POST","/api/engine/visits",body,
+    {authorization:`Bearer ${firstLogin.body.token}`});
+  assert.equal(first.status,201);
+  const second=await api("POST","/api/engine/visits",body,
+    {authorization:`Bearer ${secondLogin.body.token}`});
+  assert.equal(second.status,201);
+  const duplicate=await api("POST","/api/engine/visits",body,
+    {authorization:`Bearer ${secondLogin.body.token}`});
+  assert.equal(duplicate.status,409);
 });
 
 test("05 tenant queue isolation", async () => {
@@ -786,4 +813,22 @@ test("public database limits ignore spoofed forwarding headers and exclude healt
     if(previous===undefined) delete process.env.PUBLIC_READS_PER_MINUTE;
     else process.env.PUBLIC_READS_PER_MINUTE=previous;
   }
+});
+
+test("owner can call the next visit after it has been assigned",async()=>{
+  const data=JSON.parse(await fs.readFile(dataFile,"utf8"));
+  data.visits=data.visits.map(visit=>visit.salonId==="SALON"
+    &&["requested","on_the_way","checked_in","waiting","assigned"].includes(visit.status)
+    ?{...visit,status:"cancelled"}:visit);
+  const visit={
+    id:"ASSIGNED-CALL",salonId:"SALON",status:"assigned",assignedBarberId:"B1",
+    customer:"Assigned customer",serviceIds:["CUT"],createdAt:new Date().toISOString(),
+  };
+  data.visits.push(visit);
+  await fs.writeFile(dataFile,JSON.stringify(data,null,2));
+
+  const result=await api("POST","/api/engine/salons/SALON/queue/call",{visitId:visit.id},staff);
+  assert.equal(result.status,200);
+  const saved=JSON.parse(await fs.readFile(dataFile,"utf8")).visits.find(item=>item.id===visit.id);
+  assert.ok(saved.calledAt);
 });

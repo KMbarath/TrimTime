@@ -2664,17 +2664,19 @@ function CustomerWorkspace({
           ) : <EmptyState title={`No ${historyFilter === "no_show" ? "no-show" : historyFilter} visits`}>
             Visits with this status will appear here when recorded.
           </EmptyState>}
-        {detailRecord && <BottomSheet title={detailVisit ? "Visit receipt" : "Visit details"} onClose={() => { setHistoryDetailId(""); if (reviewVisitId === detailVisit?.id) setReviewVisitId(""); }}>
+        {detailRecord && <BottomSheet className="history-receipt-sheet" title={detailVisit ? "Visit receipt" : "Visit details"} onClose={() => { setHistoryDetailId(""); if (reviewVisitId === detailVisit?.id) setReviewVisitId(""); }}>
           <div className="history-detail-content">
             <div className="history-detail-heading"><div><p className="eyebrow">{detailSalon?.name || "Salon visit"}</p><h2><ServiceName serviceIds={detailRecord.serviceIds} serviceId={detailRecord.serviceId} services={data.services} /></h2></div><StatusPill status={detailRecord.status} /></div>
             {detailPayment ? (
               <div className="history-detail-receipt">
-                <span>Server-recorded payment</span>
+                <div className="history-receipt-heading"><span>Payment receipt</span><StatusPill status={detailPayment.status} /></div>
                 <PaymentReceipt visit={detailVisit} payments={data.payments} salon={detailSalon?.name}/>
                 <strong>{detailPayment.status === "paid" ? checkoutPrice(detailPayment.amount ?? detailPayment.amountInr) : "Payment status unavailable"}</strong>
                 {detailPayment.status === "paid" && <p>Received · {(detailPayment.method || detailPayment.paymentMethod || "recorded").toUpperCase()}</p>}
-                {detailPayment.createdAt && <small>Recorded {formatDate(detailPayment.createdAt)}</small>}
-                {detailPayment.id && <small>Reference {detailPayment.id}</small>}
+                <div className="history-receipt-meta">
+                  {detailPayment.createdAt && <small>Recorded {formatDate(detailPayment.createdAt)}</small>}
+                  {detailPayment.id && <small>Reference <span>{detailPayment.id}</span></small>}
+                </div>
               </div>
             ) : detailVisit?.status === "completed"
               ? <p className="inline-note">No payment receipt has been recorded for this completed visit.</p>
@@ -2683,7 +2685,9 @@ function CustomerWorkspace({
               detailReviewed
                 ? <p className="inline-note">You have already submitted a review for this visit.</p>
                 : reviewVisitId === detailVisit.id
-                  ? <form className="review-form" onSubmit={submitReview}>
+                  ? <section className="history-review-panel">
+                    <div className="history-review-heading"><h3>Rate your visit</h3><p>Your feedback helps the salon improve.</p></div>
+                    <form className="review-form history-review-form" onSubmit={submitReview}>
                       <SelectField label="Rating" value={reviewRating} onChange={(event) => setReviewRating(event.target.value)} required>
                         {[5, 4, 3, 2, 1].map((rating) => <option value={rating} key={rating}>{rating} / 5</option>)}
                       </SelectField>
@@ -2695,7 +2699,8 @@ function CustomerWorkspace({
                         <button className="button button-quiet" disabled={busy} type="button" onClick={() => setReviewVisitId("")}>Cancel</button>
                       </div>
                     </form>
-                  : <button type="button" className="button button-secondary" onClick={() => setReviewVisitId(detailVisit.id)}>Rate this visit</button>
+                  </section>
+                  : <button type="button" className="button button-secondary history-rate-action" onClick={() => setReviewVisitId(detailVisit.id)}>Rate this visit</button>
             )}
             <div className="history-detail-actions">
               {detailRecord.status !== "cancelled" && detailRecord.status !== "no_show" && <button type="button" className="button history-rebook-action" disabled={!detailSalon} onClick={() => rebook(detailRecord)}>Rebook</button>}
@@ -3229,11 +3234,12 @@ function AccountWorkspace({
         </form>
       </BottomSheet>}
       {supportOpen && <BottomSheet
+        className="profile-support-sheet"
         title={supportType === "privacy_request" ? "Privacy & account support" : "Help & support"}
         onClose={() => setSupportOpen(false)}
       >
-        <form className="profile-edit-form" onSubmit={submitSupport}>
-          <p className="inline-note">
+        <form className="profile-edit-form profile-support-form" onSubmit={submitSupport}>
+          <p className="inline-note profile-support-intro">
             {supportType === "privacy_request"
               ? "Send a request to support about your account data. This does not immediately delete your account."
               : "Describe the issue and the support team will review your request."}
@@ -5271,7 +5277,50 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
         setSuccess("Called "+token(v)+(v.customerId?"":". Announce this token at the salon."));
       }catch(e){setError(e.message)}finally{await loadQueue();setBusy(false)}
     }
-    const first=tabVisits.find(v=>["checked_in","waiting"].includes(v.status)&&!v.delayedAt&&v.estimatedWaitMinutes!=null);
+    async function prepareNextCustomer(v){
+      if(busy||queueError)return;
+      setBusy(true);setError("");setSuccess("");
+      try{
+        let assignedBarber=queueStaff.find(item=>item.id===v.assignedBarberId);
+        if(!assignedBarber){
+          const serviceIds=v.serviceIds|| (v.serviceId?[v.serviceId]:[]);
+          const compatible=queueStaff.filter(item=>{
+            const skills=item.serviceIds||item.skills||[];
+            return item.active!==false&&(!item.branchId||!v.branchId||item.branchId===v.branchId)
+              &&(!skills.length||serviceIds.every(id=>skills.includes(id)));
+          });
+          const availability=await Promise.all(compatible.map(async item=>({
+            item,
+            status:(await request("/api/engine/barbers/"+encodeURIComponent(item.id)+"/availability-now")).status,
+          })));
+          const available=availability.filter(item=>item.status==="free").map(item=>item.item);
+          let assignmentError;
+          for(const item of available){
+            try{
+              await request("/api/engine/visits/"+encodeURIComponent(v.id)+"/assign",{
+                method:"POST",body:JSON.stringify({barberId:item.id}),
+              });
+              assignedBarber=item;
+              break;
+            }catch(error){
+              if(error.status!==409)throw error;
+              assignmentError=error;
+            }
+          }
+          if(!assignedBarber)throw assignmentError||new Error("No available barber can provide this service right now.");
+        }
+        if(!v.calledAt)await request("/api/engine/salons/"+salonId+"/queue/call",{
+          method:"POST",body:JSON.stringify({visitId:v.id,branchId:queueBranchId||null}),
+        });
+        setQueue(current=>current.map(item=>item.id===v.id
+          ?{...item,status:"assigned",assignedBarberId:assignedBarber.id,calledAt:item.calledAt||new Date().toISOString()}
+          :item));
+        setSelectedVisitId(v.id);
+      }catch(e){setError(e.message)}finally{await loadQueue();setBusy(false)}
+    }
+    const first=tabVisits.find(v=>(["checked_in","waiting"].includes(v.status)
+      ||v.status==="assigned"&&(v.channel!=="appointment"||v.physicalCheckedIn))
+      &&!v.delayedAt&&v.estimatedWaitMinutes!=null);
     async function scan(){
       if(!window.BarcodeDetector){setOwnerQueueFilterOpen(false);setError("Camera scanning unavailable. Enter the token in search.");document.querySelector(".lq-search input")?.focus();return}
       const file=document.createElement("input");file.type="file";file.accept="image/*";file.capture="environment";
@@ -5410,7 +5459,9 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
             <small>Joined {clock(v.createdAt)} · {v.delayedAt&&!active?"Delayed":v.calledAt&&!active?"Called":arrivalLabel(v,v.status.replaceAll("_"," "))}</small></span>
             <span>{active?clock(v.startedAt):minutes!=null&&queueUpdated?clock(+queueUpdated+minutes*60000):"Pending"}
             <small>{active?"View details":minutes!=null?minutes+" min wait":"Check arrival"}</small></span></button>
-            {first===v&&<button className="lq-next" disabled={busy||!!queueError} onClick={v.calledAt?openVisit:()=>callNext(v)}>{v.calledAt?"Open visit controls":"Call next customer"}</button>}
+            {first===v&&<button className="lq-next" disabled={busy||!!queueError} onClick={()=>prepareNextCustomer(v)}>
+              {v.calledAt?"Review customer":"Call & review"}
+            </button>}
           </article>
         })}
         {user.role==="owner"&&<button onClick={()=>setPage("owner-qr")}>Queue display</button>}
