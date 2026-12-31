@@ -101,6 +101,7 @@ function bookingRequestHash(input) {
     serviceIds: [...input.serviceIds].sort(),
     offerId: input.offerId || null,
     barberId: input.barberId || null,
+    paymentOption: input.paymentOption,
     startAt: new Date(input.startAt).toISOString(),
   });
   return crypto.createHash("sha256").update(canonical).digest("hex");
@@ -110,6 +111,7 @@ function publicAttempt(row, keyId) {
   return {
     id: row.id,
     appointmentId: row.appointment_id,
+    capturedAt: row.captured_at,
     orderId: row.provider_order_id,
     amount: Number(row.amount_paise),
     totalAmount: Number(row.service_total_paise ?? row.amount_paise),
@@ -188,45 +190,11 @@ export function createPaymentService({
     return result.rows[0];
   }
 
-  async function createBookingOrder(input) {
-    if (!config.enabled || !config.customerOnlinePaymentsEnabled || !config.razorpayRouteEnabled) {
-      fail("Online customer payments are not enabled", 503);
+  async function bookingQuote(input, account) {
+    if (!Array.isArray(input.serviceIds) || !input.serviceIds.length ||
+      input.serviceIds.some(id => !uuid.test(id)) || new Set(input.serviceIds).size !== input.serviceIds.length) {
+      fail("Invalid service selection", 400);
     }
-    if (!razorpay?.orders?.create || !config.keyId || !config.keySecret) {
-      fail("Razorpay Test Mode is unavailable", 503);
-    }
-    if (!uuid.test(input.customerId || "") || !uuid.test(input.salonId || "")
-      || !Array.isArray(input.serviceIds) || input.serviceIds.length === 0
-      || input.serviceIds.some((serviceId) => !uuid.test(serviceId))
-      || new Set(input.serviceIds).size !== input.serviceIds.length
-      || !input.startAt || Number.isNaN(new Date(input.startAt).getTime())) {
-      fail("A salon, services and valid appointment time are required", 400);
-    }
-    if (!idempotencyPattern.test(input.idempotencyKey || "")) {
-      fail("A valid Idempotency-Key header is required", 400);
-    }
-
-    const hash = bookingRequestHash(input);
-    const settings = await pool.query(
-      `SELECT settings.online_payments_enabled, settings.advance_required,
-              settings.advance_type, settings.advance_value,
-              account.provider_account_id, account.verification_status,
-              account.settlement_eligible
-       FROM salon_payment_settings settings
-       LEFT JOIN salon_payment_accounts account
-         ON account.salon_id=settings.salon_id AND account.provider='razorpay'
-       WHERE settings.salon_id=$1`,
-      [input.salonId],
-    );
-    if (!settings.rowCount || !settings.rows[0].online_payments_enabled) {
-      fail("This salon does not accept online payments", 409);
-    }
-    const account = settings.rows[0];
-    if (account.verification_status !== "verified" || account.settlement_eligible !== true
-      || !account.provider_account_id) {
-      fail("This salon is not yet eligible for Razorpay Route settlement", 409);
-    }
-
     const services = await pool.query(
       `SELECT id,name,price_inr
        FROM services
@@ -280,6 +248,57 @@ export function createPaymentService({
         amountPaise = inrToPaise(account.advance_value);
       }
     }
+    return { totalPaise, amountPaise, offerSnapshot };
+  }
+
+  async function createBookingOrder(input) {
+    if (!config.enabled || !config.customerOnlinePaymentsEnabled || !config.razorpayRouteEnabled) {
+      fail("Online customer payments are not enabled", 503);
+    }
+    if (!razorpay?.orders?.create || !config.keyId || !config.keySecret) {
+      fail("Razorpay Test Mode is unavailable", 503);
+    }
+    if (!uuid.test(input.customerId || "") || !uuid.test(input.salonId || "")
+      || !Array.isArray(input.serviceIds) || input.serviceIds.length === 0
+      || input.serviceIds.some((serviceId) => !uuid.test(serviceId))
+      || new Set(input.serviceIds).size !== input.serviceIds.length
+      || !input.startAt || Number.isNaN(new Date(input.startAt).getTime())) {
+      fail("A salon, services and valid appointment time are required", 400);
+    }
+    if (!idempotencyPattern.test(input.idempotencyKey || "")) {
+      fail("A valid Idempotency-Key header is required", 400);
+    }
+
+    const hash = bookingRequestHash(input);
+    const settings = await pool.query(
+      `SELECT settings.online_payments_enabled, settings.advance_required,
+              settings.advance_type, settings.advance_value,
+              account.provider_account_id, account.verification_status,
+              account.settlement_eligible
+       FROM salon_payment_settings settings
+       LEFT JOIN salon_payment_accounts account
+         ON account.salon_id=settings.salon_id AND account.provider='razorpay'
+       WHERE settings.salon_id=$1`,
+      [input.salonId],
+    );
+    if (!settings.rowCount || !settings.rows[0].online_payments_enabled) {
+      fail("This salon does not accept online payments", 409);
+    }
+    const account = settings.rows[0];
+    if (account.verification_status !== "verified" || account.settlement_eligible !== true
+      || !account.provider_account_id) {
+      fail("This salon is not yet eligible for Razorpay Route settlement", 409);
+    }
+
+    const { totalPaise, amountPaise: configuredAmount, offerSnapshot } = await bookingQuote(input, account);
+    if (input.paymentOption !== undefined && !["online", "advance"].includes(input.paymentOption)) {
+      fail("Invalid online payment option", 400);
+    }
+    if (input.paymentOption === "advance" && (!account.advance_required || configuredAmount >= totalPaise)) {
+      fail("Advance unavailable. Refresh payment options.", 409);
+    }
+    // Older clients omit the choice and retain the salon's configured charge.
+    const amountPaise = input.paymentOption === "online" ? totalPaise : configuredAmount;
     if (amountPaise <= 0n || amountPaise > totalPaise) {
       fail("Salon advance configuration must be greater than zero and no more than the service total", 409);
     }
@@ -507,6 +526,19 @@ export function createPaymentService({
       }
       if (current.rowCount && current.rows[0].plan_id !== plan.id) {
         fail("An existing subscription must end before this salon can switch plans", 409);
+      }
+      const pending = await client.query(
+        `SELECT * FROM payment_attempts WHERE salon_id=$1 AND purpose='subscription'
+           AND status IN ('creating','created','authorized','order_unknown') AND expires_at>now()
+           LIMIT 1 FOR UPDATE`, [input.salonId],
+      );
+      if (pending.rowCount) {
+        const prior = pending.rows[0];
+        if (prior.customer_id !== input.customerId || prior.request_hash !== hash || prior.status !== "created") {
+          fail("A subscription payment is still pending. Check billing before trying again.", 409);
+        }
+        await client.query("COMMIT");
+        return publicAttempt(prior, config.keyId);
       }
       const subscription = current.rowCount
         ? current.rows[0]
@@ -1420,16 +1452,7 @@ export function createPaymentService({
         attempt = await requirePaymentAttempt(attemptId, customerId);
       }
     }
-    return {
-      id: attempt.id,
-      purpose: attempt.purpose,
-      appointmentId: attempt.appointment_id,
-      subscriptionId: attempt.subscription_id,
-      status: attempt.status,
-      amount: Number(attempt.amount_paise),
-      currency: attempt.currency,
-      expiresAt: attempt.expires_at,
-    };
+    return { ...publicAttempt(attempt, config.keyId), subscriptionId: attempt.subscription_id };
   }
 
   async function cancelPaymentAttempt({ attemptId, customerId }) {
@@ -2188,6 +2211,7 @@ export function createPaymentService({
   }
 
   return Object.freeze({
+    bookingQuote,
     createBookingOrder,
     createSubscriptionOrder,
     createRecurringSubscription,

@@ -1,3 +1,5 @@
+import { Checkout, BookingResult, PaymentSettings, Subscription, Collections, PaymentReceipt, outstanding } from "./Billing";
+import AppointmentSummary, { PaymentChoice, checkoutPrice } from "./AppointmentSummary";
 import {AccountSecurity} from "./PasswordFields.jsx";
 import {Preview,Ticket,MyToken,arrivalLabel,clock as queueClock} from "./LiveQueue.jsx";
 import "./live-owner.css";
@@ -47,7 +49,7 @@ function loadRazorpayCheckout() {
     script.onload = () => window.Razorpay
       ? resolve(window.Razorpay)
       : reject(new Error("Razorpay Checkout did not initialize."));
-    script.onerror = () => reject(new Error("Razorpay Checkout could not be loaded."));
+    script.onerror = () => { script.remove(); reject(new Error("Razorpay Checkout could not be loaded.")); };
     document.head.appendChild(script);
   });
 }
@@ -161,6 +163,14 @@ function safeImageSource(source) {
 function safeImageUrl(location) {
   return photoUrl(location?.photoIds?.[0])
     || safeImageSource(location?.imageUrl || location?.coverImageUrl || location?.photoUrl);
+}
+
+function paidSummary(payments,visitId) {
+  const paid=payments.filter(p=>(p.visitId||p.visit_id)===visitId && p.status==="paid");
+  if(!paid.length) return null;
+  return {...paid[0],id:paid.length===1?paid[0].id:null,
+    method:paid.map(p=>p.method||p.paymentMethod||"recorded").join(" + "),
+    amount:paid.reduce((sum,p)=>sum+Math.round(Number(p.amount??p.amountInr??p.amount_inr)*100),0)/100};
 }
 
 function CustomerVisitTracker({
@@ -314,8 +324,8 @@ function CustomerVisitTracker({
             <h2 id="tracker-completion-heading">Visit receipt</h2>
             {payment
               ? <div className="tracker-receipt">
-                  <strong>{formatCurrency(payment.amount ?? payment.amountInr ?? payment.amount_inr)}</strong>
-                  <span>Paid at salon · {(payment.method || payment.paymentMethod || "payment").toUpperCase()}</span>
+                  <strong>{checkoutPrice(payment.amount ?? payment.amountInr ?? payment.amount_inr)}</strong>
+                  <span>Received · {(payment.method || payment.paymentMethod || "payment").toUpperCase()}</span>
                   <small>{payment.createdAt ? `Recorded ${formatDate(payment.createdAt, { timeZone })}` : "Payment recorded by the salon"}</small>
                   {payment.id && <small>Reference {payment.id}</small>}
                 </div>
@@ -626,7 +636,7 @@ function CustomerWorkspace({
   const [availabilityLoading, setAvailabilityLoading] = useState(false);
   const [availabilityError, setAvailabilityError] = useState("");
   const [onlinePaymentsAvailable, setOnlinePaymentsAvailable] = useState(false);
-  const [advanceRequired, setAdvanceRequired] = useState(false);
+  const [paymentConfig, setPaymentConfig] = useState(null);
   const [paymentOption, setPaymentOption] = useState("pay_at_salon");
   const [paymentConfigError, setPaymentConfigError] = useState("");
   const [pendingPaymentOrder, setPendingPaymentOrder] = useState(null);
@@ -644,29 +654,40 @@ function CustomerWorkspace({
   const [success, setSuccess] = useState("");
   const [reviewVisitId, setReviewVisitId] = useState("");
   const [trackedVisitId, setTrackedVisitId] = useState(() => window.history.state?.trackedVisitId || "");
+  const [bookingResult,setBookingResult] = useState(null);
+  const [checkoutState,setCheckoutState] = useState("");
+  useEffect(()=>{ if(page!=="bookings") setBookingResult(null); },[page]);
+  useEffect(()=>{
+    if (!pendingPaymentOrder?.expiresAt || !["created","authorized"].includes(pendingPaymentOrder.status)) return;
+    const timer=setTimeout(()=>setCheckoutState("expired"),Math.max(0,Date.parse(pendingPaymentOrder.expiresAt)-Date.now()));
+    return ()=>clearTimeout(timer);
+  },[pendingPaymentOrder]);
   const [appointmentDetailsId, setAppointmentDetailsId] = useState("");
   const [appointmentCancelConfirmOpen, setAppointmentCancelConfirmOpen] = useState(false);
   useEffect(() => {
     let current = true;
     setOnlinePaymentsAvailable(false);
-    setAdvanceRequired(false);
+    setPaymentConfig(null);
     setPaymentOption("pay_at_salon");
     setPaymentConfigError("");
     if (page !== "book" || mode !== "appointment" || !salonId || reschedulingAppointmentId) return undefined;
-    request(`/api/payments/config?salonId=${encodeURIComponent(salonId)}`)
+    const params = new URLSearchParams({ salonId, serviceIds: selectedServiceKey });
+    if (branchId) params.set("branchId", branchId);
+    if (selectedOfferId) params.set("offerId", selectedOfferId);
+    request(`/api/payments/config?${params}`)
       .then((config) => {
         if (!current) return;
-        setOnlinePaymentsAvailable(config.onlinePaymentsAvailable === true);
-        setAdvanceRequired(config.advanceRequired === true);
+        setOnlinePaymentsAvailable(config.onlinePaymentsAvailable === true && Boolean(config.quote));
+        setPaymentConfig(config);
       })
       .catch(() => {
         if (current) setPaymentConfigError("Online payment options could not be checked. Pay at salon remains available.");
       });
     return () => { current = false; };
-  }, [page, mode, salonId, reschedulingAppointmentId]);
+  }, [page, mode, salonId, branchId, selectedServiceKey, selectedOfferId, reschedulingAppointmentId]);
   useEffect(() => {
     bookingPaymentIdempotencyKey.current = "";
-  }, [page, salonId, branchId, barberId, startAt, selectedServiceKey]);
+  }, [page, salonId, branchId, barberId, startAt, selectedServiceKey, selectedOfferId, paymentOption]);
   useEffect(() => {
     const restoreTracker = (event) => setTrackedVisitId(event.state?.trackedVisitId || "");
     window.addEventListener("popstate", restoreTracker);
@@ -808,6 +829,7 @@ function CustomerWorkspace({
     });
     if (branchId) params.set("branchId", branchId);
     if (barberId) params.set("barberId", barberId);
+    setAvailabilitySlots([]);
     setAvailabilityLoading(true);
     setAvailabilityError("");
     request(`/api/availability?${params}`)
@@ -823,6 +845,19 @@ function CustomerWorkspace({
       .finally(() => { if (active) setAvailabilityLoading(false); });
     return () => { active = false; };
   }, [page, mode, salonId, branchId, selectedServiceKey, availabilityDate, barberId, availabilityRefreshToken]);
+
+  // Remove expired slots even if the customer leaves checkout open.
+  useEffect(() => {
+    if (!availabilitySlots.length || page !== "book" || mode !== "appointment") return;
+    const next = Math.min(...availabilitySlots.map(slot => Date.parse(slot.startAt)));
+    const delay = next - Date.now();
+    if (!Number.isFinite(delay) || delay > 2147483646) return;
+    const timer = window.setTimeout(() => {
+      setAvailabilitySlots(slots => slots.filter(slot => Date.parse(slot.startAt) > Date.now()));
+      setStartAt(value => Date.parse(value) > Date.now() ? value : "");
+    }, Math.max(0, delay + 1));
+    return () => window.clearTimeout(timer);
+  }, [availabilitySlots, page, mode]);
 
   const selectedLocation = discovery.find((item) =>
     (item.branchId || item.salonId || item.id) === selectedLocationId) || null;
@@ -1027,128 +1062,107 @@ function CustomerWorkspace({
     );
   }
 
-  async function launchPaymentCheckout(order) {
-    const Razorpay = await loadRazorpayCheckout();
-    setPendingPaymentOrder(order);
-    const checkout = new Razorpay({
-      key: order.keyId,
-      amount: order.amount,
-      currency: order.currency,
-      name: "TrimTime",
-      description: "Appointment payment (Test Mode)",
-      order_id: order.orderId,
-      notes: { paymentAttemptId: order.id },
-      theme: { color: "#1B274A" },
-      modal: {
-        ondismiss: async () => {
-          try {
-            const status = await request(`/api/payments/${order.id}`);
-            if (status.status === "captured") {
-              setPendingPaymentOrder(null);
-              bookingPaymentIdempotencyKey.current = "";
-              setSuccess("Payment confirmed. Your booking is available in My bookings.");
-              await refresh();
-              setPage("bookings");
-            } else if (status.status === "late_capture") {
-              setError("Payment arrived after the reservation expired. It needs reconciliation; no appointment was created.");
-            } else {
-              setError("Checkout closed without confirmation. Retry the same Test Mode payment or choose Pay at salon.");
-            }
-          } catch (statusError) {
-            setError(statusError.message);
-          } finally {
-            setBusy(false);
-          }
-        },
-      },
-      handler: async (response) => {
-        try {
-          const result = await request(`/api/payments/${order.id}/verify`, {
-            method: "POST",
-            body: JSON.stringify({
-              orderId: response.razorpay_order_id,
-              paymentId: response.razorpay_payment_id,
-              signature: response.razorpay_signature,
-            }),
-          });
-          if (result.status === "captured") {
-            const balance = order.remainingAmount
-              ? ` Remaining balance at salon: ${formatCurrency(order.remainingAmount / 100)}.`
-              : "";
-            setSuccess(`Payment confirmed in Test Mode. Amount paid: ${formatCurrency(order.amount / 100)}.${balance}`);
-            setPendingPaymentOrder(null);
-            bookingPaymentIdempotencyKey.current = "";
-            await refresh();
-            setPage("bookings");
-          } else if (result.status === "late_capture") {
-            setError("Payment was captured after the reservation expired. No appointment was created; reconciliation is required.");
-          } else {
-            setError("Payment has not been confirmed yet. Check status before retrying.");
-          }
-        } catch (verificationError) {
-          try {
-            const status = await request(`/api/payments/${order.id}`);
-            if (status.status === "captured") {
-              setPendingPaymentOrder(null);
-              bookingPaymentIdempotencyKey.current = "";
-              setSuccess("Payment confirmation was recovered from Razorpay in Test Mode.");
-              await refresh();
-              setPage("bookings");
-            } else {
-              setError(verificationError.message);
-            }
-          } catch (statusError) {
-            setError(statusError.message);
-          }
-        } finally {
-          setBusy(false);
-        }
-      },
-    });
-    checkout.on("payment.failed", () => {
-      setError("Razorpay did not capture this payment. No booking is confirmed.");
-      setBusy(false);
-    });
-    checkout.open();
+  function bookingInfo() {
+    const selected = data.services.filter(item=>selectedServiceIds.includes(item.id));
+    const offer = data.offers?.find(item=>item.id===selectedOfferId);
+    return { salon:selectedSalon?.name, date:startAt, zone:selectedSalon?.timezone || "Asia/Kolkata",
+      services:selected.map(item=>item.name).join(" + "),
+      balance:paymentConfig?.quote?.total ?? offer?.offerPriceInr ?? selected.reduce((sum,item)=>sum+Number(item.price??item.priceInr),0) };
   }
 
-  async function retryPaymentCheckout() {
-    if (!pendingPaymentOrder) return;
+  async function paymentUpdate(order, result) {
+    if(result.status!=="captured") {
+      setCheckoutState(result.status);
+      return;
+    }
+    setPendingPaymentOrder(null);
+    bookingPaymentIdempotencyKey.current="";
+    setBookingResult({...order.details, id:order.appointmentId, status:"confirmed",
+      reference:order.id, paid:order.amount/100, balance:order.remainingAmount/100, paidAt:result.capturedAt || new Date()});
+    setPage("bookings");
+    await refresh();
+  }
+
+  async function viewBookingPayment(appointment, salon, zone) {
     setBusy(true);
     setError("");
-    let checkoutOpen = false;
     try {
-      const status = await request(`/api/payments/${pendingPaymentOrder.id}`);
-      if (status.status === "order_unknown") {
-        setError("Razorpay order creation is still unconfirmed. Do not retry checkout; cancel the reservation or contact support.");
-        return;
+      const order=await request("/api/payments/"+appointment.bookingPaymentId);
+      order.details={salon:salon?.name,zone,date:appointment.startAt,
+        services:(appointment.serviceSnapshot || data.services.filter(s=>appointment.serviceIds?.includes(s.id))).map(s=>s.name).join(" + ")};
+      setAppointmentDetailsId("");
+      if(order.status==="captured") await paymentUpdate(order,order);
+      else {
+        setPendingPaymentOrder(order);
+        setCheckoutState(order.status);
+        setPage("book");
       }
-      if (!["created", "authorized"].includes(status.status)) {
+    } catch(e) {setError(e.message);}
+    finally {setBusy(false);}
+  }
+
+  async function checkOrder(order, cancel=false) {
+    setBusy(true);
+    setError("");
+    try {
+      const result=await request(`/api/payments/${order.id}`+(cancel?"/cancel":""),cancel?{method:"POST"}:undefined);
+      if(cancel && result.status!=="captured" && (result.cancelled || ["failed","expired","refunded"].includes(result.status))) {
         setPendingPaymentOrder(null);
-        bookingPaymentIdempotencyKey.current = "";
-        setPaymentOption("online");
-        setError("This payment order is no longer payable. Select online payment again to request a fresh order.");
-        return;
-      }
-      await launchPaymentCheckout(pendingPaymentOrder);
-      checkoutOpen = true;
-    } catch (retryError) {
-      setError(retryError.message);
-    } finally {
-      if (!checkoutOpen) setBusy(false);
-    }
+        setCheckoutState("");
+        bookingPaymentIdempotencyKey.current="";
+        setStartAt("");
+        setAvailabilityRefreshToken(n=>n+1);
+        setSuccess("Online reservation closed. Choose an available time.");
+      } else await paymentUpdate(order,result);
+    } catch(e) { setError(e.message); }
+    finally { setBusy(false); }
+  }
+
+  async function launchPaymentCheckout(order, method) {
+    if(busy || Date.parse(order.expiresAt)<=Date.now()) return;
+    setBusy(true);
+    setError("");
+    try {
+      const Razorpay=await loadRazorpayCheckout();
+      const checkout=new Razorpay({
+        key:order.keyId,amount:order.amount,currency:order.currency,name:"BYS",
+        description:"Appointment payment (Test Mode)",order_id:order.orderId,
+        ...(method ? {config:{display:{blocks:{preferred:{name:"Selected payment method",instruments:[{method}]}},
+          sequence:["block.preferred"],preferences:{show_default_blocks:true}}}} : {}),
+        notes:{paymentAttemptId:order.id},theme:{color:"#1B274A"},
+        modal:{ondismiss:()=>checkOrder(order)},
+        handler:async response=>{
+          setCheckoutState("verifying");
+          try {
+            const result=await request(`/api/payments/${order.id}/verify`,{method:"POST",body:JSON.stringify({
+              orderId:response.razorpay_order_id,paymentId:response.razorpay_payment_id,signature:response.razorpay_signature
+            })});
+            await paymentUpdate(order,result);
+          } catch { await checkOrder(order); }
+          finally {setBusy(false);}
+        }
+      });
+      checkout.on("payment.failed",()=>{setCheckoutState("failed");setError("Payment unsuccessful. Check its status before retrying.");});
+      checkout.open();
+    } catch(e) {setError(e.message);setBusy(false);}
+  }
+
+  function validSlot() {
+    return !availabilityLoading && !availabilityError && Date.parse(startAt) > Date.now()
+      && availabilitySlots.some(slot => slot.startAt === startAt && (!barberId || slot.barberId === barberId));
   }
 
   async function submitBooking(event) {
     event.preventDefault();
+    if (busy || pendingPaymentOrder || !customerName.trim() || (mode === "appointment" && !validSlot())) return;
     setBusy(true);
     setError("");
     setSuccess("");
-    let checkoutOpen = false;
+
     try {
       let createdVisit = null;
       if (mode === "appointment") {
-        if (paymentOption === "online" && !reschedulingAppointmentId) {
+        if (paymentOption !== "pay_at_salon" && !reschedulingAppointmentId) {
           if (!bookingPaymentIdempotencyKey.current) {
             bookingPaymentIdempotencyKey.current = window.crypto.randomUUID();
           }
@@ -1157,6 +1171,7 @@ function CustomerWorkspace({
             headers: { "Idempotency-Key": bookingPaymentIdempotencyKey.current },
             body: JSON.stringify({
               customer: customerName.trim(),
+              paymentOption,
               salonId,
               branchId,
               serviceIds: selectedServiceIds,
@@ -1165,21 +1180,16 @@ function CustomerWorkspace({
               startAt,
             }),
           });
-          if (order.status === "order_unknown") {
-            setPendingPaymentOrder(order);
-            setError("Razorpay order creation could not be confirmed. Do not retry checkout; cancel this reservation or contact support.");
-            return;
+          const saved={...order,details:bookingInfo()};
+          if(order.status==="captured") await paymentUpdate(saved,order);
+          else {
+            setPendingPaymentOrder(saved);
+            setCheckoutState(order.status);
+            window.scrollTo(0,0);
           }
-          if (!["created", "authorized"].includes(order.status)) {
-            bookingPaymentIdempotencyKey.current = "";
-            setError("The previous payment request is no longer payable. Submit again to create a fresh Test Mode order.");
-            return;
-          }
-          await launchPaymentCheckout(order);
-          checkoutOpen = true;
           return;
         }
-        await request(reschedulingAppointmentId
+        const booked=await request(reschedulingAppointmentId
           ? `/api/appointments/${reschedulingAppointmentId}/reschedule`
           : "/api/appointments", {
           method: reschedulingAppointmentId ? "PATCH" : "POST",
@@ -1194,6 +1204,7 @@ function CustomerWorkspace({
             startAt
           })
         });
+        if(!reschedulingAppointmentId) setBookingResult({...bookingInfo(),id:booked.id,status:booked.status,paid:0});
         setSuccess(reschedulingAppointmentId
           ? "Appointment rescheduled. The server confirmed the new time."
           : "Appointment request sent. The server confirmed your appointment.");
@@ -1231,7 +1242,7 @@ function CustomerWorkspace({
       if (activeVisitConflict) setError("You already have an active visit. Finish or cancel it before booking again.");
       else setError(requestError.message);
     } finally {
-      if (!checkoutOpen) setBusy(false);
+      setBusy(false);
     }
   }
 
@@ -2017,15 +2028,18 @@ function CustomerWorkspace({
     );
   }
 
+  if(page==="book" && pendingPaymentOrder) return <Checkout order={pendingPaymentOrder}
+    salon={pendingPaymentOrder.details.salon} busy={busy} error={error} status={checkoutState}
+    pay={method=>launchPaymentCheckout(pendingPaymentOrder,method)} check={()=>checkOrder(pendingPaymentOrder)}
+    cancel={()=>{if(!busy && window.confirm("Close this online reservation? Any captured payment will be checked first.")) checkOrder(pendingPaymentOrder,true);}}/>;
+
   if (page === "book") {
     const timeZone = selectedSalon?.timezone || "Asia/Kolkata";
     const today = dateAtTimezone(timeZone);
     const dateChoices = [0, 1, 2].map((offset) => {
       const date = dateOffset(today, offset);
       const dateValue = new Date(`${date}T12:00:00Z`);
-      const dayLabel = offset === 0
-        ? "Today"
-        : new Intl.DateTimeFormat(undefined, { weekday: "short", timeZone }).format(dateValue);
+      const dayLabel = new Intl.DateTimeFormat(undefined, { weekday: "short", timeZone }).format(dateValue);
       return {
         date,
         label: `${dayLabel} ${new Intl.DateTimeFormat(undefined, { day: "numeric", timeZone }).format(dateValue)}`
@@ -2056,8 +2070,14 @@ function CustomerWorkspace({
     const appointmentSlots = barberId
       ? availabilitySlots
       : [...new Map(availabilitySlots.map((slot) => [slot.startAt, slot])).values()];
-    const slotsToShow = showAllSlots ? appointmentSlots : appointmentSlots.slice(0, 3);
+    const slotsToShow = showAllSlots ? appointmentSlots : appointmentSlots.slice(0, 6);
     const showBookingDetails = bookingStep === "details";
+    const checkout = showBookingDetails && mode === "appointment";
+    const regularPrice = paymentConfig?.quote?.regular ?? totalPrice;
+    const finalPrice = paymentConfig?.quote?.total ?? (selectedOffer ? Number(selectedOffer.offerPriceInr) : hasCompletePrice ? totalPrice : null);
+    const advance = paymentConfig?.quote?.advance;
+    const deposit = paymentOption === "advance" ? advance : null;
+    const choiceProps = { selected: paymentOption, onChange: setPaymentOption, disabled: busy || Boolean(pendingPaymentOrder) };
     const showServiceChoices = bookingStep === "services"
       || servicePickerOpen || selectedServiceIds.length === 0;
     const moveToBookingStep = (step) => {
@@ -2068,7 +2088,7 @@ function CustomerWorkspace({
 
     if (!user.phone && user.email) return <SignIn onMobileVerified={onMobileVerified} />;
     return (
-      <section className="workspace customer-booking">
+      <section className={`workspace customer-booking${checkout ? " appointment-checkout" : ""}`}>
         {(mode!=="walk_in"||!salonId||bookingStep==="details")&&<div className="page-intro compact-intro">
           <button
             type="button"
@@ -2083,11 +2103,14 @@ function CustomerWorkspace({
           <div><h1>{mode === "appointment" ? bookingStep === "services" ? "Choose services" : "Choose date & time" : bookingStep === "services" ? "Choose services" : "Visit details"}</h1><p>{selectedSalon ? `${selectedSalon.name}${selectedSalonLocation ? ` · ${selectedSalonLocation}` : ""}` : "Choose a salon to see real availability."}</p></div>
         </div>}
         <Card className="booking-card">
-          {(mode!=="walk_in"||!salonId)&&!selectedOfferId&&<div className="booking-mode-switch" role="tablist" aria-label="Visit type">
-            <button type="button" role="tab" aria-selected={mode === "appointment"} className={mode === "appointment" ? "selected" : ""} onClick={() => { setMode("appointment"); moveToBookingStep("services"); }}>Appointment</button>
-            <button type="button" role="tab" aria-selected={mode === "walk_in"} className={mode === "walk_in" ? "selected" : ""} onClick={() => { setMode("walk_in"); moveToBookingStep("services"); }}>Join live queue</button>
+          {(mode!=="walk_in"||!salonId)&&(!selectedOfferId || checkout)&&<div className="booking-mode-switch" role="tablist" aria-label="Visit type">
+            <button type="button" role="tab" aria-selected={mode === "appointment"} className={mode === "appointment" ? "selected" : ""} onClick={() => { if (!checkout) { setMode("appointment"); moveToBookingStep("services"); } }}>Appointment</button>
+            <button type="button" role="tab" aria-selected={mode === "walk_in"} className={mode === "walk_in" ? "selected" : ""} disabled={Boolean(pendingPaymentOrder || reschedulingAppointmentId || busy)} onClick={() => { setSelectedOfferId(""); setMode("walk_in"); moveToBookingStep("services"); }}>Join live queue</button>
           </div>}
-          <form className="stack-form" onSubmit={submitBooking}>
+          <form className="stack-form" onSubmit={event => {
+            if (checkout && selectedOfferId && !selectedOffer && !reschedulingAppointmentId) event.preventDefault();
+            else submitBooking(event);
+          }}>
             {!salonId && <SalonSelect salons={salons} value={salonId} onChange={(event) => {
               const nextSalonId = event.target.value;
               const nextSalon = salons.find((item) => item.id === nextSalonId);
@@ -2148,6 +2171,11 @@ function CustomerWorkspace({
                 </SelectField>
               </div>
             )}
+            {checkout && <AppointmentSummary customer={customerName} editName={() => setNameEditorOpen(!nameEditorOpen)}
+              services={selectedServices.map(service => service.name).join(" + ")} total={finalPrice}
+              barber={selectedBarber?.name || selectedBarber?.barberName || "Any available"}
+              minutes={hasCompleteDuration ? totalMinutes : null}
+              editServices={!selectedOfferId && !pendingPaymentOrder ? () => moveToBookingStep("services") : null} />}
             {(nameEditorOpen || mode === "walk_in") && showBookingDetails && <Field label="Name for this visit" autoComplete="name" value={customerName} onChange={(event) => setCustomerName(event.target.value)} required />}
             {mode === "appointment" && bookingStep === "details" && (
               <>
@@ -2190,7 +2218,7 @@ function CustomerWorkspace({
                 <section className="booking-section" aria-labelledby="booking-times-heading">
                   <div className="booking-section-heading booking-times-heading">
                     <h2 id="booking-times-heading">Available time</h2>
-                    {appointmentSlots.length > 3 && (
+                    {appointmentSlots.length > 6 && (
                       showAllSlots
                         ? <span className="booking-times-count">{appointmentSlots.length} available</span>
                         : <button type="button" className="booking-text-action booking-times-toggle" aria-expanded="false" onClick={() => setShowAllSlots(true)}>
@@ -2221,7 +2249,7 @@ function CustomerWorkspace({
                       ) : selectedServiceIds.length
                         ? <p className="inline-note">No appointment slots are available for this date and service selection.</p>
                         : <p className="inline-note">Choose one or more services to check live availability.</p>}
-                  {showAllSlots && appointmentSlots.length > 3 && (
+                  {showAllSlots && appointmentSlots.length > 6 && (
                     <button type="button" className="booking-text-action booking-show-fewer" aria-expanded="true" onClick={() => setShowAllSlots(false)}>
                       Show fewer
                     </button>
@@ -2234,68 +2262,22 @@ function CustomerWorkspace({
             )}
             {mode === "appointment" && bookingStep === "details" && !reschedulingAppointmentId && (
               <section className="booking-payment-choice" aria-labelledby="booking-payment-heading">
-                <h2 id="booking-payment-heading">Payment</h2>
-                <label>
-                  <input
-                    type="radio"
-                    name="booking-payment"
-                    value="pay_at_salon"
-                    checked={paymentOption === "pay_at_salon"}
-                    disabled={Boolean(pendingPaymentOrder)}
-                    onChange={() => setPaymentOption("pay_at_salon")}
-                  />
-                  <span><strong>Pay at salon</strong><small>Continue with the existing in-person payment option.</small></span>
-                </label>
-                {onlinePaymentsAvailable && (
-                  <label>
-                    <input
-                      type="radio"
-                      name="booking-payment"
-                      value="online"
-                      checked={paymentOption === "online"}
-                      disabled={Boolean(pendingPaymentOrder)}
-                      onChange={() => setPaymentOption("online")}
-                    />
-                    <span>
-                      <strong>{advanceRequired ? "Pay booking advance online" : "Pay online"}</strong>
-                      <small>Secure Razorpay Checkout · Test Mode only</small>
-                    </span>
-                  </label>
-                )}
+                <h2 id="booking-payment-heading">Payment option</h2>
+                <PaymentChoice {...choiceProps} value="pay_at_salon" icon="wallet" title="Pay at salon">
+                  Pay {finalPrice != null && checkoutPrice(finalPrice)} after your service
+                </PaymentChoice>
+                {onlinePaymentsAvailable && <PaymentChoice {...choiceProps} value="online" icon="phone" title="Pay online now">
+                  UPI, card or net banking
+                </PaymentChoice>}
+                {onlinePaymentsAvailable && advance != null && <PaymentChoice {...choiceProps} value="advance" icon="card" title="Pay advance">
+                  {checkoutPrice(advance)} now · {checkoutPrice(finalPrice - advance)} at salon
+                </PaymentChoice>}
                 {paymentConfigError && <p className="inline-note">{paymentConfigError}</p>}
-                {paymentOption === "online" && <p className="inline-note">
-                  The server verifies the selected services and combo price before checkout.
-                </p>}
-                {pendingPaymentOrder && (
-                  <div className="pending-payment-actions">
-                    <button type="button" className="button button-primary" disabled={busy} onClick={retryPaymentCheckout}>
-                      {busy ? "Checking payment…" : "Retry Test Mode payment"}
-                    </button>
-                    <button type="button" className="button button-quiet" disabled={busy} onClick={async () => {
-                      setBusy(true);
-                      setError("");
-                      try {
-                        const cancelled = await request(`/api/payments/${pendingPaymentOrder.id}/cancel`, { method: "POST" });
-                        if (cancelled.cancelled) {
-                          setPendingPaymentOrder(null);
-                          bookingPaymentIdempotencyKey.current = "";
-                          setPaymentOption("pay_at_salon");
-                          setError("");
-                          setSuccess("Online reservation cancelled. You can continue with Pay at salon.");
-                        } else {
-                          setError("Razorpay reports a captured payment; check My bookings before continuing.");
-                        }
-                      } catch (cancelError) {
-                        setError(cancelError.message);
-                      } finally {
-                        setBusy(false);
-                      }
-                    }}>Cancel online reservation</button>
-                  </div>
-                )}
+                {paymentOption !== "pay_at_salon" && paymentConfig?.testMode &&
+                  <p className="inline-note">Razorpay Test Mode — no real money charged</p>}
               </section>
             )}
-            {showBookingDetails && <section className="booking-summary" aria-label="Visit summary">
+            {showBookingDetails && !checkout && <section className="booking-summary" aria-label="Visit summary">
               <div>
                 <span>Services</span>
                 <strong>{selectedServices.length ? selectedServices.map((service) => service.name).join(" + ") : "Choose services"}
@@ -2319,18 +2301,23 @@ function CustomerWorkspace({
                   : hasCompletePrice ? formatCurrency(totalPrice) : "Price unavailable"}
               </strong></div>
             </section>}
-            {selectedOfferId && showBookingDetails && (
-              <p className="inline-note booking-offer-note">This combo includes the services shown above. The discounted offer price is locked for this booking.</p>
-            )}
-            {mode === "appointment" && bookingStep === "details" && (
-              <p className="booking-policy-note">Arrival window, grace period, and changes are set by the salon. Appointment availability is rechecked when you book.</p>
-            )}
-            {showBookingDetails && <div className="booking-confirm-bar">
-              <button type="submit" className="booking-confirm-button" disabled={busy || Boolean(pendingPaymentOrder) || !salonId || !selectedServiceIds.length || !customerName.trim() || (mode === "appointment" && !startAt)}>
-                {busy ? "Submitting…" : mode === "appointment" ? (reschedulingAppointmentId ? "Confirm reschedule" : paymentOption === "online" ? "Pay online & book" : "Confirm appointment") : "Join live queue"}
+            {checkout && selectedOfferId && !selectedOffer && !reschedulingAppointmentId && <p role="alert">Combo unavailable. Go back and choose another offer.</p>}
+            {showBookingDetails && <div className={checkout ? "checkout-total" : "booking-confirm-bar"}>
+              {checkout && finalPrice != null && <>
+                <div>Service total<span>{checkoutPrice(regularPrice)}</span></div>
+                {selectedOffer && <div className="checkout-saving">Combo savings<span>−{checkoutPrice(regularPrice - finalPrice)}</span></div>}
+                <div className="checkout-final">Total<strong>{checkoutPrice(finalPrice)}</strong></div>
+                {deposit != null && <>
+                  <div>Advance now<span>{checkoutPrice(deposit)}</span></div>
+                  <div>Balance at salon<span>{checkoutPrice(finalPrice - deposit)}</span></div>
+                </>}
+              </>}
+              <button type="submit" className="booking-confirm-button" disabled={busy || Boolean(pendingPaymentOrder) || !salonId || !selectedServiceIds.length || !customerName.trim() || (checkout && (!validSlot() || (selectedOfferId && !selectedOffer && !reschedulingAppointmentId)))}>
+                {busy ? "Submitting…" : mode === "appointment" ? (reschedulingAppointmentId ? "Confirm reschedule" : paymentOption === "advance" ? "Pay advance & book" : paymentOption === "online" ? "Pay online & book" : "Confirm appointment") : "Join live queue"}
                 <span aria-hidden="true">→</span>
               </button>
             </div>}
+            {checkout && <p className="booking-policy-note">The salon sets arrival and change policies. Availability is rechecked when you book.</p>}
           </form>
           {mode === "appointment" && bookingStep === "services" && salonServices.length > 0 && (
             <button
@@ -2360,6 +2347,10 @@ function CustomerWorkspace({
   }
 
   if (page === "bookings") {
+    if(bookingResult) return <BookingResult result={bookingResult}
+      visit={data.visits.find(v=>v.appointmentId===bookingResult.id)}
+      appointment={data.appointments.find(a=>a.id===bookingResult.id)}
+      track={()=>{setAppointmentDetailsId(bookingResult.id);setBookingResult(null);setSuccess("");}}/>;
     const activeVisits = data.visits.filter((visit) =>
       activeVisitStatuses.has(visit.status) && !visit.metadata?.lifecycle?.reviewedAt &&
       !(visit.status === "requested" && visit.appointmentId && !visit.physicalCheckedIn && !visit.metadata?.lifecycle?.grace && !visit.metadata?.lifecycle?.deferredAt));
@@ -2378,8 +2369,7 @@ function CustomerWorkspace({
     const activeAppointments = data.appointments.filter((appointment) =>
       !["cancelled", "completed", "no_show"].includes(appointment.status) &&
       !activeAppointmentIds.has(appointment.id) && !data.visits.some(v=>v.appointmentId===appointment.id && v.metadata?.lifecycle?.reviewedAt));
-    const trackedPayment = trackedVisit && data.payments.find((payment) =>
-      readField(payment, "visitId", "visit_id") === trackedVisit.id && payment.status === "paid");
+    const trackedPayment = trackedVisit && paidSummary(data.payments,trackedVisit.id);
     const trackedAppointment = trackedVisit?.appointmentId
       ? data.appointments.find((appointment) => appointment.id === trackedVisit.appointmentId)
       : null;
@@ -2485,12 +2475,16 @@ function CustomerWorkspace({
                 </div>
                 <p>{formatDate(readField(appointmentDetails, "startAt", "startsAt"), { timeZone: appointmentDetailsTimeZone })}</p>
                 <p><ServiceName serviceIds={appointmentDetails.serviceIds} serviceId={appointmentDetails.serviceId} services={data.services} /></p>
+                {appointmentDetails.bookingPaymentId && <button className="button button-secondary" disabled={busy}
+                  onClick={()=>viewBookingPayment(appointmentDetails,appointmentDetailsSalon,appointmentDetailsTimeZone)}>
+                  {appointmentDetails.bookingPaymentStatus==="captured"?"View payment":"Check payment"}</button>}
+                {detailVisit && <PaymentReceipt visit={detailVisit} payments={data.payments} salon={appointmentDetailsSalon?.name}/>}
                 {detailVisit && <button className="button button-primary" onClick={()=>{setAppointmentDetailsId("");openTracker(detailVisit.id)}}>Track visit & check in</button>}
                 {appointmentDetails.offerSnapshot && <p className="booking-offer-detail">
                   {appointmentDetails.offerSnapshot.name} · Combo price {formatCurrency(appointmentDetails.offerPriceInr ?? appointmentDetails.offerSnapshot.offerPriceInr)}
                 </p>}
                 <div className="booking-sheet-actions">
-                  <button type="button" className="button button-secondary" disabled={busy} onClick={() => {
+                  <button type="button" className="button button-secondary" disabled={busy || appointmentDetails.status==="payment_pending"} onClick={() => {
                     window.history.back();
                     setAppointmentDetailsId("");
                     reschedule(appointmentDetails);
@@ -2583,8 +2577,7 @@ function CustomerWorkspace({
     const detailAppointment = data.appointments.find((appointment) => appointment.id === historyDetailId);
     const detailRecord = detailVisit || detailAppointment;
     const detailSalon = detailRecord ? salons.find((salon) => salon.id === detailRecord.salonId) : null;
-    const detailPayment = detailVisit ? data.payments.find((payment) =>
-      (payment.visitId || payment.visit_id) === detailVisit.id) : null;
+    const detailPayment = detailVisit && paidSummary(data.payments,detailVisit.id);
     const detailReviewed = detailVisit ? reviewedVisitIds.has(detailVisit.id) : false;
     return (
       <section className="workspace history-workspace">
@@ -2617,8 +2610,7 @@ function CustomerWorkspace({
             <div className="visit-list">
               {visibleVisits.map((visit) => {
                 const salon = salons.find((item) => item.id === visit.salonId);
-                const payment = data.payments.find((item) =>
-                  (item.visitId || item.visit_id) === visit.id && item.status === "paid");
+                const payment = paidSummary(data.payments,visit.id);
                 const visitDate = visit.appointmentAt || visit.completedAt || visit.createdAt;
                 return (
                   <Card className="visit-card history-visit-card" key={`visit-${visit.id}`} role="button" tabIndex={0}
@@ -2634,7 +2626,7 @@ function CustomerWorkspace({
                       <div className="visit-title"><div><h2>{salon?.name || "Salon visit"}</h2><p><ServiceName serviceIds={visit.serviceIds} serviceId={visit.serviceId} services={data.services} /></p></div><StatusPill status={arrivalLabel(visit,visit.status)} /></div>
                       <p className="muted">{visitDate ? formatDate(visitDate) : "Date unavailable"}</p>
                       {visit.status === "completed" && (payment
-                        ? <div className="history-payment-summary"><strong>{formatCurrency(payment.amount ?? payment.amountInr)}</strong><span>Paid at salon · {(payment.method || payment.paymentMethod || "recorded").toUpperCase()}</span></div>
+                        ? <div className="history-payment-summary"><strong>{checkoutPrice(payment.amount ?? payment.amountInr)}</strong><span>Received · {(payment.method || payment.paymentMethod || "recorded").toUpperCase()}</span></div>
                         : <p className="history-no-payment">No payment receipt recorded</p>)}
                     </div>
                     {visit.status === "completed" && <div className="history-card-actions">
@@ -2678,8 +2670,9 @@ function CustomerWorkspace({
             {detailPayment ? (
               <div className="history-detail-receipt">
                 <span>Server-recorded payment</span>
-                <strong>{detailPayment.status === "paid" ? formatCurrency(detailPayment.amount ?? detailPayment.amountInr) : "Payment status unavailable"}</strong>
-                {detailPayment.status === "paid" && <p>Paid at salon · {(detailPayment.method || detailPayment.paymentMethod || "recorded").toUpperCase()}</p>}
+                <PaymentReceipt visit={detailVisit} payments={data.payments} salon={detailSalon?.name}/>
+                <strong>{detailPayment.status === "paid" ? checkoutPrice(detailPayment.amount ?? detailPayment.amountInr) : "Payment status unavailable"}</strong>
+                {detailPayment.status === "paid" && <p>Received · {(detailPayment.method || detailPayment.paymentMethod || "recorded").toUpperCase()}</p>}
                 {detailPayment.createdAt && <small>Recorded {formatDate(detailPayment.createdAt)}</small>}
                 {detailPayment.id && <small>Reference {detailPayment.id}</small>}
               </div>
@@ -3347,7 +3340,10 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
   const [ownerSubscriptionData, setOwnerSubscriptionData] = useState({ subscription: null, transactions: [] });
   const [ownerSubscriptionPlans, setOwnerSubscriptionPlans] = useState([]);
   const [ownerBillingLoading, setOwnerBillingLoading] = useState(false);
+  const [subscriptionReceipt,setSubscriptionReceipt]=useState("");
+  useEffect(()=>setSubscriptionReceipt(""),[salonId,page]);
   const [ownerPendingPaymentOrder, setOwnerPendingPaymentOrder] = useState(null);
+  useEffect(()=>setOwnerPendingPaymentOrder(null),[salonId]);
   const [recurringConsent, setRecurringConsent] = useState({});
   const [pendingRecurringSubscription, setPendingRecurringSubscription] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -3467,6 +3463,9 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
       return undefined;
     }
     let active = true;
+    setOwnerPaymentSettings(null);
+    setOwnerPaymentRecords([]);
+    setOwnerSubscriptionData({subscription:null,transactions:[]});
     setOwnerBillingLoading(true);
     Promise.all([
       request(`/api/salons/${encodeURIComponent(salonId)}/payment-settings`),
@@ -3622,7 +3621,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     const checkout = new Razorpay({
       key: subscription.keyId,
       subscription_id: subscription.providerSubscriptionId,
-      name: "TrimTime",
+      name: "BYS",
       description: `${subscription.planName} recurring subscription (Test Mode)`,
       theme: { color: "#1B274A" },
       modal: {
@@ -3688,13 +3687,13 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
   }
 
   async function launchOwnerSubscriptionOrderCheckout(order) {
-    const Razorpay = await loadRazorpayCheckout();
     setOwnerPendingPaymentOrder(order);
+    const Razorpay = await loadRazorpayCheckout();
     const checkout = new Razorpay({
       key: order.keyId,
       amount: order.amount,
       currency: order.currency,
-      name: "TrimTime",
+      name: "BYS",
       description: "Salon subscription (Test Mode)",
       order_id: order.orderId,
       notes: { paymentAttemptId: order.id },
@@ -3704,7 +3703,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
           try {
             const status = await request(`/api/payments/${order.id}`);
             if (status.status === "captured") {
-              setOwnerPendingPaymentOrder(null);
+              setOwnerPendingPaymentOrder(null); setSubscriptionReceipt(order.id); setOwnerReportTab("subscription");
               setSuccess("Subscription payment confirmed in Test Mode.");
               await refreshOwnerBilling();
             } else {
@@ -3728,7 +3727,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
             }),
           });
           if (result.status === "captured") {
-            setOwnerPendingPaymentOrder(null);
+            setOwnerPendingPaymentOrder(null); setSubscriptionReceipt(order.id); setOwnerReportTab("subscription");
             setSuccess("Subscription payment confirmed in Test Mode. Auto-renewal is not enabled.");
             await refreshOwnerBilling();
           } else {
@@ -3738,7 +3737,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
           try {
             const status = await request(`/api/payments/${order.id}`);
             if (status.status === "captured") {
-              setOwnerPendingPaymentOrder(null);
+              setOwnerPendingPaymentOrder(null); setSubscriptionReceipt(order.id); setOwnerReportTab("subscription");
               setSuccess("Subscription payment confirmation was recovered in Test Mode.");
               await refreshOwnerBilling();
             } else {
@@ -3766,6 +3765,13 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     let checkoutOpen = false;
     try {
       const status = await request(`/api/payments/${ownerPendingPaymentOrder.id}`);
+      if(status.status==="captured"){
+        setSubscriptionReceipt(ownerPendingPaymentOrder.id);
+        setOwnerPendingPaymentOrder(null);
+        setOwnerReportTab("subscription");
+        await refreshOwnerBilling();
+        return;
+      }
       if (status.status === "order_unknown") {
         setError("Razorpay order creation remains unconfirmed. Do not retry checkout; contact support.");
         return;
@@ -4442,7 +4448,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     event.preventDefault();
     if(recording.current || busy || !receiptMethod) return;
     const amount = Number(new FormData(event.currentTarget).get("amount"));
-    if(!window.confirm("Record "+formatCurrency(amount)+" received by "+receiptMethod.toUpperCase()+"?")) return;
+    if(!window.confirm("Record "+checkoutPrice(amount)+" received by "+receiptMethod.toUpperCase()+"?")) return;
     recording.current=true;
     try {
       const saved=await runAction(async()=>{
@@ -4450,7 +4456,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
           method:"POST",body:JSON.stringify({amount,method:receiptMethod})
         });
       },"Payment recorded.");
-      if(saved){setPaymentVisitId("");chooseReceipt("");}
+      if(saved){setPaymentVisitId("");chooseReceipt("");await refreshOwnerBilling();}
     } finally {recording.current=false;}
   }
 
@@ -5840,30 +5846,15 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     }));
     const branchPicker=branches.length>1 && <SelectField label="Branch" value={selectedBranchId} onChange={e=>setSelectedBranchId(e.target.value)}>{branches.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}</SelectField>;
     const receipt=completedVisits.find(v=>v.id===paymentVisitId);
-    if(receipt && !paymentsByVisit.has(receipt.id)){
+    const records = ownerPaymentSettings ? ownerPaymentRecords.filter(inDashboardBranch) : scopedPayments;
+    const dueAmount = receipt && outstanding(receipt,records,services);
+    if(receipt && !ownerBillingLoading && (dueAmount!==0 || !paymentsByVisit.has(receipt.id))){
       const ids=receipt.serviceIds?.length?receipt.serviceIds:[receipt.serviceId].filter(Boolean);
-      const snapshot=Array.isArray(receipt.serviceSnapshot)?receipt.serviceSnapshot:[];
-      const servicePrice=id=>{
-        const item=snapshot.find(service=>service.id===id)
-          ||data.services.find(service=>service.id===id&&service.salonId===salonId);
-        const price=Number(item?.priceInr??item?.price??item?.price_inr);
-        return Number.isFinite(price)?price:null;
-      };
-      const offerSnapshot=readField(receipt,"offerSnapshot","offer_snapshot");
-      const offerPrice=Number(readField(receipt,"offerPriceInr","offer_price_inr")
-        ??readField(offerSnapshot||{},"offerPriceInr","offer_price_inr"));
-      const hasOffer=Number.isFinite(offerPrice)&&offerPrice>0;
-      const offerServiceIds=readField(offerSnapshot||{},"serviceIds","service_ids")||[];
-      const extraServiceIds=hasOffer?ids.filter(id=>!offerServiceIds.includes(id)):[];
-      const extraPrices=extraServiceIds.map(servicePrice);
-      const prices=ids.map(servicePrice);
-      const estimate=hasOffer
-        ? extraPrices.every(price=>price!==null)?offerPrice+extraPrices.reduce((sum,price)=>sum+price,0):""
-        : prices.length&&prices.every(price=>price!==null)?prices.reduce((sum,price)=>sum+price,0)
-          :receipt.amountInr??receipt.totalPrice??"";
+      const estimate=dueAmount??"";
+      const balanceOnly=records.some(p=>p.visitId===receipt.id && p.status==="paid");
       return <form className="owner-page tail-page" onSubmit={e=>recordVisitPayment(e,receipt)}>
         <OwnerHeading title="Record payment" subtitle={visitReference(receipt)+" · "+(receipt.customer||receipt.customerName||"Guest")} back={()=>{if(!busy)setPaymentVisitId("");}}/>
-        <div className="tail-hero"><label>Amount received (₹)<input name="amount" required type="number" inputMode="decimal" defaultValue={estimate} min="0.01" max="9999999999.99" step="0.01"/></label>
+        <div className="tail-hero"><label>Amount received (₹)<input name="amount" required type="number" inputMode="decimal" defaultValue={estimate} readOnly={balanceOnly} min="0.01" max="9999999999.99" step="0.01"/></label>
           <small><ServiceName serviceIds={ids} services={services}/> · Completed</small></div>
         <h2>Choose payment method</h2>
         {[["cash","Cash","Record cash received"],["upi","UPI","Record external payment"]].map(([key,title,description])=>
@@ -5872,54 +5863,24 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
         <Feedback error={error}/><button className="op-primary" disabled={busy||!receiptMethod}>{busy?"Saving…":"Confirm payment"}</button>
       </form>;
     }
-    if(ownerReportTab==="subscription"){
-      const current=ownerSubscriptionData.subscription||ownerSubscriptions[0];
-      const manage=()=>setOwnerReportTab("plan");
-      return <section className="owner-page tail-page">
-        <OwnerHeading title="Subscription" subtitle="Manage your BYS plan" back={()=>setPage("owner-more")}/>
-        <Feedback error={error}/>
-        <div className="tail-hero">Current plan<strong>{ownerBillingLoading?"Loading…":current?.planName||current?.plan_name||current?.plan||"Plan unavailable"}</strong>
-        <small>{current?.status}{(current?.endsAt||current?.expiresAt)&&" · Ends "+formatDate(current.endsAt||current.expiresAt)}</small></div>
-        <h2>Available plans</h2>
-        {ownerSubscriptionPlans.map(plan=><button className="op-row" key={plan.id} onClick={manage}><span>{plan.name}<small>{(plan.pricePaise??plan.price_paise)!=null?formatCurrency(Number(plan.pricePaise??plan.price_paise)/100):"Pricing unavailable"} · {plan.billingInterval||plan.billing_interval}</small></span><b>Details</b></button>)}
-        {!ownerBillingLoading&&!ownerSubscriptionPlans.length&&<div className="op-row">No plans available</div>}
-        <details className="tail-history"><summary>Billing history</summary>
-          {ownerSubscriptionData.transactions?.length?ownerSubscriptionData.transactions.map(t=><p key={t.id}>{formatDate(t.createdAt||t.created_at)} · {t.status}</p>):"No billing records returned."}
-        </details>
-        <button className="op-primary" onClick={manage}>Manage subscription</button>
-      </section>;
-    }
+    const feedback=<Feedback error={error} success={success}/>;
+    if(ownerReportTab==="settings") return ownerPaymentSettings ?
+      <PaymentSettings key={salonId} settings={ownerPaymentSettings} save={saveOwnerPaymentSettings}
+        busy={busy} feedback={feedback} back={()=>setOwnerReportTab("overview")}/> :
+      <section className="bill-page">{feedback}<button onClick={()=>setOwnerReportTab("overview")}>Back to payments</button></section>;
+    if(ownerReportTab==="subscription") return <Subscription current={ownerSubscriptionData.subscription || ownerSubscriptions[0]}
+      transactions={ownerSubscriptionData.transactions||[]} plans={ownerSubscriptionPlans} receiptId={subscriptionReceipt}
+      dashboard={()=>setPage("owner-home")} help={()=>setPage("owner-help")} manage={()=>setOwnerReportTab("plan")}
+      start={startSubscriptionCheckout} busy={busy||ownerBillingLoading||Boolean(ownerPendingPaymentOrder)||Boolean(pendingRecurringSubscription)}
+      feedback={feedback} back={()=>setPage("owner-more")}/>;
     if(["overview","ledger"].includes(ownerReportTab)){
-      const all=ownerReportTab==="ledger";
       const start=financeRange==="Today"?dashboardToday:financeRange==="Month"?dashboardToday.slice(0,8)+"01":
         dateOffset(dashboardToday,-((new Date(dashboardToday+"T00:00:00Z").getUTCDay()+6)%7));
-      const entries=scopedPayments.filter(p=>p.status==="paid" && (p.visitId||p.visit_id)).map(p=>{
-        const date=new Date(p.createdAt||p.created_at);
-        const visit=scopedVisits.find(v=>v.id===(p.visitId||p.visit_id));
-        return {id:p.id,date,day:Number.isFinite(+date)?dateAtTimezone("Asia/Kolkata",date):"",
-          method:p.method||p.paymentMethod||p.payment_method,amount:Number(p.amount??p.amountInr??p.amount_inr),
-          label:visit?.customerName||visit?.serviceName||"Visit payment"};
-      }).filter(p=>p.day>=start&&p.day<=dashboardToday&&Number.isFinite(p.amount)).sort((a,b)=>b.date-a.date);
-      const sum=rows=>formatCurrency(rows.reduce((total,p)=>total+p.amount,0));
-      const back=()=>all?setOwnerReportTab("overview"):setPage("owner-more");
-      return <section className="owner-page collection-view">
-        <OwnerHeading title={all?"Transactions":"Finance"} subtitle={dashboardBranch?.name||salon?.name} back={back}/>
-        <Feedback error={error} success={success}/>
-        {branchPicker}
-        <div className="op-tabs">{["Today","Week","Month"].map(r=><button key={r} aria-pressed={r===financeRange} onClick={()=>setFinanceRange(r)}>{r}</button>)}</div>
-        {dataLoading||branchesLoading?<p>Loading collections…</p>:<>
-          {!all&&<div className="collection-grid">
-            <div>Recorded collections<strong>{sum(entries)}</strong></div>
-            <div>Cash<strong>{sum(entries.filter(p=>p.method==="cash"))}</strong></div>
-            <div>UPI / online<strong>{sum(entries.filter(p=>["upi","razorpay","online"].includes(p.method)))}</strong></div>
-          </div>}
-          <div className="op-title"><h2>{all?"Recorded payments":"Transactions"}</h2>{!all&&<button className="op-link" onClick={()=>setOwnerReportTab("ledger")}>View all</button>}</div>
-          {!entries.length&&<div className="op-row">No payments recorded {financeRange==="Today"?"today":"this "+financeRange.toLowerCase()}.</div>}
-          {entries.slice(0,all?entries.length:3).map(p=><details key={p.id}><summary>{p.label}<b>{formatCurrency(p.amount)}</b><small>{p.method?.toUpperCase()} · {p.date.toLocaleTimeString("en-US",{timeZone:"Asia/Kolkata",hour:"numeric",minute:"2-digit",hour12:true})}</small></summary>{p.day} IST · Paid · {p.method==="razorpay"?"Provider payment":"Recorded receipt"}</details>)}
-          <small>Times in IST. Recorded receipts don’t confirm bank settlement.</small>
-        </>}
-        <button className="op-secondary" onClick={()=>setOwnerReportTab("reports")}>View reports</button>
-      </section>;
+      return <Collections records={records} visits={scopedVisits.filter(inDashboardBranch)} services={data.services}
+        reference={visitReference} collect={id=>{chooseReceipt("");setPaymentVisitId(id);window.scrollTo(0,0);}}
+        range={financeRange} changeRange={setFinanceRange} day={dashboardToday} start={start} branch={branchPicker}
+        open={setOwnerReportTab} feedback={feedback} loading={ownerBillingLoading||dataLoading||branchesLoading}
+        ledger={ownerReportTab==="ledger"} back={()=>ownerReportTab==="ledger"?setOwnerReportTab("overview"):setPage("owner-more")}/>;
     }
     return (
       <section className="workspace owner-finance-workspace">
@@ -5949,7 +5910,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
                 <div key={item.method}><span>{item.method.toUpperCase()}</span><strong>{formatCurrency(item.total)}</strong><small>{item.count} entries</small></div>
               ))}
             </Card>
-            <p className="privacy-note">Recorded salon receipts are not platform subscription payments. Provider-backed payment processing and refunds remain unavailable.</p>
+            <p className="privacy-note">Recorded salon receipts are not platform subscription payments. See settlement history for online collections.</p>
             <button type="button" className="owner-finance-export" onClick={() => {
               const header = ["Visit ID", "Amount", "Method", "Status", "Recorded at"];
               const rows = scopedPayments.map((payment) => [
@@ -5972,7 +5933,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
           dataLoading ? <div className="loading-inline" role="status">Loading completed visits and payment records…</div>
             : completedVisits.length === 0 ? <EmptyState title="No completed visits">Completed visits eligible for payment recording will appear here.</EmptyState>
               : <div className="visit-list">{completedVisits.map((visit) => {
-                const payment = paymentsByVisit.get(visit.id);
+                const payment = outstanding(visit,records,services)>0 ? null : paymentsByVisit.get(visit.id);
                 return (
                   <Card className="payment-card" key={visit.id}>
                     <div className="visit-title">
@@ -5980,7 +5941,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
                       <StatusPill status={payment?.status || "unpaid"} />
                     </div>
                     <p className="muted"><ServiceName serviceIds={visit.serviceIds} serviceId={visit.serviceId} services={services} /></p>
-                    {payment ? <p className="inline-note">Recorded {formatCurrency(payment.amount ?? payment.amountInr)} by {(payment.method || payment.paymentMethod || "provider").toUpperCase()} · {formatDate(payment.createdAt)}</p>
+                    {payment ? <p className="inline-note">Recorded {checkoutPrice(payment.amount ?? payment.amountInr)} by {(payment.method || payment.paymentMethod || "provider").toUpperCase()} · {formatDate(payment.createdAt)}</p>
                       : <button className="button" onClick={()=>{chooseReceipt("");setPaymentVisitId(visit.id);window.scrollTo(0,0);}}>Record payment</button>}
                   </Card>
                 );
@@ -6041,45 +6002,20 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
             </Card>
             <Card className="owner-plan-card">
               <p className="eyebrow">Razorpay Route · Test Mode</p>
-              {ownerBillingLoading ? <p role="status">Loading payment account…</p> : (
-                <>
-                  <p>Linked account: <strong>{ownerPaymentSettings?.accountStatus || "not_started"}</strong></p>
-                  <p>Settlement eligible: <strong>{ownerPaymentSettings?.settlementEligible ? "Yes" : "No"}</strong></p>
-                  <form className="owner-payment-settings" onSubmit={(event) => void saveOwnerPaymentSettings(event)}>
-                    <label><input type="checkbox" name="onlinePaymentsEnabled" defaultChecked={ownerPaymentSettings?.onlinePaymentsEnabled === true} />
-                      Accept online customer payments</label>
-                    <label><input type="checkbox" name="advanceRequired" defaultChecked={ownerPaymentSettings?.advanceRequired === true} />
-                      Require booking advance</label>
-                    <div className="owner-payment-advance">
-                      <label>Advance type
-                        <select name="advanceType" defaultValue={ownerPaymentSettings?.advanceType || "fixed"}>
-                          <option value="fixed">Fixed amount (₹)</option>
-                          <option value="percent">Percentage of service total</option>
-                        </select>
-                      </label>
-                      <label>Advance value
-                        <input name="advanceValue" type="number" min="0" max={ownerPaymentSettings?.advanceType === "percent" ? "100" : undefined}
-                          step="0.01" defaultValue={ownerPaymentSettings?.advanceValue || 0} />
-                      </label>
-                    </div>
-                    <button type="submit" className="button" disabled={busy}>{busy ? "Saving…" : "Save payment preferences"}</button>
-                  </form>
-                </>
-              )}
-              <p className="privacy-note">Customer online checkout remains unavailable until the linked account is provider-verified and marked settlement-eligible. No live payments are allowed.</p>
+              <button className="op-secondary" onClick={()=>setOwnerReportTab("settings")}>Payment settings</button>
             </Card>
             <Card className="owner-plan-card">
               <p className="eyebrow">Available plans</p>
               {ownerSubscriptionPlans.length ? ownerSubscriptionPlans.map((plan) => (
                 <div className="owner-plan-option" key={plan.id}>
-                  <div><h3>{plan.name}</h3><p>{Number(plan.pricePaise || plan.price_paise || 0) === 0
+                  <div><h3>{plan.name}</h3><p>{(plan.betaAvailable || Number(plan.pricePaise || plan.price_paise || 0) === 0)
                     ? "Beta access"
                     : `${formatCurrency(Number(plan.pricePaise || plan.price_paise) / 100)} / ${plan.billingInterval || plan.billing_interval}`}</p></div>
                 <div className="owner-plan-actions">
                   <button type="button" className="button" disabled={busy || Boolean(ownerPendingPaymentOrder)
                     || Boolean(ownerSubscriptionData.subscription?.autoRenew || ownerSubscriptionData.subscription?.auto_renew)}
                     onClick={() => void startSubscriptionCheckout(plan)}>
-                    {Number(plan.pricePaise || plan.price_paise || 0) === 0 ? "Activate beta" : "Pay once in Test Mode"}
+                    {(plan.betaAvailable || Number(plan.pricePaise || plan.price_paise || 0) === 0) ? "Activate beta" : "Pay once in Test Mode"}
                   </button>
                   {(plan.recurringEnabled || plan.recurring_enabled) && (
                     <>
@@ -6467,7 +6403,7 @@ function VisitOperationsSheet({ visit, services, barbers, payment, busy, onClose
   const startedAt = readField(visit, "startedAt", "started_at");
   const title = `Visit ${visit.publicReference || visit.reference || visit.tokenNumber || visit.position || "details"}`;
   const paymentStatus = payment?.status === "paid"
-    ? `${formatCurrency(payment.amount ?? payment.amountInr)} paid · ${(payment.method || payment.paymentMethod || "recorded").toUpperCase()}`
+    ? `${checkoutPrice(payment.amount ?? payment.amountInr)} paid · ${(payment.method || payment.paymentMethod || "recorded").toUpperCase()}`
     : "Payment due at salon";
 
   return (
@@ -7307,7 +7243,7 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
                 <div className="admin-billing-table-head"><strong>Amount</strong><strong>Salon / method</strong><strong>State</strong></div>
                 {payments.length ? payments.map((payment) => (
                   <div className="admin-billing-row" key={payment.id}>
-                    <strong>{formatCurrency(payment.amount ?? payment.amountInr)}</strong>
+                    <strong>{checkoutPrice(payment.amount ?? payment.amountInr)}</strong>
                     <span>{salons.find((salon) => salon.id === payment.salonId)?.name || "Salon unavailable"} · {(payment.method || payment.paymentMethod || "recorded").toUpperCase()}</span>
                     <StatusPill status={payment.status || "recorded"} />
                   </div>

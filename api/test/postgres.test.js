@@ -981,6 +981,14 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
         };
         const payments = createPaymentService({pool,appointments:repositories.appointments,razorpay,
           config:{enabled:true,customerOnlinePaymentsEnabled:true,razorpayRouteEnabled:true,keyId:"rzp_test_fixture",keySecret}});
+        const quote = await payments.bookingQuote(input, {advance_required:advance,advance_type:"percent",advance_value:25});
+        assert.equal(quote.totalPaise,35000n);
+        assert.equal(quote.amountPaise,advance?8750n:35000n);
+        if (!advance) {
+          await assert.rejects(payments.createBookingOrder({...input,paymentOption:"advance"}),/Advance unavailable/);
+          await pool.query("UPDATE salon_payment_settings SET advance_required=true WHERE salon_id=$1",[salonId]);
+        }
+        input.paymentOption = advance ? "advance" : "online";
         const order = await payments.createBookingOrder(input);
         assert.equal(order.amount,advance?8750:35000);
         assert.equal(order.remainingAmount,advance?26250:0);
@@ -1009,6 +1017,22 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
           assert.equal(closed.offer_snapshot.offerPriceInr,350);
           assert.deepEqual((await pool.query("SELECT * FROM payment_attempts WHERE id=$1",[order.id])).rows,before.rows);
         }
+        const {rows:[visit]} = await pool.query("UPDATE visits SET status='completed' WHERE appointment_id=$1 RETURNING id",[order.appointmentId]);
+        const collect = amount => fetch(base+"/api/engine/visits/"+visit.id+"/payment",{
+          method:"POST",headers:headers(ownerToken),body:JSON.stringify({amount,method:"upi"}),
+        }).then(r=>r.status);
+        assert.equal(await collect(350),409);
+        if (advance) assert.deepEqual((await Promise.all([collect(262.50),collect(262.50)])).sort(),[201,409]);
+        const unpaid=await payments.createBookingOrder({...input,startAt:"2032-02-10T10:00:00Z",idempotencyKey:crypto.randomUUID()});
+        if (advance) {
+          await pool.query("UPDATE payment_attempts SET expires_at=now()-interval '1 minute' WHERE id=$1",[unpaid.id]);
+          await payments.expireReservations();
+        } else {
+          assert.equal((await payments.cancelPaymentAttempt({attemptId:unpaid.id,customerId})).cancelled,true);
+        }
+        const unpaidState=await pool.query(`SELECT a.status,(SELECT count(*) FROM visits WHERE appointment_id=a.id)::int visits
+          FROM appointments a WHERE a.id=$1`,[unpaid.appointmentId]);
+        assert.deepEqual(unpaidState.rows,[{status:"cancelled",visits:0}]);
       }
     });
   });

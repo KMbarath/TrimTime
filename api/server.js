@@ -2206,7 +2206,7 @@ app.get("/api/payments/config", get(async (req, res) => {
   const result = await pgRepositories.pool.query(
     `SELECT settings.online_payments_enabled, settings.advance_required,
             settings.advance_type, settings.advance_value,
-            account.verification_status, account.settlement_eligible
+            account.provider_account_id, account.verification_status, account.settlement_eligible
      FROM salon_payment_settings settings
      LEFT JOIN salon_payment_accounts account
        ON account.salon_id=settings.salon_id AND account.provider='razorpay'
@@ -2214,9 +2214,22 @@ app.get("/api/payments/config", get(async (req, res) => {
     [salonId],
   );
   const row = result.rows[0];
+  const onlinePaymentsAvailable = Boolean(row?.online_payments_enabled && row.provider_account_id
+    && row.verification_status === "verified" && row.settlement_eligible);
+  let quote = null;
+  if (onlinePaymentsAvailable && req.query.serviceIds) {
+    const { totalPaise, amountPaise, offerSnapshot } = await paymentService.bookingQuote({
+      salonId, branchId: req.query.branchId || null, offerId: req.query.offerId || null,
+      serviceIds: String(req.query.serviceIds).split(","),
+    }, row);
+    quote = {
+      regular: offerSnapshot?.regularPriceInr ?? Number(totalPaise) / 100,
+      total: Number(totalPaise) / 100,
+      advance: row.advance_required && amountPaise > 0n && amountPaise < totalPaise ? Number(amountPaise) / 100 : null,
+    };
+  }
   res.json({
-    onlinePaymentsAvailable: Boolean(row?.online_payments_enabled
-      && row.verification_status === "verified" && row.settlement_eligible),
+    onlinePaymentsAvailable, quote,
     advanceRequired: row?.advance_required === true,
     advanceType: row?.advance_type || "fixed",
     advanceValue: Number(row?.advance_value || 0),
@@ -2232,6 +2245,7 @@ app.post("/api/payments/booking-orders", get(async (req, res) => {
   }), "Too many payment attempts. Please wait before trying again.", 429);
   const serviceIds = req.body.serviceIds || (req.body.serviceId ? [req.body.serviceId] : []);
   const attempt = await paymentService.createBookingOrder({
+    paymentOption: req.body.paymentOption,
     customerId: req.auth.id,
     customerName: req.auth.displayName || req.auth.name || req.body.customer,
     salonId: req.body.salonId,
@@ -2395,9 +2409,14 @@ app.get("/api/salons/:salonId/payments", get(async (req, res) => {
   await authorizeSalon(req, req.params.salonId, ["owner"]);
   if (!postgresMode) return res.json([]);
   const result = await pgRepositories.pool.query(
-    `SELECT id,branch_id,visit_id,customer_id,amount_inr,amount_paise,currency,
-            status,payment_type,payment_method,provider_ref,created_at
-     FROM payments WHERE salon_id=$1 ORDER BY created_at DESC LIMIT 200`,
+    `SELECT p.id,p.branch_id,p.visit_id,p.customer_id,p.amount_inr,p.amount_paise,p.currency,
+            p.status,p.payment_type,p.payment_method,p.provider_ref,p.created_at,
+            a.service_total_paise,a.remaining_paise,t.settlement_status,t.amount_paise AS transfer_paise,
+            t.status AS transfer_status,t.updated_at AS transfer_updated_at
+     FROM payments p
+     LEFT JOIN payment_attempts a ON a.id=p.payment_attempt_id AND a.salon_id=p.salon_id
+     LEFT JOIN payment_transfers t ON t.payment_id=p.id AND t.salon_id=p.salon_id
+     WHERE p.salon_id=$1 ORDER BY p.created_at DESC`,
     [req.params.salonId],
   );
   res.json(apiRows(result.rows));
@@ -2408,6 +2427,7 @@ app.get("/api/subscription-plans", get(async (_req, res) => {
   const result = await pgRepositories.pool.query(
     `SELECT id,name,price_paise,billing_interval,trial_duration_days,grace_period_days,
             max_branches,beta_access,
+            (beta_access AND EXISTS(SELECT 1 FROM platform_payment_settings WHERE id=1 AND beta_access_enabled)) AS beta_available,
             (recurring_enabled AND $1::boolean) AS recurring_enabled,recurring_total_count
      FROM subscription_plans WHERE active=true ORDER BY price_paise,id`,
     [paymentConfig.razorpaySubscriptionsEnabled],
@@ -2433,7 +2453,7 @@ app.get("/api/salons/:salonId/subscription", get(async (req, res) => {
     [req.params.salonId],
   );
   const transactions = await pgRepositories.pool.query(
-    `SELECT id,amount_paise,currency,status,provider_payment_id,created_at
+    `SELECT id,subscription_id,payment_attempt_id,amount_paise,currency,status,provider_payment_id,created_at
      FROM subscription_transactions WHERE salon_id=$1 ORDER BY created_at DESC LIMIT 100`,
     [req.params.salonId],
   );
@@ -3599,7 +3619,15 @@ async function listPgResource(req, collection) {
     if (collection === "notifications") {
       return (await pgRepositories.pool.query("SELECT * FROM notifications WHERE user_id=$1 ORDER BY created_at DESC", [req.auth.id])).rows;
     }
-    if (["visits", "appointments", "payments", "reviews", "complaints"].includes(collection)) {
+    if (collection === "appointments") {
+      return (await pgRepositories.pool.query(
+        `SELECT a.*, p.id AS booking_payment_id, p.status AS booking_payment_status
+         FROM appointments a LEFT JOIN LATERAL (
+           SELECT id,status FROM payment_attempts WHERE appointment_id=a.id AND customer_id=$1
+             AND purpose='booking' ORDER BY created_at DESC LIMIT 1
+         ) p ON true WHERE a.customer_id=$1 ORDER BY a.created_at DESC`, [req.auth.id])).rows;
+    }
+    if (["visits", "payments", "reviews", "complaints"].includes(collection)) {
       return (await pgRepositories.pool.query(`SELECT * FROM ${table} WHERE customer_id=$1 ORDER BY created_at DESC`, [req.auth.id])).rows;
     }
     return [];

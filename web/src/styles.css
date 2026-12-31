@@ -4623,3 +4623,74 @@ body, .app-shell, .main-column, .main-content { background-color:var(--cream); }
 .app-shell .profile-signout-button { padding-inline:18px; background:var(--paper); border:1px solid var(--line); color:var(--danger); }
 .auth-page.auth-page--signup .auth-sheet { padding:16px; border:1px solid var(--line); border-radius:18px; }
 .auth-page .auth-hero-clock { width:92px; height:92px; font-size:3rem; top:8%; right:6%; border:0; }
+
+/* Appointment details keep the submit action in normal document flow. */
+.customer-booking.appointment-checkout {
+  --cream: #F9F5ED;
+  font-family: system-ui, sans-serif;
+  background: var(--cream);
+  max-width: 580px;
+  margin-inline: auto;
+  padding: 20px 15px calc(90px + env(safe-area-inset-bottom));
+}
+.appointment-checkout .page-intro { gap: 10px; margin-bottom: 12px; }
+.appointment-checkout .page-intro h1 { margin: 0 0 4px; font-size: 1.15rem; letter-spacing: -.02em; }
+.appointment-checkout .booking-back-button { width: 42px; height: 42px; border-radius: 12px; box-shadow: none; }
+.appointment-checkout .booking-mode-switch { margin-bottom: 12px; }
+.appointment-checkout .booking-mode-switch button { min-height: 40px; padding: 5px; box-shadow: none; font-size: 18px; font-weight: 500; }
+.checkout-details, .checkout-total { display: grid; gap: 12px; padding: 14px 13px; background: var(--paper); border-radius: 13px; font-size: 18px; }
+.checkout-details > div, .checkout-details button:first-child, .checkout-total > div {
+  display: flex; align-items: center; gap: 9px; justify-content: space-between;
+}
+.checkout-details button:first-child { background: transparent; border: 0; color: inherit; font: inherit; text-align: left; padding: 2px 0 18px; border-bottom: 1px solid var(--line); }
+.checkout-details span { flex: 1; overflow-wrap: anywhere; }
+.checkout-details > div:last-of-type, .checkout-total { color: var(--muted); }
+.checkout-details .booking-text-action { padding: 0; min-height: 32px; background: transparent; }
+.appointment-checkout .booking-section, .appointment-checkout .booking-payment-choice { margin: 18px 0 0; }
+.appointment-checkout h2 { font-size: 18px; font-weight: 600; letter-spacing: 0; margin: 0 0 15px; }
+.appointment-checkout .booking-date-options { padding: 0; gap: 8px; background: transparent; }
+.appointment-checkout :is(.booking-time-options button, .booking-date-options > button, .booking-date-more) {
+  min-height: 39px; border-radius: 10px; padding: 0 2px; font-size: 18px; font-weight: 500; box-shadow: none;
+}
+.appointment-checkout .booking-date-options > :not(.selected) { background: var(--sandal); }
+.appointment-checkout .booking-times-heading h2 { margin: 0; }
+.appointment-checkout .booking-times-heading { margin-bottom: 10px; }
+.appointment-checkout .booking-times-toggle { min-height: 28px; padding: 0 5px; background: transparent; }
+.appointment-checkout .booking-payment-choice { border: 0; padding: 0; background: transparent; }
+.appointment-checkout .booking-payment-choice h2 { margin: 0; }
+.appointment-checkout .booking-payment-choice > label { align-items: center; gap: 11px; background: var(--paper); border: 2px solid #cec5b7; padding: 12px 16px; min-height: 76px; border-radius: 12px; }
+.appointment-checkout .booking-payment-choice > label:has(:checked) { background: var(--sandal); }
+.appointment-checkout .booking-payment-choice input { margin: 0 0 0 auto; width: 29px; height: 29px;
+  appearance: none; background: var(--navy); border-radius: 50%; border: 2px solid var(--navy);
+}
+.appointment-checkout .booking-payment-choice input:checked {
+  box-shadow: inset 0 0 0 4px var(--sandal);
+}
+.appointment-checkout :is(button, h1, h2) { font-family: inherit; }
+.appointment-checkout .booking-payment-choice label span { gap: 3px; }
+.appointment-checkout .checkout-details { padding-block: 16px; }
+.appointment-checkout .booking-payment-choice label:focus-within { outline: 2px solid var(--navy); outline-offset: 2px; }
+@media (forced-colors: active) {
+  .appointment-checkout .booking-payment-choice input { appearance: auto; } }
+.checkout-total { margin-top: 14px; }
+.checkout-total .checkout-saving { color: #237B57; }
+.checkout-final { border-top: 1px solid var(--line); margin-top: 8px; padding-top: 20px; color: var(--navy); }
+.checkout-total .booking-confirm-button { border-radius: 11px; min-height: 55px; font-size: 18px; gap: 5px; box-shadow: none; font-weight: 600; }
+.appointment-checkout .booking-policy-note { background: transparent; padding: 0; color: var(--muted); }
+.customer-client-shell:has(.appointment-checkout) .customer-floating-header { display: none; }
+.app-shell.customer-client-shell .workspace.appointment-checkout > .page-intro { padding: 0; margin-bottom: 12px; }
+.appointment-checkout :is(button, input) { scroll-margin-bottom: calc(85px + env(safe-area-inset-bottom)); }
+
+.app-shell.customer-client-shell .workspace.appointment-checkout > .page-intro h1 { font-size: 20px; font-weight: 600; letter-spacing: 0; }
+.app-shell.customer-client-shell .workspace.appointment-checkout > .page-intro p:not(.eyebrow) { margin-top: 5px; font-size: 17px; }
+.appointment-checkout .booking-payment-choice { gap: 13px; }
+.appointment-checkout .booking-payment-choice label strong { font-size: 18px; font-weight: 550; }
+.appointment-checkout .booking-payment-choice label small { font-size: 17px; line-height: 1.12; }
+.appointment-checkout .booking-payment-choice svg { flex: 0 0 28px; height: 28px; }
+.appointment-checkout .booking-time-options button { min-height: 36px; border-radius: 8px; }
+.checkout-details > div:first-of-type { margin-top: 6px; }
+.checkout-details strong, .checkout-final { font-weight: 550; }
+@media (max-width: 380px) {
+  .appointment-checkout :is(.booking-time-options button, .booking-date-options > button, .booking-date-more, .booking-mode-switch button) { font-size: 16px; }
+  .appointment-checkout .booking-payment-choice > label { padding-inline: 12px; }
+}

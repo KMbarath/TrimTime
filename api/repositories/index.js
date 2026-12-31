@@ -1058,11 +1058,15 @@ export function createRepositories(databaseUrl, options = {}) {
           throw error;
         }
         const duplicate = await client.query(
-          "SELECT id FROM payments WHERE visit_id=$1 AND status='paid'",
+          `SELECT p.payment_attempt_id, a.remaining_paise, a.status AS attempt_status
+           FROM payments p LEFT JOIN payment_attempts a ON a.id=p.payment_attempt_id
+           WHERE p.visit_id=$1 AND p.status='paid' FOR UPDATE OF p`,
           [record.visitId],
         );
-        if (duplicate.rowCount) {
-          const error = new Error("A payment is already recorded for this visit");
+        const prior = duplicate.rows[0];
+        if (duplicate.rowCount && (duplicate.rowCount !== 1 || prior.attempt_status !== "captured"
+          || Number(prior.remaining_paise) <= 0 || Math.round(record.amount * 100) !== Number(prior.remaining_paise))) {
+          const error = new Error("A payment is already recorded for this visit. Only the exact outstanding balance can be collected.");
           error.status = 409;
           throw error;
         }
