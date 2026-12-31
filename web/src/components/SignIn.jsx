@@ -319,7 +319,6 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
         {error&&<p role="alert">{error}</p>}
         {import.meta.env.DEV&&developmentCode&&<small>Development code: {developmentCode}</small>}
         {!linking&&<footer>
-          {mode==="setup"&&stage==="details"&&<button disabled={busy} onClick={()=>chooseMode("mobile")}>Continue with OTP only</button>}
           {login&&<><button disabled={busy} onClick={()=>chooseMode("setup")}>Previously signed in with mobile OTP?</button>
             <button disabled={busy} onClick={()=>chooseMode("email")}>Use verified email OTP</button></>}
           <div>{registration?"Already have an account? ":login?"Don't have an account? ":""}
