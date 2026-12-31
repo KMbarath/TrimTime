@@ -233,7 +233,21 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
         chooseMode("login");setMessage("Password reset successfully.");return;
       }
       startSession(result);onSignedIn(result.user);
-    }catch(e){setError(e.message)}finally{submitting.current=false;setBusy(false)}
+    }catch(e){
+      if(stage==="password"&&e.nextStep==="restart"){
+        chooseMode(mode);
+        setResendSeconds(resendSeconds);
+        setError("Verification expired or already used. Request a new code.");
+      }else{
+        if(stage==="password"&&mode==="setup"&&e.status===409){
+          setLoginEmail(email);
+          setEmail("");
+          setPassword("");
+          setConfirm("");
+        }
+        setError(e.message);
+      }
+    }finally{submitting.current=false;setBusy(false)}
   }
   const title=stage==="verify"?(mode==="reset"?"Verify recovery OTP":byEmail?"Verify email":"Verify mobile number"):
     stage==="password"?(mode==="reset"?"Reset password":"Set up email sign-in"):
@@ -331,6 +345,15 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
         {error&&<p role="alert">{error}</p>}
         {import.meta.env.DEV&&developmentCode&&<small>Development code: {developmentCode}</small>}
         {!linking&&<footer>
+          {mode==="setup"&&stage==="password"&&<button disabled={busy} onClick={()=>{
+            chooseMode("mobile");
+            setResendSeconds(resendSeconds);
+            setMessage("Request a fresh sign-in code to access your existing account without changing its email.");
+          }}>Sign in with mobile instead</button>}
+          {mode==="setup"&&stage==="password"&&error&&<button disabled={busy} onClick={()=>{
+            chooseMode("email");
+            setMessage("Verify the email to open its original account. This won’t link the two accounts.");
+          }}>Use verified email OTP</button>}
           {login&&<><button disabled={busy} onClick={()=>chooseMode("setup")}>Previously signed in with mobile OTP?</button>
             <button disabled={busy} onClick={()=>chooseMode("email")}>Use verified email OTP</button></>}
           <div>{registration?"Already have an account? ":login?"Don't have an account? ":""}

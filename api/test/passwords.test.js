@@ -98,6 +98,19 @@ test("password credentials, OTP grants, session revocation and role preservation
     }
     const setup=await auth.verifyOtp(mobile,code,await start("setup",mobile));
     const body={...setup,email:role+email,...fields(pass)};
+    if(role==="customer"){
+      const separate=crypto.randomUUID(), address="separate-"+email;
+      await pool.query("INSERT INTO users(id,email,role) VALUES($1,$2,'customer')",[separate,address]);
+      await pool.query("INSERT INTO verified_email_logins(user_id,email) VALUES($1,$2)",[separate,address]);
+      await assert.rejects(auth.password("setup-password",{...body,email:address.toUpperCase()},ip),
+        {status:409,authReason:"verified_email_conflict"});
+      await assert.rejects(auth.password("setup-password",{...body,email},ip),
+        {status:409,authReason:"credential_email_conflict"});
+      assert.equal((await pool.query("SELECT user_id FROM verified_email_logins WHERE email=$1",[address])).rows[0].user_id,separate);
+      assert.equal((await pool.query("SELECT 1 FROM users WHERE id=$1 AND email IS NULL",[userId])).rowCount,1);
+      assert.equal((await pool.query("SELECT 1 FROM password_credentials WHERE user_id=ANY($1)",[[userId,separate]])).rowCount,0);
+      assert.equal((await pool.query("SELECT 1 FROM password_grants WHERE user_id=$1 AND purpose='setup'",[userId])).rowCount,1);
+    }
     await auth.password("setup-password",body,ip);
     await assert.rejects(auth.password("setup-password",body,ip),rejected(400));
     const account=(await login(pass,body.email)).user;

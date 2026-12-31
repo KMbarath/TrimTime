@@ -59,7 +59,7 @@ async function parseResponse(response) {
   if (!response.ok) {
     const error = new Error(result?.error || "The service is temporarily unavailable. Please try again.");
     error.status = response.status;
-    if (response.status === 409) error.nextStep = result?.nextStep;
+    if ([400,409].includes(response.status)) error.nextStep = result?.nextStep;
     throw error;
   }
   return result;

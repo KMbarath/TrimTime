@@ -6,8 +6,16 @@ import { normalizeEmail } from "./email-login.js";
 
 const options = {type:argon2.argon2id, memoryCost:65536, timeCost:3, parallelism:1};
 const digest = token => crypto.createHash("sha256").update(token).digest("hex");
-const invalid = () => new AuthError("Invalid or expired verification. Please start again.",400);
-const conflict = () => new AuthError("Unable to save these details. Try signing in or recovering your account.",409);
+const invalid = () => Object.assign(new AuthError("Invalid or expired verification. Please start again.",400),{authReason:"verification_invalid"});
+const conflict = (authReason="account_conflict") => Object.assign(
+  new AuthError("These details can’t be used. Try a different email or sign in with your original method.",409),
+  {authReason});
+const collisions=new Map([
+  ["users_phone_key","mobile_conflict"],
+  ["users_email_key","profile_email_conflict"],
+  ["password_credentials_email_key","credential_email_conflict"],
+  ["password_credentials_pkey","credentials_exist"],
+]);
 // Offline blocklist. No password material is sent to a third party.
 const blocked=new Set(dictionary.passwords);
 let dummy;
@@ -46,17 +54,25 @@ export function passwords(pool, secret, createSession) {
       return value;
     }catch(error){
       await db.query("ROLLBACK");
-      if(error.code==="23505")throw conflict();
+      if(error.code==="23505" && collisions.has(error.constraint))throw conflict(collisions.get(error.constraint));
       throw error;
     }finally{db.release()}
   }
 
   async function attach(db,user,email,hash){
     await db.query("SELECT pg_advisory_xact_lock(hashtext($1))",[email]);
-    const other=await db.query(`SELECT 1 FROM users WHERE lower(btrim(email))=$1 AND id<>$2
-      UNION ALL SELECT 1 FROM verified_email_logins WHERE (email=$1 AND user_id<>$2) OR (user_id=$2 AND email<>$1)`,[email,user.id]);
-    if(other.rowCount)throw conflict();
-    await db.query("INSERT INTO password_credentials VALUES($1,$2,$3)",[user.id,email,hash]);
+    const {rows:[state]}=await db.query(`SELECT
+      EXISTS(SELECT FROM password_credentials WHERE user_id=$2) AS configured,
+      EXISTS(SELECT FROM verified_email_logins WHERE user_id=$2 AND email<>$1) AS mismatch,
+      EXISTS(SELECT FROM verified_email_logins WHERE email=$1 AND user_id<>$2) AS verified,
+      EXISTS(SELECT FROM password_credentials WHERE email=$1 AND user_id<>$2) AS credential,
+      EXISTS(SELECT FROM users WHERE lower(btrim(email))=$1 AND id<>$2) AS profile`,[email,user.id]);
+    if(state.configured)throw conflict("credentials_exist");
+    if(state.mismatch)throw Object.assign(new AuthError("Use the email already verified for this account, or continue with mobile sign-in.",409),{authReason:"verified_email_mismatch"});
+    if(state.verified)throw conflict("verified_email_conflict");
+    if(state.credential)throw conflict("credential_email_conflict");
+    if(state.profile)throw conflict("profile_email_conflict");
+    await db.query("INSERT INTO password_credentials(user_id,email,digest) VALUES($1,$2,$3)",[user.id,email,hash]);
     await db.query("UPDATE users SET email=$2 WHERE id=$1",[user.id,email]);
     user.email=email;
   }
@@ -72,6 +88,7 @@ export function passwords(pool, secret, createSession) {
           ?"This mobile number already has an account. Sign in or use Forgot password."
           :"This mobile number already has an account. Request a new code to set up email sign-in.",409);
         error.nextStep=existing?"login":"setup";
+        error.authReason="mobile_conflict";
         return {error};
       }
       const hash=await argon2.hash(fields.password,options);
@@ -85,9 +102,9 @@ export function passwords(pool, secret, createSession) {
         await db.query("INSERT INTO user_profiles(user_id,display_name,metadata) VALUES($1,$2,$3)",[created.id,fields.displayName.trim(),{termsAcceptedAt:new Date().toISOString(),termsVersion:"customer-2026-12-25",privacyAccepted:true}]);
         return {result:{...await createSession(db,created),created:true}};
       }catch(e){
-        if(e.code!=="23505"&&e.status!==409)throw e;
+        if(e.status!==409 && !(e.code==="23505"&&collisions.has(e.constraint)))throw e;
         await db.query("ROLLBACK TO registration");
-        return {error:conflict()};
+        return {error:e.status===409?e:conflict(collisions.get(e.constraint))};
       }
     }
     if(!user||user.status!=="active")return {error:invalid()};

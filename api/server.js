@@ -451,8 +451,14 @@ const get = (handler) => async (req, res) => {
   catch (error) {
     const status = error.status || 500;
     if (status >= 500) logServerError(req, res, error);
+    else if (error.authReason && req.path.startsWith("/api/auth/")) {
+      const requestId=crypto.randomUUID();
+      res.setHeader("X-Request-ID",requestId);
+      console.warn("Authentication declined",{route:req.route.path,requestId,status,reason:error.authReason});
+    }
     const nextStep=status===409 && req.path==="/api/auth/verify-otp" && ["setup","login"].includes(error.nextStep) ? error.nextStep : undefined;
-    res.status(status).json({ nextStep, error: status === 503 && req.path === "/api/auth/request-otp"
+    const restart=error.authReason==="verification_invalid" && ["/api/auth/setup-password","/api/auth/reset-password"].includes(req.path);
+    res.status(status).json({ nextStep:restart?"restart":nextStep, error: status === 503 && req.path === "/api/auth/request-otp"
       ? "Delivery could not be confirmed. Please wait 30 seconds and try again."
       : status === 503 && req.path === "/api/auth/verify-otp" ? "Verification is unavailable. Please try again later."
       : status >= 500 && status!==507 ? "Internal server error" : error.message });
