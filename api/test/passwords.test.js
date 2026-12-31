@@ -82,6 +82,7 @@ test("password credentials, OTP grants, session revocation and role preservation
   for(const role of ["customer","owner","barber","super_admin"]){
     const mobile=number(),userId=crypto.randomUUID();
     await pool.query("INSERT INTO users(id,phone,role) VALUES($1,$2,$3)",[userId,mobile,role]);
+    if(role==="super_admin"){await assert.rejects(auth.verifyOtp(mobile,code,await start("setup",mobile)),rejected(403));continue;}
     const staff=["owner","barber"].includes(role);
     if(staff)await pool.query("INSERT INTO salon_members(salon_id,user_id,role) VALUES($1,$2,$3)",[salon,userId,role]);
     if(role==="customer"){

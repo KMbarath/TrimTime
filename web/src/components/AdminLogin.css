@@ -1,0 +1,18 @@
+.bys-admin-login {display:grid;place-items:center;min-height:100dvh;background:#fbf7ef;color:#1b274a;padding:20px 14px}
+.bys-admin-login section {width:min(100%,416px);min-width:0}
+.bys-admin-login .admin-brand {display:flex;align-items:center;gap:10px;font-weight:700;margin-bottom:18px}
+.admin-brand strong {background:#1b274a;color:#f38c2b;padding:9px 12px;border-radius:12px}
+.bys-admin-login form {display:grid;gap:16px;border:1px solid #d9cebd;border-radius:20px;background:white;padding:clamp(16px,5vw,28px)}
+.bys-admin-login h1 {font-size:24px;line-height:1.2;margin:0;letter-spacing:-.6px}
+.bys-admin-login label {font-size:14px;font-weight:600}
+.bys-admin-login input:not([type=checkbox]) {display:block;width:100%;min-width:0;padding:12px;margin-top:6px;border:1px solid #a59d90;border-radius:10px;background:white;color:inherit;font-size:16px}
+.bys-admin-login input[type=checkbox] {width:auto;accent-color:#1b274a}
+.bys-admin-login form div {display:flex;justify-content:space-between;flex-wrap:wrap}
+.bys-admin-login button {border:0;background:transparent;color:inherit;font-size:14px;font-weight:600;padding:0;min-height:40px}
+.bys-admin-login button[type=submit] {background:#f38c2b;border-radius:12px;min-height:48px;font-size:16px}
+.bys-admin-login :focus-visible {outline:3px solid #1b274a;outline-offset:2px}
+.bys-admin-login svg {justify-self:center}
+.bys-admin-login p,.bys-admin-login small {font-size:14px;color:#625f59;margin:0;line-height:1.45}
+.bys-admin-login small {display:block;text-align:center;margin-top:16px;font-size:13px}
+.bys-admin-login [role=alert] {color:#b42332}
+.bys-admin-login pre {font-size:clamp(11px,3.4vw,14px);user-select:all;line-height:1.7;margin:0}

@@ -1,3 +1,4 @@
+import AdminLogin from "./components/AdminLogin.jsx";
 import {SharedToken} from "./components/LiveQueue.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -179,6 +180,12 @@ function qrCodeFromHash() {
 }
 
 function App() {
+  const [adminLogin,setAdminLogin]=useState(location.hash==="#/admin-login");
+  useEffect(()=>{
+    const sync=()=>setAdminLogin(location.hash==="#/admin-login");
+    window.addEventListener("hashchange",sync);
+    return ()=>window.removeEventListener("hashchange",sync);
+  },[]);
   const [user, setUser] = useState(null);
   const [workspaceMode, setWorkspaceModeState] = useState("customer");
   const [loading, setLoading] = useState(true);
@@ -366,8 +373,11 @@ function App() {
       setRestoreError("");
       setLoading(false);
       window.dispatchEvent(new Event("trimtime:page-changed"));
-      setPage("signin");
-      window.history.replaceState({ trimtimeSignedOut: true }, "", `${window.location.pathname}#/signin`);
+      const admin = adminPageIds.has(routePageFromHash()) || location.hash==="#/admin-login";
+      setAdminLogin(admin);
+      const destination = admin ? "admin-login" : "signin";
+      setPage(destination);
+      window.history.replaceState({ trimtimeSignedOut: true }, "", `${window.location.pathname}#/${destination}`);
     }
     function resume(event) {
       // A page restored from the back/forward cache may predate a sign-out in another tab.
@@ -611,6 +621,7 @@ function App() {
   }
 
   if (!user) {
+    if(adminLogin)return <AdminLogin onSignedIn={signedIn}/>;
     return <div className="app-shell signed-out"><Feedback error={error} /><SignIn onSignedIn={signedIn} /></div>;
   }
 

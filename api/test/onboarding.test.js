@@ -1,3 +1,4 @@
+import {jsonAdminFixture} from "./admin-fixture.js";
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -96,9 +97,7 @@ test("owner application is customer-submitted and only super-admin approval crea
   );
   assert.equal(customerCannotApprove.status, 403);
 
-  const admin = await api("POST", "/api/auth/dev-login", {
-    phone: "+19990000202", role: "super_admin",
-  });
+  const admin = await jsonAdminFixture(dataFile,"+19990000202");
   assert.equal(admin.status, 200);
 
   const reviewPath = `/api/admin/onboarding/applications/${submitted.body.id}/status`;
@@ -234,9 +233,7 @@ test("self-service salon setup persists owner access, preserves pending applicat
   }, customer.body.token, { "X-TrimTime-Workspace": "owner" });
   assert.equal(hours.status, 200);
 
-  const admin = await api("POST", "/api/auth/dev-login", {
-    phone: "+19990000204", role: "super_admin",
-  });
+  const admin = await jsonAdminFixture(dataFile,"+19990000204");
   assert.equal(admin.status, 200);
   const adminWorkspace = await api("GET", "/api/admin/workspace", undefined, admin.body.token);
   assert.equal(adminWorkspace.status, 200);

@@ -1,0 +1,87 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import pg from "pg";
+import {URI} from "otpauth";
+import {createAuthService} from "../auth.js";
+import {invite} from "./admin-fixture.js";
+
+const url=process.env.TRIMTIME_PG_TEST_URL;
+const random=()=>crypto.randomBytes(32).toString("base64");
+const deny=promise=>assert.rejects(promise,{status:401});
+async function fixture(t){
+  const pool=new pg.Pool({connectionString:url});
+  t.after(()=>pool.end());
+  const identity=await invite(pool);
+  const auth=createAuthService({pool,secret:random(),adminKey:random(),devAuth:true});
+  const post=(action,fields)=>auth.admin("admin-"+action,fields,"local-test");
+  return {pool,identity,auth,post};
+}
+
+test("admin requires activation, password and fresh TOTP, including rotation and recovery",{skip:!url},async t=>{
+  const {pool,identity,auth,post}=await fixture(t);
+  const {email,password,id}=identity;
+  await deny(auth.password("login",{email,password},"local-test"));
+  await assert.rejects(auth.devLogin({phone:"+19990000011",role:"super_admin"}),{status:403});
+  await deny(post("login",{email,password}));
+  await deny(post("login",{...identity,password:random()}));
+  const {challenge,uri}=await post("login",identity);
+  assert.equal((await pool.query("SELECT FROM auth_sessions WHERE user_id=$1",[id])).rowCount,0);
+  const totp=URI.parse(uri);
+  const code=totp.generate({timestamp:Date.now()-30000});
+  const attempt=()=>post("verify",{challenge,code});
+  const results=await Promise.allSettled([attempt(),attempt()]);
+  assert.equal(results.filter(r=>r.status==="fulfilled").length,1);
+  const session=results.find(r=>r.status==="fulfilled").value;
+  assert.equal(session.codes.length,8);
+  const state=async()=>(await pool.query("SELECT * FROM admin_mfa WHERE user_id=$1",[id])).rows[0];
+  const m=await state();
+  assert(!m.sealed_secret.includes(totp.secret.base32));
+  assert(!m.activation_digest&&!m.challenge_digest);
+  assert(!m.recovery_hashes.includes(session.codes[0]));
+  assert.equal((await auth.authenticate(session.token)).role,"super_admin");
+  assert(Math.abs(+session.expiresAt-Date.now()-28800000)<3000);
+  const rotated=await auth.refresh(session.refreshToken);
+  assert.equal(+rotated.expiresAt,+session.expiresAt);
+  const login=await post("login",{email,password});
+  assert(!login.uri&&!login.token);
+  await deny(post("verify",{challenge:login.challenge,code}));
+  const fresh=totp.generate();
+  const current=await post("verify",{challenge:login.challenge,code:fresh});
+  assert(!current.codes);
+  const replacement=random();
+  const reset={email,password:replacement,confirmPassword:replacement,recovery:session.codes[0]};
+  await deny(post("recover",reset));
+  await deny(post("recover",{...reset,code:fresh}));
+  reset.code=totp.generate({timestamp:Date.now()+30000});
+  await deny(post("recover",{...reset,recovery:random()}));
+  assert.deepEqual(await post("recover",reset),{ok:true});
+  const after=await state();
+  assert.equal(after.recovery_hashes.length,7);
+  assert(!after.recovery_hashes.includes(crypto.createHash("sha256").update(reset.recovery).digest("hex")));
+  await deny(post("recover",reset));
+  await deny(auth.authenticate(current.token));
+  await deny(auth.refresh(rotated.refreshToken));
+  await deny(post("login",{email,password}));
+  assert((await post("login",{email,password:replacement})).challenge);
+  const logs=await pool.query("SELECT action FROM audit_logs WHERE actor_id=$1",[id]);
+  assert(logs.rows.some(r=>r.action==="admin.password_recovered"));
+});
+
+test("administrator challenge expiry, attempt limits, old sessions and account throttle",{skip:!url},async t=>{
+  const {pool,identity,auth,post}=await fixture(t);
+  const start=()=>post("login",identity);
+  const first=await start();
+  await pool.query("UPDATE admin_mfa SET challenge_until=now()-interval '1 minute' WHERE user_id=$1",[identity.id]);
+  await deny(post("verify",{challenge:first.challenge,code:URI.parse(first.uri).generate()}));
+  const second=await start();
+  for(let i=0;i<5;i++)await deny(post("verify",{challenge:second.challenge,code:"invalid"}));
+  await deny(post("verify",{challenge:second.challenge,code:URI.parse(second.uri).generate()}));
+  const third=await start();
+  const session=await post("verify",{challenge:third.challenge,code:URI.parse(third.uri).generate()});
+  await pool.query("UPDATE auth_sessions SET admin_mfa_at=NULL WHERE user_id=$1",[identity.id]);
+  await deny(auth.authenticate(session.token));
+  await deny(auth.refresh(session.refreshToken));
+  for(let i=0;i<7;i++)await deny(post("login",{...identity,password:random()}));
+  await assert.rejects(start(),{status:429});
+});

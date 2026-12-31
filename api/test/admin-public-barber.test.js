@@ -1,3 +1,4 @@
+import {jsonAdminFixture} from "./admin-fixture.js";
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -170,9 +171,7 @@ test("public queue, barber self-service, categories and admin workspace use serv
   assert.equal(schedule.status, 200);
   assert.equal(schedule.body.length, 1);
 
-  const admin = await api("POST", "/api/auth/dev-login", {
-    phone: "+19990000103", role: "super_admin",
-  });
+  const admin = await jsonAdminFixture(dataFile,"+19990000103");
   assert.equal(admin.status, 200);
 
   const workspace = await api("GET", "/api/admin/workspace", undefined, admin.body.token);
@@ -185,9 +184,7 @@ test("public queue, barber self-service, categories and admin workspace use serv
 });
 
 test("platform billing controls require a super-admin and PostgreSQL storage", async () => {
-  const admin = await api("POST", "/api/auth/dev-login", {
-    phone: "+19990000104", role: "super_admin",
-  });
+  const admin = await jsonAdminFixture(dataFile,"+19990000104");
   const owner = await api("POST", "/api/auth/dev-login", {
     phone: "+19990000105", role: "owner", salonId: "qa-salon",
   });

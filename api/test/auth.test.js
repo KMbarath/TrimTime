@@ -125,6 +125,7 @@ test("OTP authenticates existing authorized roles without accepting a requested 
     const { auth, data, messages } = fixture();
     data.users.push({ id: crypto.randomUUID(), phone: number(1), role, status: "active" });
     await auth.requestOtp(number(1), "a");
+    if(role==="super_admin"){await assert.rejects(auth.verifyOtp(number(1),messages[0].VAR1,{mode:"signin"}),status(403));continue;}
     const session = await auth.verifyOtp(number(1), messages[0].VAR1, { mode: "signin", role: "super_admin" });
     assert.equal(session.user.role, role);
     assert.ok(Math.abs(session.expiresAt - Date.now() - hours * 3600000) < 2000);

@@ -1,5 +1,5 @@
 // Only authentication POSTs pass through Pages. Keep business API traffic on Render.
-const actions = new Set(["login", "setup-password", "reset-password", "change-password", "request-otp", "verify-otp", "request-mobile", "verify-mobile", "refresh", "logout"]);
+const actions = new Set(["admin-login","admin-verify","admin-recover","login", "setup-password", "reset-password", "change-password", "request-otp", "verify-otp", "request-mobile", "verify-mobile", "refresh", "logout"]);
 
 export async function onRequest({ request, params, env }) {
   const { action } = params;

@@ -1,3 +1,4 @@
+import {adminSession} from "./admin-fixture.js";
 import { reconcileSalon } from "../appointment-lifecycle.js";
 import { createPaymentService } from "../payments.js";
 import test from "node:test";
@@ -114,6 +115,7 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     process.env.DATABASE_URL=databaseUrl;
     process.env.TRIMTIME_DEV_AUTH="true";
     process.env.AUTH_TOKEN_SECRET="trimtime-test-auth-secret-32-bytes-minimum";
+    process.env.ADMIN_MFA_KEY=Buffer.from(globalThis.crypto.getRandomValues(new Uint8Array(32))).toString("base64");
     const {app,closePersistence}=await import("../server.js?pg-integration-test");
     const server=await new Promise((resolve)=>{const instance=app.listen(0,"127.0.0.1",()=>resolve(instance));});
     t.after(async()=>{server.closeAllConnections();await new Promise((resolve)=>server.close(resolve));await closePersistence();});
@@ -135,6 +137,7 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     assert.equal(Number(branchLocation.longitude),77.626);
     assert.equal(branchLocation.imageUrl,"https://images.pexels.com/branches/branch-a.jpg");
     async function devLogin(phone,role,memberSalonId) {
+      if(role==="super_admin")return (await (await adminSession(pool,base,phone)).json()).token;
       const response=await fetch(`${base}/api/auth/dev-login`,{
         method:"POST",headers:{"content-type":"application/json"},
         body:JSON.stringify({phone,role,salonId:memberSalonId}),
@@ -879,10 +882,7 @@ test("PostgreSQL repository tenant CRUD and scheduling concurrency", { skip: !da
     });
     assert.equal(expiredOtpResponse.status,401);
 
-    const refreshLogin=await fetch(`${base}/api/auth/dev-login`,{
-      method:"POST",headers:{"content-type":"application/json"},
-      body:JSON.stringify({phone:"+19990000019",role:"super_admin"}),
-    });
+    const refreshLogin=await adminSession(pool,base,"+19990000019");
     const refreshLoginPayload=await refreshLogin.json();
     const oldCookie=refreshLogin.headers.get("set-cookie").split(";")[0];
     const refreshed=await fetch(`${base}/api/auth/refresh`,{method:"POST",headers:{cookie:oldCookie}});

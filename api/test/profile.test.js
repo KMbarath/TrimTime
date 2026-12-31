@@ -1,3 +1,4 @@
+import {jsonAdminFixture} from "./admin-fixture.js";
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -107,9 +108,7 @@ test("customers can read and update only their own profile display name", async 
   assert.equal(deletion.status, 201);
   assert.equal(deletion.body.status, "open");
 
-  const admin = await api("POST", "/api/auth/dev-login", {
-    phone: "+19990000082", role: "super_admin",
-  });
+  const admin = await jsonAdminFixture(dataFile,"+19990000082");
   assert.equal(admin.status, 200);
   assert.equal((await api("GET", "/api/me/profile", undefined, admin.body.token)).status, 403);
 });

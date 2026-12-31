@@ -1,3 +1,4 @@
+import {jsonAdminFixture} from "./admin-fixture.js";
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -59,9 +60,7 @@ before(async () => {
   const owner = await api("POST", "/api/auth/dev-login", {
     phone: "+19990000901", role: "owner", salonId: "SALON-OFFER",
   });
-  const otherOwner = await api("POST", "/api/auth/dev-login", {
-    phone: "+19990000902", role: "super_admin",
-  });
+  const otherOwner = await jsonAdminFixture(dataFile,"+19990000902");
   const customer = await api("POST", "/api/auth/dev-login", {
     phone: "+19990000903", role: "customer",
   });

@@ -1,3 +1,4 @@
+import {jsonAdminFixture} from "./admin-fixture.js";
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
@@ -44,9 +45,7 @@ before(async () => {
   ({ app } = await import("../server.js?json-scheduling-tests"));
   await new Promise((resolve) => { server = app.listen(0, "127.0.0.1", resolve); });
   base = `http://127.0.0.1:${server.address().port}`;
-  const login = await api("POST", "/api/auth/dev-login", {
-    phone: "+19990000001", role: "super_admin",
-  }, {});
+  const login = await jsonAdminFixture(dataFile,"+19990000001");
   assert.equal(login.status, 200);
   rootToken = login.body.token;
 });

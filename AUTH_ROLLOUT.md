@@ -222,3 +222,18 @@ Base revision `cc383bb` on `trimtime-clean-deploy`. Changes remain uncommitted. 
 | Instructions | `AUTH_ROLLOUT.md`, `PRODUCTION_DEPLOYMENT.md`, `README.md`, `SECURITY_AUDIT.md` |
 
 Earlier Map changes remain preserved. This release also touches Workspaces.jsx and styles.css for mobile verification and CAPTCHA. The new API files include api/email-login.js and api/migrations/014_verified_email_logins.sql.
+
+## Dedicated Super Admin sign-in (migration 030)
+
+Only the PostgreSQL API needs `ADMIN_MFA_KEY`. Use a unique 32-byte random value encoded as standard padded Base64 (44 characters, no whitespace). Generate it privately in a secret manager or with `openssl rand -base64 32` in a trusted, unrecorded terminal. Set it as a Render backend secret shared by all API instances. Never use a Vite variable, Pages configuration, a session signing key, or a committed file. Keep a separate protected backup. Missing or malformed keys disable administrator authentication. A different key cannot decrypt enrolled secrets. Do not rotate it without a reviewed re-encryption or re-enrollment procedure.
+
+### Release sequence after production approval
+
+1. Keep automatic deployments off. Check out the reviewed SHA and run `npm ci` from the repository root. Verify the target Neon project, production branch and database. Take and verify a fresh backup. Compare schema_migrations against api/migrations, excluding down scripts. Stop unless 030_admin_mfa.sql is the only pending migration.
+2. In a trusted release job with the production DATABASE_URL injected privately, run `(cd api && NODE_ENV=production TRIMTIME_ALLOW_PRODUCTION_MIGRATIONS=true node migrate.js)`. The runner applies all pending migrations. Keep the opt-in scoped to that process.
+3. Verify the migration history entry, admin_mfa table and auth_sessions.admin_mfa_at column before switching API traffic. The API reads that column for ordinary sessions too.
+4. Configure ADMIN_MFA_KEY on Render and release the reviewed API revision. Keep existing signing, proxy, OTP, payment and database settings. Verify health and normal sign-ins. Existing administrator sessions lack MFA proof and must sign in again.
+5. Publish the same SHA on Pages with the existing web build and functions/api/auth/[action].js. Keep the existing API origin and proxy secrets. Verify /#/admin-login loads and the proxy forwards admin-login, admin-verify and admin-recover.
+6. Only with separate authorization, independently verify the dedicated identity and check for conflicts. A trusted operator must provision a new admin privately with an Argon2id password digest and an expiring activation digest in admin_mfa. Deliver the random activation code separately from the initial password. Never use test fixtures in production. There is no public registration or production provisioning command in this release.
+7. Use First-time setup, scan the private QR, verify the authenticator code and store the eight single-use recovery codes offline. Check dashboard access, logout and a fresh login. Recovery requires both an unused recovery code and a fresh TOTP. Loss of the authenticator requires separate identity review.
+8. On failure, pause rollout and retain the additive schema. Do not restore a pre-MFA authentication path for privileged users. The manual down script refuses rollback while any super_admin or admin_mfa row exists. Never remove identities to defeat this guard.

@@ -7316,7 +7316,7 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
           <Card className="admin-rule-card admin-preferences-card"><h2>Platform preferences</h2><p>These server-reported values are intentionally non-secret.</p><dl><div><dt>Storage</dt><dd>{settings.storage || "Unavailable"}</dd></div><div><dt>Development authentication</dt><dd>{settings.developmentAuth ? "Enabled" : "Disabled"}</dd></div><div><dt>OTP delivery</dt><dd>{settings.otpDeliveryConfigured ? "Configured" : "Not configured"}</dd></div><div><dt>Notification delivery</dt><dd>{settings.notificationDeliveryConfigured ? "Configured" : "Not configured"}</dd></div></dl></Card>
           <Card className="admin-case-preview"><div><p className="eyebrow">Privileged edits</p><h2>Runtime changes are not available here</h2><p>Secrets and deployment configuration are excluded. BYS does not currently provide a separate re-authentication ceremony for platform preference edits.</p></div></Card>
         </> : <>
-          <Card className="admin-rule-card"><h2>Account security</h2><p>Session and OTP controls remain server-authoritative. No password, MFA secret, or refresh credential is displayed.</p></Card>
+          <Card className="admin-rule-card"><h2>Account security</h2><p>To reset your password, sign out and choose Forgot password on the administrator sign-in page. You’ll need your authenticator and one recovery code.</p></Card>
           <Card className="admin-security-sessions"><div className="admin-security-heading"><div><p className="eyebrow">Your sessions</p><h2>Active sign-ins</h2><p>Revoking a session also invalidates its refresh-token family.</p></div><button type="button" className="button button-secondary" disabled={sessionsLoading} onClick={loadAdminSessions}>{sessionsLoading ? "Loading…" : "Load sessions"}</button></div>
             {adminSessions.length > 0 && <div className="admin-session-list">{adminSessions.map((session) => <div className="admin-session-row" key={session.id}><div><strong>{session.current ? "This device" : "Other session"}</strong><span>Created {formatDate(session.createdAt || session.created_at)} · {session.revokedAt || session.revoked_at ? "Revoked" : "Active"}</span></div>{!session.revokedAt && !session.revoked_at && <button type="button" className="button button-quiet" disabled={busy} onClick={() => revokeAdminSession(session)}>Revoke</button>}</div>)}</div>}
           </Card>
@@ -7328,8 +7328,6 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
         )}{false && <>
           <Card className="admin-rule-card"><h2>Runtime settings</h2><p>Storage: {settings.storage || "Unavailable"}</p><p>Development auth: {settings.developmentAuth ? "Enabled" : "Disabled"}</p><p>OTP delivery URL: {settings.otpDeliveryConfigured ? "Configured" : "Not configured"}</p></Card>
         </>}
-        {tab === "security" && <AccountSecurity/>}
-        {tab === "security" && <button type="button" className="profile-signout-button" onClick={() => setSignOutConfirmOpen(true)}>Sign out <span aria-hidden="true">→</span></button>}
         {signOutConfirmOpen && <BottomSheet title="Sign out of BYS?" onClose={() => setSignOutConfirmOpen(false)}>
           <div className="profile-preference-form">
             <p className="inline-note">This ends your administrator session on this device.</p>

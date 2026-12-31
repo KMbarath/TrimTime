@@ -1,3 +1,4 @@
+import {adminSession} from "./admin-fixture.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes,randomUUID,randomInt } from "node:crypto";
@@ -32,7 +33,8 @@ test("authenticated PostgreSQL salon, private profiles, deletion, moderation and
   assertDisposableTestDatabase(url);
   Object.assign(process.env,{NODE_ENV:"test",DATABASE_URL:url,TRIMTIME_STORAGE:"postgres",TRIMTIME_DEV_AUTH:"true",AUTH_TOKEN_SECRET:randomBytes(32).toString("hex")});
   const pool=new pg.Pool({connectionString:url});
-  const {app,closePersistence}=await import("../server.js");
+  process.env.ADMIN_MFA_KEY=Buffer.from(globalThis.crypto.getRandomValues(new Uint8Array(32))).toString("base64");
+    const {app,closePersistence}=await import("../server.js");
   const server=app.listen(0,"127.0.0.1");
   await new Promise(resolve=>server.once("listening",resolve));
   t.after(async()=>{server.closeAllConnections();server.close();await closePersistence();await pool.end()});
@@ -41,6 +43,7 @@ test("authenticated PostgreSQL salon, private profiles, deletion, moderation and
   await pool.query("INSERT INTO barbers(id,salon_id,name,active) VALUES(gen_random_uuid(),$1,'Test',true)",[salon]);
   const base="http://127.0.0.1:"+server.address().port+"/api/";
   async function login(role){
+    if(role==="super_admin")return (await (await adminSession(pool,base)).json()).token;
     const r=await fetch(base+"auth/dev-login",{method:"POST",headers:{"content-type":"application/json"},
       body:JSON.stringify({role,phone:"+916"+randomInt(100000000,1000000000),salonId:salon})});
     assert.equal(r.status,200);

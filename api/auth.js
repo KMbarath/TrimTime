@@ -1,3 +1,4 @@
+import {adminAuth} from "./admin-mfa.js";
 import { passwords, validatePassword } from "./passwords.js";
 import { normalizeEmail, emailLogin, attachMobile } from "./email-login.js";
 import { checkWidgetClient, dispatchWidget, redeemWidget, verifyWidgetIdentity, widgetProofDeadline, WIDGET_ID } from "./widget.js";
@@ -92,7 +93,7 @@ function userView(user) {
 }
 
 export function createAuthService({
-  pool, readJson, mutateJson, writeJson, secret, devAuth, production,
+  adminKey, pool, readJson, mutateJson, writeJson, secret, devAuth, production,
   otpDeliveryUrl, otpDeliveryToken, environment, stagingTestPhone,
   provider, authKey, templateId, fetchImplementation, dailyLimit = 500, browserWidget = true, testCode,
 }) {
@@ -107,6 +108,7 @@ export function createAuthService({
   const strict = (widget && browserWidget) || isolated;
   const credentials=passwords(pool,secret,createPgSession);
   const passwordIntent=mode=>["register","setup","reset"].includes(mode)?mode:null;
+  const admin=adminAuth(pool,adminKey,credentials.budget,(db,user)=>createPgSession(db,user,uuid(),undefined,new Date()));
   function purpose(mode, actor) {
     if(!actor && passwordIntent(mode)){
       if(!pool)throw new AuthError("Password authentication needs PostgreSQL.",503);
@@ -158,14 +160,15 @@ export function createAuthService({
     };
   }
 
-  async function createPgSession(client, user, familyId = uuid(), previousExpiry) {
+  async function createPgSession(client, user, familyId = uuid(), previousExpiry, mfaAt) {
+    if(user.role==="super_admin" && !mfaAt)throw new AuthError("Administrator verification required.");
     const createdAt = new Date();
     const expiresAt = previousExpiry || deadline(user, null, createdAt);
     const sessionId = uuid();
     const refreshToken = crypto.randomBytes(48).toString("base64url");
     await client.query(
-      "INSERT INTO auth_sessions(id,family_id,user_id,refresh_token_hash,expires_at,created_at) VALUES($1,$2,$3,$4,$5,$6)",
-      [sessionId, familyId, user.id, refreshHash(refreshToken), expiresAt, createdAt],
+      "INSERT INTO auth_sessions(id,family_id,user_id,refresh_token_hash,expires_at,created_at,admin_mfa_at) VALUES($1,$2,$3,$4,$5,$6,$7)",
+      [sessionId, familyId, user.id, refreshHash(refreshToken), expiresAt, createdAt, user.role==="super_admin"?mfaAt:null],
     );
     const profile = await client.query("SELECT display_name FROM user_profiles WHERE user_id=$1", [user.id]);
     return { ...issueTokens(user.id, sessionId, familyId, refreshToken), expiresAt,
@@ -175,6 +178,7 @@ export function createAuthService({
   async function createJsonSession(data, user, familyId = uuid(), expiresAt = deadline(user)) {
     const sessionId = uuid();
     const refreshToken = crypto.randomBytes(48).toString("base64url");
+    if(user.role==="super_admin")throw new AuthError("Administrator verification required.");
     data.authSessions ||= [];
     data.authSessions.push({
       id: sessionId,
@@ -425,7 +429,9 @@ export function createAuthService({
               );
               if (ambiguous.rowCount) outcome = { error: new AuthError("Please contact support to verify your account.", 409) };
             }
-            if(passwordIntent(intent)){
+            if(result.rows.some(u=>u.role==="super_admin")){
+              outcome={error:new AuthError("Use administrator sign-in.",403)};
+            }else if(passwordIntent(intent)){
               if(!outcome&&result.rowCount<=1)outcome=await credentials.verified(client,intent,result.rows[0],{...registration,mobile:phone});
               else outcome={error:new AuthError("Invalid or expired verification.",400)};
             }else{
@@ -529,6 +535,7 @@ export function createAuthService({
           }
         }
         if (!user) outcome = { error: new AuthError("Number verified. Please sign up first.", 409) };
+        else if(user.role==="super_admin") outcome={error:new AuthError("Use administrator sign-in.",403)};
         else if (matches.length > 1) outcome = { error: new AuthError("Please contact support to verify your account.", 409) };
         else if (user.status && user.status !== "active") outcome = { error: new AuthError("Account is disabled", 403) };
         else outcome = { result: { ...await createJsonSession(data, user), created } };
@@ -541,6 +548,7 @@ export function createAuthService({
 
   async function devLogin({ phone: rawPhone, role = "customer", salonId, branchId } = {}) {
     if (production || !devAuth) throw new AuthError("Development authentication is disabled", 404);
+    if(role==="super_admin")throw new AuthError("Administrator verification required.",403);
     if (!roles.has(role)) throw new AuthError("Invalid development role", 400);
     const phone = normalizePhone(rawPhone, !production && devAuth);
     if (pool) {
@@ -623,7 +631,9 @@ export function createAuthService({
     if (pool) {
       const result = await pool.query(
         `SELECT u.* FROM auth_sessions s JOIN users u ON u.id=s.user_id
-         WHERE s.id=$1 AND s.user_id=$2 AND s.revoked_at IS NULL AND s.expires_at>now()`,
+         WHERE s.id=$1 AND s.user_id=$2 AND s.revoked_at IS NULL AND s.expires_at>now()
+           AND (u.role<>'super_admin' OR (s.admin_mfa_at>now()-interval '8 hours'
+             AND EXISTS(SELECT FROM admin_mfa m WHERE m.user_id=u.id AND m.enrolled_at IS NOT NULL)))`,
         [claims.sid, claims.sub],
       );
       if (!result.rowCount || result.rows[0].status !== "active") throw new AuthError("Session is revoked or expired");
@@ -633,7 +643,7 @@ export function createAuthService({
     const session = (data.authSessions || []).find((item) =>
       item.id === claims.sid && item.userId === claims.sub && !item.revokedAt && Date.parse(item.expiresAt) > Date.now());
     const user = (data.users || []).find((item) => item.id === claims.sub);
-    if (!session || !user || (user.status && user.status !== "active")) throw new AuthError("Session is revoked or expired");
+    if (!session || !user || (user.role==="super_admin"&&!(Date.parse(session.adminMfaAt)>Date.now()-sessionLifetime(user.role))) || (user.status && user.status !== "active")) throw new AuthError("Session is revoked or expired");
     return { ...userView(user), sessionId: claims.sid };
   }
 
@@ -670,11 +680,14 @@ export function createAuthService({
           const userResult = await client.query("SELECT * FROM users WHERE id=$1 AND status='active'", [session.user_id]);
           const user = userResult.rows[0];
           const expiresAt = user && deadline(user, session.expires_at, session.started_at);
-          if (!user || expiresAt.getTime() <= Date.now()) {
+          const verified=user?.role!=="super_admin" || (session.admin_mfa_at &&
+            +new Date(session.admin_mfa_at)>Date.now()-sessionLifetime("super_admin") &&
+            (await client.query("SELECT FROM admin_mfa WHERE user_id=$1 AND enrolled_at IS NOT NULL",[user.id])).rowCount);
+          if (!verified || !user || expiresAt.getTime() <= Date.now()) {
             await client.query("UPDATE auth_sessions SET revoked_at=now() WHERE family_id=$1 AND revoked_at IS NULL", [session.family_id]);
             outcome = { error: new AuthError("Session is disabled or expired") };
           } else {
-            const next = await createPgSession(client, user, session.family_id, expiresAt);
+            const next = await createPgSession(client, user, session.family_id, expiresAt, session.admin_mfa_at);
             await client.query("UPDATE auth_sessions SET revoked_at=now(),replaced_by=$2 WHERE id=$1", [session.id, next.sessionId]);
             outcome = { result: next };
           }
@@ -747,5 +760,5 @@ export function createAuthService({
     });
   }
 
-  return { password:credentials.handle, requestOtp, verifyOtp, devLogin, authenticate, refresh, logout };
+  return { admin,password:credentials.handle, requestOtp, verifyOtp, devLogin, authenticate, refresh, logout };
 }

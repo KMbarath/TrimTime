@@ -4,7 +4,7 @@ import argon2 from "argon2";
 import { AuthError } from "./errors.js";
 import { normalizeEmail } from "./email-login.js";
 
-const options = {type:argon2.argon2id, memoryCost:65536, timeCost:3, parallelism:1};
+export const passwordOptions = {type:argon2.argon2id, memoryCost:65536, timeCost:3, parallelism:1};
 const digest = token => crypto.createHash("sha256").update(token).digest("hex");
 const invalid = () => Object.assign(new AuthError("Invalid or expired verification. Please start again.",400),{authReason:"verification_invalid"});
 const conflict = (authReason="account_conflict") => Object.assign(
@@ -78,6 +78,7 @@ export function passwords(pool, secret, createSession) {
   }
 
   async function verified(db,mode,user,fields){
+    if(user?.role==="super_admin")return {error:invalid()};
     const existing=user && (await db.query("SELECT 1 FROM password_credentials WHERE user_id=$1",[user.id])).rowCount;
     if(mode==="register"){
       // Only reached after verified mobile ownership. Registration must never
@@ -91,7 +92,7 @@ export function passwords(pool, secret, createSession) {
         error.authReason="mobile_conflict";
         return {error};
       }
-      const hash=await argon2.hash(fields.password,options);
+      const hash=await argon2.hash(fields.password,passwordOptions);
       const email=normalizeEmail(fields.email);
       validatePassword(fields.password,fields.confirmPassword);
       await db.query("SAVEPOINT registration");
@@ -128,18 +129,18 @@ export function passwords(pool, secret, createSession) {
       if(typeof password!=="string"||password.length>512)throw new AuthError("Invalid credentials.",400);
       const result=await pool.query("SELECT user_id,digest FROM password_credentials WHERE "+(login?"email":"user_id")+"=$1",[login?email:actor.id]);
       current=result.rows[0];
-      dummy??=argon2.hash(crypto.randomBytes(32),options);
+      dummy??=argon2.hash(crypto.randomBytes(32),passwordOptions);
       const valid=await argon2.verify(current?.digest||await dummy,password);
       if(!valid||!current)throw new AuthError(login?"Invalid email or password.":"Check your current password or use mobile OTP to set up credentials.",login?401:400);
     }else{
       current=(await pool.query("SELECT user_id FROM password_grants WHERE digest=$1 AND purpose=$2 AND expires_at>now()",[grant,setup?"setup":"reset"])).rows[0];
       if(!current)throw invalid();
     }
-    const hash=login?null:await argon2.hash(body.password,options);
+    const hash=login?null:await argon2.hash(body.password,passwordOptions);
     return transaction(async db=>{
       const id=current.user_id;
       const {rows:[user]}=await db.query("SELECT * FROM users WHERE id=$1 AND status='active' FOR UPDATE",[id]);
-      if(!user)throw new AuthError("Invalid email or password.");
+      if(!user||user.role==="super_admin")throw new AuthError("Invalid email or password.");
       if(login||change){
         if(!(await db.query("SELECT 1 FROM password_credentials WHERE user_id=$1 AND digest=$2",[id,current.digest])).rowCount)throw invalid();
         if(login)return createSession(db,user);

@@ -564,6 +564,7 @@ function publicRecord(collection, item) {
 const smsEnabled = ["msg91", "msg91-widget"].includes(process.env.OTP_PROVIDER);
 const stagingEmailEnabled = process.env.NODE_ENV === "staging" && process.env.OTP_PROVIDER === "staging-email";
 const authService = createAuthService({
+  adminKey:process.env.ADMIN_MFA_KEY,
   pool: pgRepositories?.pool,
   readJson: readData,
   mutateJson: (operation) => mutate(async () => operation(await readData())),
@@ -654,6 +655,7 @@ function isPublicRequest(req) {
   if (req.method === "POST" && ["/api/public/branch-preview","/api/public/visit-token"].includes(routePath)) return true;
   if (req.method === "POST" && routePath === "/api/webhooks/razorpay") return true;
   return req.method === "POST" && [
+    "/api/auth/admin-login","/api/auth/admin-verify","/api/auth/admin-recover",
     "/api/auth/login", "/api/auth/reset-password", "/api/auth/setup-password", "/api/auth/request-otp", "/api/auth/verify-otp", "/api/auth/refresh", "/api/auth/dev-login",
   ].includes(routePath);
 }
@@ -1248,6 +1250,14 @@ app.post("/api/auth/verify-mobile", get(async (req, res) => {
   res.json(await authService.verifyOtp(req.body?.phone, req.body?.code, req.body || {}, req.auth));
 }));
 
+for(const action of ["admin-login","admin-verify","admin-recover"]){
+  app.post("/api/auth/"+action,get(async(req,res)=>{
+    const result=await authService.admin(action,req.body||{},req.otpClientIp||req.ip);
+    if(!result.token)return res.json(result);
+    res.setHeader("Set-Cookie",refreshCookie(result.refreshToken,result.expiresAt));
+    res.json({token:result.token,user:result.user,codes:result.codes});
+  }));
+}
 for(const action of ["login","setup-password","reset-password","change-password"]){
   app.post("/api/auth/"+action,get(async(req,res)=>{
     const result=await authService.password(action,req.body||{},req.otpClientIp||req.ip,req.auth);
