@@ -451,7 +451,8 @@ const get = (handler) => async (req, res) => {
   catch (error) {
     const status = error.status || 500;
     if (status >= 500) logServerError(req, res, error);
-    res.status(status).json({ error: status === 503 && req.path === "/api/auth/request-otp"
+    const nextStep=status===409 && req.path==="/api/auth/verify-otp" && ["setup","login"].includes(error.nextStep) ? error.nextStep : undefined;
+    res.status(status).json({ nextStep, error: status === 503 && req.path === "/api/auth/request-otp"
       ? "Delivery could not be confirmed. Please wait 30 seconds and try again."
       : status === 503 && req.path === "/api/auth/verify-otp" ? "Verification is unavailable. Please try again later."
       : status >= 500 && status!==507 ? "Internal server error" : error.message });

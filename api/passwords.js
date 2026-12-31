@@ -62,10 +62,19 @@ export function passwords(pool, secret, createSession) {
   }
 
   async function verified(db,mode,user,fields){
-    const existing=mode!=="register" && user && (await db.query("SELECT 1 FROM password_credentials WHERE user_id=$1",[user.id])).rowCount;
+    const existing=user && (await db.query("SELECT 1 FROM password_credentials WHERE user_id=$1",[user.id])).rowCount;
     if(mode==="register"){
+      // Only reached after verified mobile ownership. Registration must never
+      // issue a setup/reset grant or attach credentials to an existing user.
+      if(user){
+        if(user.status!=="active")return {error:conflict()};
+        const error=new AuthError(existing
+          ?"This mobile number already has an account. Sign in or use Forgot password."
+          :"This mobile number already has an account. Request a new code to set up email sign-in.",409);
+        error.nextStep=existing?"login":"setup";
+        return {error};
+      }
       const hash=await argon2.hash(fields.password,options);
-      if(user) return {error:conflict()};
       const email=normalizeEmail(fields.email);
       validatePassword(fields.password,fields.confirmPassword);
       await db.query("SAVEPOINT registration");

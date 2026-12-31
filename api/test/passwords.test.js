@@ -40,9 +40,9 @@ test("password credentials, OTP grants, session revocation and role preservation
   const hash=(await pool.query("SELECT digest FROM password_credentials WHERE user_id=$1",[id])).rows[0].digest;
   assert.match(hash,/^\$argon2id\$/);
   assert.ok(!JSON.stringify(initial).includes(hash));
-  await assert.rejects(register(phone,"second-"+email),rejected(409));
+  await assert.rejects(register(phone,"second-"+email),{status:409,nextStep:"login"});
   const other=number();
-  await assert.rejects(register(other,email),rejected(409));
+  await assert.rejects(register(other,email),e=>e.status===409&&!e.nextStep);
   assert.equal((await pool.query("SELECT 1 FROM users WHERE phone=$1",[other])).rowCount,0);
   const count=async()=> (await pool.query("SELECT count(*) FROM otp_verifications WHERE phone=$1",[phone])).rows[0].count;
   const before=await count();
@@ -79,10 +79,23 @@ test("password credentials, OTP grants, session revocation and role preservation
   await assert.rejects(auth.authenticate(second.token),rejected(401));
   const salon=crypto.randomUUID();
   await pool.query("INSERT INTO salons(id,name) VALUES($1,'Password QA')",[salon]);
-  for(const role of ["owner","barber","super_admin"]){
+  for(const role of ["customer","owner","barber","super_admin"]){
     const mobile=number(),userId=crypto.randomUUID();
     await pool.query("INSERT INTO users(id,phone,role) VALUES($1,$2,$3)",[userId,mobile,role]);
-    if(role!=="super_admin")await pool.query("INSERT INTO salon_members(salon_id,user_id,role) VALUES($1,$2,$3)",[salon,userId,role]);
+    const staff=["owner","barber"].includes(role);
+    if(staff)await pool.query("INSERT INTO salon_members(salon_id,user_id,role) VALUES($1,$2,$3)",[salon,userId,role]);
+    if(role==="customer"){
+      await pool.query("INSERT INTO customer_profiles(user_id,phone) VALUES($1,$2)",[userId,mobile]);
+      const registration={...await start("register",mobile),email:role+email,displayName:"Existing",termsAccepted:true,...fields(pass)};
+      assert.equal(registration.nextStep,undefined);
+      await assert.rejects(auth.verifyOtp(mobile,"000000",registration),e=>e.status===401&&!e.nextStep);
+      await assert.rejects(auth.verifyOtp(mobile,code,registration),{status:409,nextStep:"setup"});
+      await assert.rejects(auth.verifyOtp(mobile,code,registration),rejected(401));
+      assert.equal((await pool.query("SELECT 1 FROM otp_verifications WHERE id=$1 AND consumed_at IS NOT NULL",[registration.challengeId])).rowCount,1);
+      for(const table of ["password_grants","password_credentials","auth_sessions"])
+        assert.equal((await pool.query("SELECT 1 FROM "+table+" WHERE user_id=$1",[userId])).rowCount,0);
+      assert.equal((await pool.query("SELECT id FROM users WHERE phone=$1",[mobile])).rows[0].id,userId);
+    }
     const setup=await auth.verifyOtp(mobile,code,await start("setup",mobile));
     const body={...setup,email:role+email,...fields(pass)};
     await auth.password("setup-password",body,ip);
@@ -90,7 +103,7 @@ test("password credentials, OTP grants, session revocation and role preservation
     const account=(await login(pass,body.email)).user;
     assert.equal(account.id,userId);
     assert.equal(account.role,role);
-    if(role!=="super_admin")assert.equal((await pool.query("SELECT role FROM salon_members WHERE user_id=$1 AND salon_id=$2",[userId,salon])).rows[0].role,role);
+    if(staff)assert.equal((await pool.query("SELECT role FROM salon_members WHERE user_id=$1 AND salon_id=$2",[userId,salon])).rows[0].role,role);
   }
   for(let i=0;i<10;i++)await assert.rejects(login("wrong","rate-"+email),rejected(401));
   await assert.rejects(login("wrong","rate-"+email),rejected(429));

@@ -200,6 +200,18 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
       startSession(result);
       onSignedIn(result.user);
     } catch (requestError) {
+      if(registration && requestError.status===409){
+        // The verified registration challenge is spent. Discard its SDK session
+        // and password fields before offering a different, purpose-bound flow.
+        const next=["setup","login"].includes(requestError.nextStep)?requestError.nextStep:"register";
+        chooseMode(next);
+        setResendSeconds(resendSeconds);
+        if(next==="login")setEmail("");
+        if(next!=="register"){
+          setMessage(requestError.message);
+          return;
+        }
+      }
       setError(requestError.message);
     } finally {
       submitting.current = false;
@@ -313,7 +325,7 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
           {registration&&<div className="credential-terms"><input type="checkbox" required aria-label="Accept terms and privacy policy" checked={customerTermsAgreed} disabled={!customerTermsAgreed} onChange={e=>setCustomerTermsAgreed(e.target.checked)}/>
             <button type="button" onClick={()=>setCustomerTermsOpen(true)}>Read the Terms &amp; Conditions and Privacy Policy</button></div>}
           <button className="credential-action" disabled={busy||resendSeconds>0&&stage==="details"&&!login}>
-            {busy?"Please wait…":registration?"Create account":login?"Sign in":stage==="password"?(mode==="reset"?"Reset password":"Save and sign in"):"Send OTP"}
+            {busy?"Please wait…":resendSeconds>0&&stage==="details"&&!login?`Try again in ${resendSeconds}s`:registration?"Create account":login?"Sign in":stage==="password"?(mode==="reset"?"Reset password":"Save and sign in"):"Send OTP"}
           </button>
         </form>}
         {error&&<p role="alert">{error}</p>}
