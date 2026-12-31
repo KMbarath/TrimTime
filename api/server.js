@@ -456,7 +456,7 @@ const get = (handler) => async (req, res) => {
       res.setHeader("X-Request-ID",requestId);
       console.warn("Authentication declined",{route:req.route.path,requestId,status,reason:error.authReason});
     }
-    const nextStep=status===409 && req.path==="/api/auth/verify-otp" && ["setup","login"].includes(error.nextStep) ? error.nextStep : undefined;
+    const nextStep=status===409 && req.path==="/api/auth/verify-otp" && ["mobile","login"].includes(error.nextStep) ? error.nextStep : undefined;
     const restart=error.authReason==="verification_invalid" && ["/api/auth/setup-password","/api/auth/reset-password"].includes(req.path);
     res.status(status).json({ nextStep:restart?"restart":nextStep, error: status === 503 && req.path === "/api/auth/request-otp"
       ? "Delivery could not be confirmed. Please wait 30 seconds and try again."
@@ -1243,6 +1243,12 @@ app.post(["/api/appointments", "/api/engine/appointments", "/api/visits", "/api/
     next();
   });
 
+app.post("/api/auth/request-email",get(async(req,res)=>{
+  res.json(await authService.requestOtp(req.body?.identifier,req.otpClientIp||req.ip,req.body?.requestId,{...req.auth,linkEmail:true},req.body));
+}));
+app.post("/api/auth/verify-email",get(async(req,res)=>{
+  res.json(await authService.verifyOtp(req.body?.identifier,req.body?.code,req.body||{},{...req.auth,linkEmail:true}));
+}));
 app.post("/api/auth/request-mobile", get(async (req, res) => {
   res.json(await authService.requestOtp(req.body?.phone, req.otpClientIp || req.ip, req.body?.requestId, req.auth, req.body));
 }));

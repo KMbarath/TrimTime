@@ -115,7 +115,7 @@ export function createAuthService({
       return mode;
     }
     if (!strict) return "";
-    if (actor) return "link";
+    if (actor) return actor.linkEmail ? "link-email" : "link";
     if (!["signin", "signup"].includes(mode)) throw new AuthError("Choose Sign In or Create Account.", 400);
     return mode;
   }
@@ -136,6 +136,12 @@ export function createAuthService({
   }
 
   function challengeIdentity(raw, actor) {
+    if(actor?.linkEmail){
+      if(!strict || !actor.sessionId || !actor.phone || !["customer","owner","barber","staff"].includes(actor.role))
+        throw new AuthError("Sign in with your verified mobile account first.",403);
+      const email=normalizeEmail(raw);
+      return {email,phone:"e:"+hmac(secret,email).toString("base64url").slice(0,30)};
+    }
     if (actor && ((!widget && !isolated) || actor.role !== "customer" || actor.phone || !actor.sessionId)) {
       throw new AuthError("Mobile verification is unavailable for this account.", 403);
     }
@@ -413,7 +419,9 @@ export function createAuthService({
           const aliases = phone.startsWith("+91")
             ? [phone, phone.slice(1), phone.slice(3), "0" + phone.slice(3), "00" + phone.slice(1)]
             : [phone];
-          if (email) {
+          if(actor?.linkEmail){
+            outcome=await credentials.enroll(client,actor,email,registration);
+          } else if (email) {
             outcome = await emailLogin(client, email, name, createPgSession, intent);
           } else if (actor) {
             outcome = await attachMobile(client, actor, phone, aliases);
@@ -450,7 +458,8 @@ export function createAuthService({
                   await client.query(
                     "INSERT INTO user_profiles(user_id,display_name,metadata) VALUES($1,$2,$3)",
                     [result.rows[0].id, name, JSON.stringify({
-                      termsAcceptedAt: registration.termsAcceptedAt || null,
+                      termsAcceptedAt: new Date().toISOString(),
+                      privacyAccepted: registration.termsAccepted===true,
                       termsVersion: "customer-2026-12-25",
                     })],
                   );
@@ -467,7 +476,7 @@ export function createAuthService({
             }
             const user = result.rows[0];
             if (!user) outcome ||= { error: new AuthError("Number verified. Please sign up first.", 409) };
-            else if (intent === "signup" && !created) outcome = { error: new AuthError("An account already exists. Please sign in to continue.", 409) };
+            else if (intent === "signup" && !created) outcome = { error: Object.assign(new AuthError("This number is registered. Sign in with mobile OTP.",409),{nextStep:"mobile"}) };
             else if (result.rowCount > 1) outcome = { error: new AuthError("Please contact support to verify your account.", 409) };
             else if (user.status !== "active") outcome = { error: new AuthError("Account is disabled", 403) };
             else outcome = { result: { ...await createPgSession(client, user), created } };

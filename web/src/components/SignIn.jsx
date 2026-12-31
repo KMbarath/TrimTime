@@ -5,12 +5,12 @@ import { request, startSession } from "../api.js";
 
 import BottomSheet from "./BottomSheet.jsx";
 
-export default function SignIn({ onSignedIn, onMobileVerified }) {
-  const [mode, setMode] = useState(onMobileVerified?"signin":"register");
+export default function SignIn({ onSignedIn, onMobileVerified, onEnrolled }) {
+  const [mode, setMode] = useState(onEnrolled?"enroll":onMobileVerified?"signin":"register");
   const [password,setPassword]=useState(""),[confirm,setConfirm]=useState(""),[grant,setGrant]=useState("");
   const registration=mode==="register", login=mode==="login";
   const [stage, setStage] = useState("details");
-  const newPassword=registration||stage==="password";
+  const newPassword=Boolean(onEnrolled)||stage==="password";
   const [testOtp, setTestOtp] = useState(false);
   useEffect(() => {
     if (import.meta.env.DEV && ["localhost", "127.0.0.1"].includes(location.hostname)) {
@@ -18,7 +18,7 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
     }
   }, []);
   const linking = Boolean(onMobileVerified);
-  const [byEmail, setByEmail] = useState(false);
+  const [byEmail, setByEmail] = useState(Boolean(onEnrolled));
   const [loginEmail, setLoginEmail] = useState("");
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
@@ -109,8 +109,7 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
   async function requestCode(event) {
     event?.preventDefault();
     if (submitting.current || resendSeconds || !validPhone) return;
-    if(registration&&(!name.trim()||!email.trim())){setError("Enter your name and email.");return}
-    if(registration&&password!==confirm){setError("Passwords do not match.");return}
+    if(onEnrolled&&password!==confirm){setError("Passwords do not match.");return}
     if (registration && !customerTermsAgreed) {
       setError("Please read and accept the Customer Terms & Conditions to create your account.");
       return;
@@ -129,9 +128,9 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
       const tokenAuth = import.meta.env.VITE_MSG91_WIDGET_TOKEN;
       const browserSdk = !testOtp && Boolean(tokenAuth);
       const security = browserSdk ? { browserSdk } : {};
-      const result = await request(linking ? "/api/auth/request-mobile" : "/api/auth/request-otp", {
+      const result = await request(onEnrolled?"/api/auth/request-email":linking ? "/api/auth/request-mobile" : "/api/auth/request-otp", {
         method: "POST",
-        body: JSON.stringify({ ...security, mode:byEmail||mode==="mobile"?"signin":mode, requestId: lastRequest.current.requestId,
+        body: JSON.stringify({ ...security, mode:registration?"signup":byEmail||mode==="mobile"?"signin":mode, requestId: lastRequest.current.requestId,
           ...(byEmail ? { identifier } : { phone: number }) })
       });
       if (browserSdk) {
@@ -178,13 +177,13 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
       const proof = sdkSession.current
         ? { ...widget.current, widgetToken: await sdkSession.current.verify(code.trim()) }
         : { ...widget.current, code: code.trim() };
-      const result = await request(linking ? "/api/auth/verify-mobile" : "/api/auth/verify-otp", {
+      const result = await request(onEnrolled?"/api/auth/verify-email":linking ? "/api/auth/verify-mobile" : "/api/auth/verify-otp", {
         method: "POST",
         body: JSON.stringify({
           ...(byEmail ? { identifier } : { phone: identifier }),
           ...proof,
-          mode:byEmail||mode==="mobile"?"signin":mode,
-          ...(registration?{email,password,confirmPassword:confirm}:{}),
+          mode:registration?"signup":byEmail||mode==="mobile"?"signin":mode,
+          ...(onEnrolled?{password,confirmPassword:confirm}:{}),
           displayName: name.trim(),
           termsAccepted: registration ? customerTermsAgreed : undefined,
           termsAcceptedAt: registration ? new Date().toISOString() : undefined,
@@ -194,6 +193,7 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
         onMobileVerified(result.phone);
         return;
       }
+      if(onEnrolled){onEnrolled();return;}
       if(result.grant){
         setGrant(result.grant);setStage("password");setMessage("");setCode("");setDevelopmentCode("");return;
       }
@@ -203,7 +203,7 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
       if(registration && requestError.status===409){
         // The verified registration challenge is spent. Discard its SDK session
         // and password fields before offering a different, purpose-bound flow.
-        const next=["setup","login"].includes(requestError.nextStep)?requestError.nextStep:"register";
+        const next=["mobile","login"].includes(requestError.nextStep)?requestError.nextStep:"register";
         chooseMode(next);
         setResendSeconds(resendSeconds);
         if(next==="login")setEmail("");
@@ -225,9 +225,9 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
     if(newPassword&&password!==confirm){setError("Passwords do not match.");return}
     submitting.current=true;setBusy(true);setError("");setMessage("");
     try{
-      const action=login?"login":mode==="reset"?"reset-password":"setup-password";
+      const action=login?"login":"reset-password";
       const result=await request("/api/auth/"+action,{method:"POST",body:JSON.stringify({
-        password,...(login?{email}:{grant,confirmPassword:confirm,...(mode==="setup"?{email}:{})})
+        password,...(login?{email}:{grant,confirmPassword:confirm})
       })});
       if(mode==="reset"){
         chooseMode("login");setMessage("Password reset successfully.");return;
@@ -239,24 +239,18 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
         setResendSeconds(resendSeconds);
         setError("Verification expired or already used. Request a new code.");
       }else{
-        if(stage==="password"&&mode==="setup"&&e.status===409){
-          setLoginEmail(email);
-          setEmail("");
-          setPassword("");
-          setConfirm("");
-        }
         setError(e.message);
       }
     }finally{submitting.current=false;setBusy(false)}
   }
   const title=stage==="verify"?(mode==="reset"?"Verify recovery OTP":byEmail?"Verify email":"Verify mobile number"):
-    stage==="password"?(mode==="reset"?"Reset password":"Set up email sign-in"):
-    linking?"Verify mobile number":({login:"Sign in",register:"Create account",reset:"Forgot password?",setup:"Mobile sign-in",mobile:"Sign in with mobile OTP",email:"Verified email sign-in"})[mode];
+    stage==="password"?"Reset password":onEnrolled?"Add Email and Password":
+    linking?"Verify mobile number":({login:"Sign in",register:"Create account",reset:"Forgot password?",mobile:"Sign in with mobile OTP",email:"Verified email sign-in"})[mode];
   const mobile=stage==="details"&&!login&&!byEmail;
-  const needsEmail=login||registration||stage==="password"&&mode==="setup";
-  return (<main className="credential-page">
+
+  return (<main className={onEnrolled?"credential-enrollment":"credential-page"}>
     <section className="credential-card" aria-labelledby="auth-title">
-      <div className="credential-brand"><img src="/favicon.svg" alt=""/>BYS <small>Book Your Saloon</small></div>
+      {!onEnrolled&&<div className="credential-brand"><img src="/favicon.svg" alt=""/>BYS <small>Book Your Saloon</small></div>}
       <h1 id="auth-title">{title}</h1>
       {testOtp&&!login&&stage!=="password"&&<small>Local test mode · No SMS sent</small>}
       {message&&<p role="status">{message}</p>}
@@ -325,7 +319,7 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
           </form>
         </>:<form className="credentials" onSubmit={login||stage==="password"?save:requestCode}>
           {registration&&<label>Full name<input autoComplete="name" value={name} maxLength={80} required pattern=".*[^ ].*" onChange={e=>setName(e.target.value)}/></label>}
-          {(needsEmail||byEmail)&&<label>Email address<input type="email" maxLength={254} autoComplete={login?"username":"email"} required
+          {(login||byEmail)&&<label>Email address<input type="email" maxLength={254} autoComplete={login?"username":"email"} required
             pattern="[^@ ]+@[^@ ]+[.][^@ ]+" value={byEmail?loginEmail:email} onChange={e=>(byEmail?setLoginEmail:setEmail)(e.target.value)}/></label>}
           {mobile&&<>
             {mode==="reset"&&<small>Enter the mobile number registered to your account.</small>}
@@ -333,28 +327,20 @@ export default function SignIn({ onSignedIn, onMobileVerified }) {
               placeholder="10-digit mobile number" value={phone} onChange={e=>setPhone(e.target.value.replace(/\D/g,"").replace(/^91(?=\d{10}$)/,"").slice(0,10))}/></span></label>
             {phone.length===10&&!validPhone&&<small role="alert">Enter a valid Indian mobile number.</small>}
           </>}
-          {newPassword&&<NewPassword {...{password,setPassword,confirm,setConfirm}} label={registration?"Password":"New password"}/>}
+          {newPassword&&<NewPassword {...{password,setPassword,confirm,setConfirm}} label="New password"/>}
           {login&&<><PasswordField current label="Password" value={password} onChange={setPassword}/>
             <button type="button" className="forgot" onClick={()=>chooseMode("reset")}>Forgot password?</button></>}
           {registration&&<div className="credential-terms"><input type="checkbox" required aria-label="Accept terms and privacy policy" checked={customerTermsAgreed} disabled={!customerTermsAgreed} onChange={e=>setCustomerTermsAgreed(e.target.checked)}/>
             <button type="button" onClick={()=>setCustomerTermsOpen(true)}>Read the Terms &amp; Conditions and Privacy Policy</button></div>}
           <button className="credential-action" disabled={busy||resendSeconds>0&&stage==="details"&&!login}>
-            {busy?"Please wait…":resendSeconds>0&&stage==="details"&&!login?`Try again in ${resendSeconds}s`:registration?"Create account":login?"Sign in":stage==="password"?(mode==="reset"?"Reset password":"Save and sign in"):"Send OTP"}
+            {busy?"Please wait…":resendSeconds>0&&stage==="details"&&!login?`Try again in ${resendSeconds}s`:registration?"Create account":login?"Sign in":stage==="password"?"Reset password":"Send OTP"}
           </button>
         </form>}
         {error&&<p role="alert">{error}</p>}
         {import.meta.env.DEV&&developmentCode&&<small>Development code: {developmentCode}</small>}
-        {!linking&&<footer>
-          {mode==="setup"&&stage==="password"&&<button disabled={busy} onClick={()=>{
-            chooseMode("mobile");
-            setResendSeconds(resendSeconds);
-            setMessage("Request a fresh sign-in code to access your existing account without changing its email.");
-          }}>Sign in with mobile instead</button>}
-          {mode==="setup"&&stage==="password"&&error&&<button disabled={busy} onClick={()=>{
-            chooseMode("email");
-            setMessage("Verify the email to open its original account. This won’t link the two accounts.");
-          }}>Use verified email OTP</button>}
-          {login&&<><button disabled={busy} onClick={()=>chooseMode("setup")}>Previously signed in with mobile OTP?</button>
+        {!linking&&!onEnrolled&&<footer>
+          {(login||registration)&&<button disabled={busy} onClick={()=>chooseMode("mobile")}>Sign in with mobile OTP</button>}
+          {login&&<>
             <button disabled={busy} onClick={()=>chooseMode("email")}>Use verified email OTP</button></>}
           <div>{registration?"Already have an account? ":login?"Don't have an account? ":""}
           <button disabled={busy} onClick={()=>chooseMode(login?"register":"login")}>{login?"Create account":registration?"Sign in":"Back to sign in"}</button></div>

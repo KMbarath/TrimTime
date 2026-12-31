@@ -1,5 +1,5 @@
 // Only authentication POSTs pass through Pages. Keep business API traffic on Render.
-const actions = new Set(["admin-login","admin-verify","admin-recover","login", "setup-password", "reset-password", "change-password", "request-otp", "verify-otp", "request-mobile", "verify-mobile", "refresh", "logout"]);
+const actions = new Set(["admin-login","admin-verify","admin-recover","login", "setup-password", "reset-password", "change-password", "request-otp", "verify-otp", "request-mobile", "verify-mobile", "request-email", "verify-email", "refresh", "logout"]);
 
 export async function onRequest({ request, params, env }) {
   const { action } = params;
@@ -47,7 +47,7 @@ export async function onRequest({ request, params, env }) {
       if (!cookie && action === "refresh") return reply(401, "Refresh session is invalid");
       if (cookie) headers.set("cookie", cookie);
     }
-    if (["change-password", "logout", "request-mobile", "verify-mobile"].includes(action) && request.headers.has("authorization")) {
+    if (["change-password", "logout", "request-mobile", "verify-mobile", "request-email", "verify-email"].includes(action) && request.headers.has("authorization")) {
       headers.set("authorization", request.headers.get("authorization"));
     }
     // Older Workers reject redirect: error and RequestInit.cache before sending.

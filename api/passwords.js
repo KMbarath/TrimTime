@@ -87,8 +87,8 @@ export function passwords(pool, secret, createSession) {
         if(user.status!=="active")return {error:conflict()};
         const error=new AuthError(existing
           ?"This mobile number already has an account. Sign in or use Forgot password."
-          :"This mobile number already has an account. Request a new code to set up email sign-in.",409);
-        error.nextStep=existing?"login":"setup";
+          :"This mobile number already has an account. Sign in with mobile OTP.",409);
+        error.nextStep=existing?"login":"mobile";
         error.authReason="mobile_conflict";
         return {error};
       }
@@ -109,7 +109,7 @@ export function passwords(pool, secret, createSession) {
       }
     }
     if(!user||user.status!=="active")return {error:invalid()};
-    if(mode==="setup"&&existing)return {result:await createSession(db,user)};
+    if(mode==="setup")return {result:await createSession(db,user)};
     if(mode==="reset"&&!existing)return {error:invalid()};
     const grant=crypto.randomBytes(32).toString("hex");
     await db.query(`INSERT INTO password_grants VALUES($1,$2,$3,now()+interval '5 minutes')
@@ -117,9 +117,34 @@ export function passwords(pool, secret, createSession) {
     return {result:{grant,purpose:mode}};
   }
 
+  async function enroll(db,actor,email,fields){
+    const {rows:[user]}=await db.query(`SELECT u.* FROM users u JOIN auth_sessions s ON s.user_id=u.id
+      WHERE u.id=$1 AND s.id=$2 AND u.status='active' AND u.role=$3 AND u.phone IS NOT NULL
+      AND s.revoked_at IS NULL AND s.expires_at>now()
+      AND (SELECT min(created_at) FROM auth_sessions WHERE family_id=s.family_id)>now()-interval '15 minutes'
+      FOR UPDATE OF u,s`,[actor.id,actor.sessionId,actor.role]);
+    if(!user||user.role==="super_admin")return {error:new AuthError("Sign in again before adding credentials.",403)};
+    await db.query("SAVEPOINT enrollment");
+    try{
+      validatePassword(fields.password,fields.confirmPassword);
+      await attach(db,user,email,await argon2.hash(fields.password,passwordOptions));
+      if(user.role==="customer")await db.query(`INSERT INTO verified_email_logins(user_id,email)
+        VALUES($1,$2) ON CONFLICT(user_id) DO NOTHING`,[user.id,email]);
+      await db.query("DELETE FROM password_grants WHERE user_id=$1",[user.id]);
+      await db.query("UPDATE auth_sessions SET revoked_at=now() WHERE user_id=$1 AND id<>$2 AND revoked_at IS NULL",[user.id,actor.sessionId]);
+      return {result:{ok:true}};
+    }catch(e){
+      await db.query("ROLLBACK TO enrollment");
+      if(e.status===409||e.code==="23505")return {error:Object.assign(new AuthError("That email cannot be linked. Try another address or keep signing in with mobile OTP.",409),{authReason:e.authReason||"account_conflict"})};
+      if(e instanceof AuthError)return {error:e};
+      throw e;
+    }
+  }
+
   async function handle(action,body,ip,actor){
-    const login=action==="login", change=action==="change-password", setup=action==="setup-password";
-    const email=login||setup?normalizeEmail(body.email):null;
+    if(action==="setup-password")throw invalid();
+    const login=action==="login", change=action==="change-password";
+    const email=login?normalizeEmail(body.email):null;
     const grant=typeof body.grant==="string"?digest(body.grant):"";
     await budget(ip,action,login?email:change?actor.id:grant);
     if(!login)validatePassword(body.password,body.confirmPassword);
@@ -133,7 +158,7 @@ export function passwords(pool, secret, createSession) {
       const valid=await argon2.verify(current?.digest||await dummy,password);
       if(!valid||!current)throw new AuthError(login?"Invalid email or password.":"Check your current password or use mobile OTP to set up credentials.",login?401:400);
     }else{
-      current=(await pool.query("SELECT user_id FROM password_grants WHERE digest=$1 AND purpose=$2 AND expires_at>now()",[grant,setup?"setup":"reset"])).rows[0];
+      current=(await pool.query("SELECT user_id FROM password_grants WHERE digest=$1 AND purpose=$2 AND expires_at>now()",[grant,"reset"])).rows[0];
       if(!current)throw invalid();
     }
     const hash=login?null:await argon2.hash(body.password,passwordOptions);
@@ -145,13 +170,12 @@ export function passwords(pool, secret, createSession) {
         if(!(await db.query("SELECT 1 FROM password_credentials WHERE user_id=$1 AND digest=$2",[id,current.digest])).rowCount)throw invalid();
         if(login)return createSession(db,user);
         if(!(await db.query("SELECT 1 FROM auth_sessions WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL AND expires_at>now()",[actor.sessionId,id])).rowCount)throw invalid();
-      }else if(!(await db.query("DELETE FROM password_grants WHERE digest=$1 AND user_id=$2 AND purpose=$3 AND expires_at>clock_timestamp()",[grant,id,setup?"setup":"reset"])).rowCount)throw invalid();
-      if(setup)await attach(db,user,email,hash);
-      else if(!(await db.query("UPDATE password_credentials SET digest=$1 WHERE user_id=$2",[hash,id])).rowCount)throw invalid();
+      }else if(!(await db.query("DELETE FROM password_grants WHERE digest=$1 AND user_id=$2 AND purpose=$3 AND expires_at>clock_timestamp()",[grant,id,"reset"])).rowCount)throw invalid();
+      if(!(await db.query("UPDATE password_credentials SET digest=$1 WHERE user_id=$2",[hash,id])).rowCount)throw invalid();
       await db.query("DELETE FROM password_grants WHERE user_id=$1",[id]);
       await db.query("UPDATE auth_sessions SET revoked_at=now() WHERE user_id=$1 AND revoked_at IS NULL AND id IS DISTINCT FROM $2::uuid",[id,change?actor.sessionId:null]);
-      return setup?createSession(db,user):{ok:true};
+      return {ok:true};
     });
   }
-  return {verified,handle,budget};
+  return {verified,handle,budget,enroll};
 }

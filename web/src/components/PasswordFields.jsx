@@ -1,3 +1,4 @@
+import SignIn from "./SignIn.jsx";
 import React,{useState} from "react";
 import {request} from "../api.js";
 import BottomSheet from "./BottomSheet.jsx";
@@ -19,6 +20,7 @@ export function NewPassword({password,setPassword,confirm,setConfirm,label="New 
   </>
 }
 export function AccountSecurity(){
+  const [enroll,setEnroll]=useState(false);
   const [open,show]=useState(false),[current,setCurrent]=useState(""),[password,setPassword]=useState(""),[confirm,setConfirm]=useState("");
   const [busy,setBusy]=useState(false),[error,setError]=useState(""),[done,setDone]=useState(false);
   function clear(){setCurrent("");setPassword("");setConfirm("");setError("")}
@@ -31,17 +33,19 @@ export function AccountSecurity(){
       clear();setDone(true);
     }catch(e){setError(e.message)}finally{setBusy(false)}
   }
-  return <><button type="button" className="profile-setting-row profile-security-setting-row" onClick={()=>{setDone(false);show(true)}}>
+  return <><button type="button" className="profile-setting-row profile-security-setting-row" onClick={()=>{setEnroll(false);setDone(false);show(true)}}>
       <span className="profile-setting-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="4" y="10" width="16" height="11" rx="2" /><path d="M8 10V7a4 4 0 1 1 8 0v3M12 14v3" /></svg></span>
-      <span><strong>Account settings</strong><small>Change password</small></span>
+      <span><strong>Account settings</strong><small>Password and sign-in options</small></span>
       <span className="profile-setting-chevron" aria-hidden="true">›</span>
     </button>
-    {open&&<BottomSheet title="Change password" onClose={()=>{if(!busy){clear();show(false)}}}>
-      {done?<p role="status">Password changed. Other sessions have been signed out.</p>:
+    {open&&<BottomSheet title="Account settings" onClose={()=>{if(!busy){clear();show(false)}}}>
+      {done?<p role="status">{enroll?"Email verified and password added. You can still sign in with mobile OTP.":"Password changed."} Other sessions have been signed out.</p>:
+      enroll?<SignIn onEnrolled={()=>setDone(true)}/>:
       <form className="credentials" onSubmit={submit}>
+        <button type="button" className="credential-action" onClick={()=>{clear();setEnroll(true)}}>Add Email and Password</button>
+        <small>Optional for mobile accounts. Verify your email within 15 minutes of signing in.</small>
         <PasswordField current label="Current password" value={current} onChange={setCurrent}/>
         <NewPassword {...{password,setPassword,confirm,setConfirm}}/>
-        <small>OTP-only account? Sign out and choose “Previously signed in with mobile OTP?” to set up a password.</small>
         {error&&<p role="alert">{error}</p>}
         <button className="credential-action" disabled={busy}>{busy?"Saving…":"Change password"}</button>
       </form>}
