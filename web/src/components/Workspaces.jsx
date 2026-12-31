@@ -1,4 +1,4 @@
-import { Checkout, BookingResult, PaymentSettings, Subscription, Collections, PaymentReceipt, outstanding } from "./Billing";
+import { OwnerMenu, Checkout, BookingResult, PaymentSettings, Subscription, Collections, PaymentReceipt, outstanding } from "./Billing";
 import AppointmentSummary, { PaymentChoice, checkoutPrice } from "./AppointmentSummary";
 import {AccountSecurity} from "./PasswordFields.jsx";
 import {Preview,Ticket,MyToken,arrivalLabel,clock as queueClock} from "./LiveQueue.jsx";
@@ -3341,7 +3341,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
 
   useEffect(() => { editSettings(""); }, [page,salonId]);
   const [ownerReportTab, setOwnerReportTab] = useState("overview");
-  const [financeRange,setFinanceRange] = useState("Today");
+  const [financeRange,setFinanceRange] = useState("Month");
   const [ownerPaymentSettings, setOwnerPaymentSettings] = useState(null);
   const [ownerPaymentRecords, setOwnerPaymentRecords] = useState([]);
   const [ownerSubscriptionData, setOwnerSubscriptionData] = useState({ subscription: null, transactions: [] });
@@ -3464,47 +3464,46 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     if (!salonId && salons.length) setSalonId(salons[0].id);
   }, [salonId, salons]);
 
-  useEffect(() => {
-    if (page !== "owner-reports" || !salonId) {
-      setOwnerBillingLoading(false);
-      return undefined;
+  const [billingRetry,retryBilling]=useState(0);
+  const [billingFailure,billingFailed]=useState("");
+  const [loadedBilling,setLoadedBilling]=useState("");
+  const billingKey=page+":"+salonId;
+  async function refreshOwnerBilling(signal) {
+    const path="/api/salons/"+encodeURIComponent(salonId);
+    const subscription=page==="owner-subscription";
+    const endpoints=subscription?[path+"/subscription","/api/subscription-plans"]:[path+"/payment-settings",path+"/payments"];
+    const [details,rows]=await Promise.all(endpoints.map(url=>request(url,{signal})));
+    if(signal?.aborted)return;
+    if(!details || !Array.isArray(rows) || (subscription && !Array.isArray(details.transactions)))
+      throw new Error("Incomplete billing response. Please retry.");
+    if(subscription){
+      applyOwnerSubscriptionData(details);
+      setOwnerSubscriptionPlans(rows);
+    }else{
+      setOwnerPaymentSettings(details);
+      setOwnerPaymentRecords(rows);
     }
-    let active = true;
-    setOwnerPaymentSettings(null);
-    setOwnerPaymentRecords([]);
-    setOwnerSubscriptionData({subscription:null,transactions:[]});
-    setOwnerBillingLoading(true);
-    Promise.all([
-      request(`/api/salons/${encodeURIComponent(salonId)}/payment-settings`),
-      request(`/api/salons/${encodeURIComponent(salonId)}/payments`),
-      request(`/api/salons/${encodeURIComponent(salonId)}/subscription`),
-      request("/api/subscription-plans"),
-    ]).then(([settings, payments, subscription, plans]) => {
-      if (!active) return;
-      setOwnerPaymentSettings(settings);
-      setOwnerPaymentRecords(payments || []);
-      applyOwnerSubscriptionData(subscription);
-      setOwnerSubscriptionPlans(plans || []);
-    }).catch((billingError) => {
-      if (active) setError(billingError.message);
-    }).finally(() => {
-      if (active) setOwnerBillingLoading(false);
-    });
-    return () => { active = false; };
-  }, [page, salonId]);
-
-  async function refreshOwnerBilling() {
-    const [settings, payments, subscription, plans] = await Promise.all([
-      request(`/api/salons/${encodeURIComponent(salonId)}/payment-settings`),
-      request(`/api/salons/${encodeURIComponent(salonId)}/payments`),
-      request(`/api/salons/${encodeURIComponent(salonId)}/subscription`),
-      request("/api/subscription-plans"),
-    ]);
-    setOwnerPaymentSettings(settings);
-    setOwnerPaymentRecords(payments || []);
-    applyOwnerSubscriptionData(subscription);
-    setOwnerSubscriptionPlans(plans || []);
   }
+  useEffect(()=>{
+    setLoadedBilling("");
+    setRecurringConsent({});
+    billingFailed("");
+    if(!["owner-reports","owner-subscription"].includes(page)||!salonId)return;
+    const controller=new AbortController();
+    let active=true;
+    setOwnerBillingLoading(true);
+    const timeout=setTimeout(()=>{
+      active=false;
+      controller.abort();
+      billingFailed("Request timed out. Check your connection.");
+      setOwnerBillingLoading(false);
+    },15000);
+    refreshOwnerBilling(controller.signal).then(()=>{
+      if(active)setLoadedBilling(billingKey);
+    }).catch(e=>{if(active)billingFailed(e.message||"Unable to load records.");})
+      .finally(()=>{clearTimeout(timeout);if(active)setOwnerBillingLoading(false);});
+    return ()=>{active=false;clearTimeout(timeout);controller.abort();};
+  },[page,salonId,billingRetry]);
 
   async function saveOwnerPaymentSettings(event) {
     event.preventDefault();
@@ -3710,7 +3709,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
           try {
             const status = await request(`/api/payments/${order.id}`);
             if (status.status === "captured") {
-              setOwnerPendingPaymentOrder(null); setSubscriptionReceipt(order.id); setOwnerReportTab("subscription");
+              setOwnerPendingPaymentOrder(null); setSubscriptionReceipt(order.id);
               setSuccess("Subscription payment confirmed in Test Mode.");
               await refreshOwnerBilling();
             } else {
@@ -3734,7 +3733,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
             }),
           });
           if (result.status === "captured") {
-            setOwnerPendingPaymentOrder(null); setSubscriptionReceipt(order.id); setOwnerReportTab("subscription");
+            setOwnerPendingPaymentOrder(null); setSubscriptionReceipt(order.id);
             setSuccess("Subscription payment confirmed in Test Mode. Auto-renewal is not enabled.");
             await refreshOwnerBilling();
           } else {
@@ -3744,7 +3743,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
           try {
             const status = await request(`/api/payments/${order.id}`);
             if (status.status === "captured") {
-              setOwnerPendingPaymentOrder(null); setSubscriptionReceipt(order.id); setOwnerReportTab("subscription");
+              setOwnerPendingPaymentOrder(null); setSubscriptionReceipt(order.id);
               setSuccess("Subscription payment confirmation was recovered in Test Mode.");
               await refreshOwnerBilling();
             } else {
@@ -3775,7 +3774,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
       if(status.status==="captured"){
         setSubscriptionReceipt(ownerPendingPaymentOrder.id);
         setOwnerPendingPaymentOrder(null);
-        setOwnerReportTab("subscription");
+
         await refreshOwnerBilling();
         return;
       }
@@ -4464,7 +4463,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
           method:"POST",body:JSON.stringify({amount,method:receiptMethod})
         });
       },"Payment recorded.");
-      if(saved){setPaymentVisitId("");chooseReceipt("");await refreshOwnerBilling();}
+      if(saved){setPaymentVisitId("");chooseReceipt("");setLoadedBilling("");retryBilling(n=>n+1);}
     } finally {recording.current=false;}
   }
 
@@ -4899,25 +4898,9 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     </section>;
   }
 
-  if (page === "owner-more") {
-    const items=[
-      ["owner-team","Services","Price and duration","✂"],["owner-schedules","Team","Staff and schedules","♙"],
-      ...(salon?.membershipRole==="owner"?[["owner-offers","Combo offers","Service bundles and discounts","%"]]:[]),
-      ["owner-salons","Business settings","Hours, capacity, branches","⌂"],
-      ...(salon?.membershipRole==="owner"?[["owner-photos","Salon photos","Cover and gallery","+"]]:[]),
-      ["owner-qr","QR & queue display","Share branch QR","⊞"],["owner-reports","Finance","Collections and reports","▤"],
-      ["subscription","Subscription","Plan and billing","✓"],["owner-customers","Customers & feedback","Visits and reviews","☆"]];
-    return <section className="owner-page tail-page tail-menu">
-      <OwnerHeading title="More" subtitle={salon?.name}/>
-      <button className="op-row" aria-pressed="true" onClick={()=>setPage("owner-account")}><i>{greetingName?.[0]||"◎"}</i><span>{greetingName||"Profile"}<small>Salon owner · Account</small></span>›</button>
-      {items.map(([route,title,desc,icon])=><button key={route} className="op-row more-navigation-card" onClick={()=>{
-        if(route==="subscription"){setOwnerReportTab("subscription");setPage("owner-reports");}else setPage(route);
-      }}><i aria-hidden="true">{icon}</i><span>{title}<small>{desc}</small></span>›</button>)}
-      <div className="op-title"><button className="op-link" onClick={()=>setPage("owner-help")}>Help & support</button>
-      {onSwitchWorkspace&&<button className="op-link" onClick={()=>onSwitchWorkspace("customer")}>Customer mode</button>}</div>
-      <button className="op-link tail-signout" onClick={()=>{if(window.confirm("Sign out of BYS?"))signOut();}}>Sign out</button>
-    </section>;
-  }
+  if(page==="owner-more")return <OwnerMenu salon={salon} go={setPage}
+    switchMode={onSwitchWorkspace} signOut={signOut}/>;
+
 
   function appointmentForm() {
     return (
@@ -5872,176 +5855,19 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     );
   }
 
-  if (page === "owner-reports") {
-    const completedVisits = scopedVisits.filter(inDashboardBranch)
-      .filter((visit) => visit.status === "completed")
-      .sort((left, right) => Number(right.id === paymentVisitId) - Number(left.id === paymentVisitId) || new Date(right.updatedAt || right.createdAt) - new Date(left.updatedAt || left.createdAt));
-    const scopedPayments = (data.payments || []).filter((payment) =>
-      readField(payment, "salonId", "salon_id") === salonId
-      && inDashboardBranch(payment));
-    const paymentsByVisit = new Map((data.payments || [])
-      .filter((payment) => payment.visitId || payment.visit_id)
-      .map((payment) => [payment.visitId || payment.visit_id, payment]));
-    const reportTotal = scopedPayments
-      .filter((payment) => payment.status === "paid")
-      .reduce((total, payment) => total + Number(payment.amount ?? payment.amountInr ?? 0), 0);
-    const noShows = scopedVisits.filter(inDashboardBranch).filter((visit) => visit.status === "no_show").length;
-    const averageWait = scopedVisits.filter(inDashboardBranch)
-      .filter((visit) => visit.estimatedWaitMinutes !== undefined)
-      .reduce((sum, visit, _index, values) => sum + Number(visit.estimatedWaitMinutes) / values.length, 0);
-    const ownerSubscriptions = (data.subscriptions || []).filter((subscription) =>
-      readField(subscription, "salonId", "salon_id") === salonId);
-    const paymentMethods = ["cash", "upi"].map((method) => ({
-      method,
-      count: scopedPayments.filter((payment) => payment.status === "paid" && (payment.method || payment.paymentMethod) === method).length,
-      total: scopedPayments.filter((payment) => payment.status === "paid" && (payment.method || payment.paymentMethod) === method)
-        .reduce((total, payment) => total + Number(payment.amount ?? payment.amountInr ?? 0), 0),
-    }));
-    const branchPicker=branches.length>1 && <SelectField label="Branch" value={selectedBranchId} onChange={e=>setSelectedBranchId(e.target.value)}>{branches.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}</SelectField>;
-    const receipt=completedVisits.find(v=>v.id===paymentVisitId);
-    const records = ownerPaymentSettings ? ownerPaymentRecords.filter(inDashboardBranch) : scopedPayments;
-    const dueAmount = receipt && outstanding(receipt,records,services);
-    if(receipt && !ownerBillingLoading && (dueAmount!==0 || !paymentsByVisit.has(receipt.id))){
-      const ids=receipt.serviceIds?.length?receipt.serviceIds:[receipt.serviceId].filter(Boolean);
-      const estimate=dueAmount??"";
-      const balanceOnly=records.some(p=>p.visitId===receipt.id && p.status==="paid");
-      return <form className="owner-page tail-page" onSubmit={e=>recordVisitPayment(e,receipt)}>
-        <OwnerHeading title="Record payment" subtitle={visitReference(receipt)+" · "+(receipt.customer||receipt.customerName||"Guest")} back={()=>{if(!busy)setPaymentVisitId("");}}/>
-        <div className="tail-hero"><label>Amount received (₹)<input name="amount" required type="number" inputMode="decimal" defaultValue={estimate} readOnly={balanceOnly} min="0.01" max="9999999999.99" step="0.01"/></label>
-          <small><ServiceName serviceIds={ids} services={services}/> · Completed</small></div>
-        <h2>Choose payment method</h2>
-        {[["cash","Cash","Record cash received"],["upi","UPI","Record external payment"]].map(([key,title,description])=>
-          <button type="button" className="op-row" key={key} aria-pressed={receiptMethod===key} onClick={()=>chooseReceipt(key)}><span>{title}<small>{description}</small></span><b>{receiptMethod===key?"✓":"Select"}</b></button>)}
-        <small>Check the amount and confirm only after receipt. This records a payment without charging the customer.</small>
-        <Feedback error={error}/><button className="op-primary" disabled={busy||!receiptMethod}>{busy?"Saving…":"Confirm payment"}</button>
-      </form>;
-    }
+  if(["owner-reports","owner-subscription"].includes(page)){
+    const back=()=>setPage("owner-more");
     const feedback=<Feedback error={error} success={success}/>;
-    if(ownerReportTab==="settings") return ownerPaymentSettings ?
-      <PaymentSettings key={salonId} settings={ownerPaymentSettings} save={saveOwnerPaymentSettings}
-        busy={busy} feedback={feedback} back={()=>setOwnerReportTab("overview")}/> :
-      <section className="bill-page">{feedback}<button onClick={()=>setOwnerReportTab("overview")}>Back to payments</button></section>;
-    if(ownerReportTab==="subscription") return <Subscription current={ownerSubscriptionData.subscription || ownerSubscriptions[0]}
-      transactions={ownerSubscriptionData.transactions||[]} plans={ownerSubscriptionPlans} receiptId={subscriptionReceipt}
-      dashboard={()=>setPage("owner-home")} help={()=>setPage("owner-help")} manage={()=>setOwnerReportTab("plan")}
-      start={startSubscriptionCheckout} busy={busy||ownerBillingLoading||Boolean(ownerPendingPaymentOrder)||Boolean(pendingRecurringSubscription)}
-      feedback={feedback} back={()=>setPage("owner-more")}/>;
-    if(["overview","ledger"].includes(ownerReportTab)){
-      const start=financeRange==="Today"?dashboardToday:financeRange==="Month"?dashboardToday.slice(0,8)+"01":
-        dateOffset(dashboardToday,-((new Date(dashboardToday+"T00:00:00Z").getUTCDay()+6)%7));
-      return <Collections records={records} visits={scopedVisits.filter(inDashboardBranch)} services={data.services}
-        reference={visitReference} collect={id=>{chooseReceipt("");setPaymentVisitId(id);window.scrollTo(0,0);}}
-        range={financeRange} changeRange={setFinanceRange} day={dashboardToday} start={start} branch={branchPicker}
-        open={setOwnerReportTab} feedback={feedback} loading={ownerBillingLoading||dataLoading||branchesLoading}
-        ledger={ownerReportTab==="ledger"} back={()=>ownerReportTab==="ledger"?setOwnerReportTab("overview"):setPage("owner-more")}/>;
-    }
-    return (
-      <section className="workspace owner-finance-workspace">
-        <OwnerHeading title="Finance" subtitle={(dashboardBranch?.name||salon?.name||"Branch")+" · All dates"} back={()=>setOwnerReportTab("overview")}/>
-        {branchPicker}
-        <Feedback error={error} success={success} />
-        <div className="owner-finance-tabs" role="tablist" aria-label="Finance views">
-          {[
-            ["reports", "Reports"],
-            ["transactions", "Transactions"],
-            ["plan", "Plan"]
-          ].map(([id, label]) => (
-            <button type="button" role="tab" aria-selected={ownerReportTab === id} className={ownerReportTab === id ? "selected" : ""} key={id} onClick={() => setOwnerReportTab(id)}>{label}</button>
-          ))}
-        </div>
-        {ownerReportTab === "reports" ? (
-          <>
-            <div className="owner-report-summary">
-              <Card className="owner-report-primary"><span>Collected</span><strong>{formatCurrency(reportTotal)}</strong><small>{scopedPayments.filter((payment) => payment.status === "paid").length} recorded paid entries</small></Card>
-              <Card><span>Completed visits</span><strong>{completedVisits.length}</strong><small>Server records</small></Card>
-              <Card><span>Average wait</span><strong>{averageWait ? `${Math.round(averageWait)} min` : "Unavailable"}</strong><small>API estimates only</small></Card>
-              <Card><span>No-show</span><strong>{scopedVisits.filter(inDashboardBranch).length ? `${Math.round(noShows / scopedVisits.filter(inDashboardBranch).length * 100)}%` : "Unavailable"}</strong><small>{noShows} no-show records</small></Card>
-            </div>
-            <Card className="owner-method-report">
-              <h2>Recorded payment methods</h2>
-              {paymentMethods.map((item) => (
-                <div key={item.method}><span>{item.method.toUpperCase()}</span><strong>{formatCurrency(item.total)}</strong><small>{item.count} entries</small></div>
-              ))}
-            </Card>
-            <p className="privacy-note">Recorded salon receipts are not platform subscription payments. See settlement history for online collections.</p>
-            <button type="button" className="owner-finance-export" onClick={() => {
-              const header = ["Visit ID", "Amount", "Method", "Status", "Recorded at"];
-              const rows = scopedPayments.map((payment) => [
-                payment.visitId || payment.visit_id || "",
-                payment.amount ?? payment.amountInr ?? "",
-                payment.method || payment.paymentMethod || "",
-                payment.status || "",
-                payment.createdAt || payment.created_at || "",
-              ]);
-              const csv = [header, ...rows].map((row) => row.map((value) => `"${String(value).replaceAll("\"", "\"\"")}"`).join(",")).join("\n");
-              const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
-              const anchor = document.createElement("a");
-              anchor.href = url;
-              anchor.download = `trimtime-finance-${calendarDate}.csv`;
-              anchor.click();
-              URL.revokeObjectURL(url);
-            }}>Export report <span aria-hidden="true">→</span></button>
-          </>
-        ) : ownerReportTab === "transactions" ? (
-          dataLoading ? <div className="loading-inline" role="status">Loading completed visits and payment records…</div>
-            : completedVisits.length === 0 ? <EmptyState title="No completed visits">Completed visits eligible for payment recording will appear here.</EmptyState>
-              : <div className="visit-list">{completedVisits.map((visit) => {
-                const payment = outstanding(visit,records,services)>0 ? null : paymentsByVisit.get(visit.id);
-                return (
-                  <Card className="payment-card" key={visit.id}>
-                    <div className="visit-title">
-                      <div><p className="eyebrow">{formatDate(visit.updatedAt || visit.createdAt)}</p><h2>{visit.customer || visit.customerName || "Guest customer"}</h2></div>
-                      <StatusPill status={payment?.status || "unpaid"} />
-                    </div>
-                    <p className="muted"><ServiceName serviceIds={visit.serviceIds} serviceId={visit.serviceId} services={services} /></p>
-                    {payment ? <p className="inline-note">Recorded {checkoutPrice(payment.amount ?? payment.amountInr)} by {(payment.method || payment.paymentMethod || "provider").toUpperCase()} · {formatDate(payment.createdAt)}</p>
-                      : <button className="button" onClick={()=>{chooseReceipt("");setPaymentVisitId(visit.id);window.scrollTo(0,0);}}>Record payment</button>}
-                  </Card>
-                );
-              })}</div>
-        ) : (
-          <div className="owner-plan-list">
-            <Card className="owner-plan-card">
-              <p className="eyebrow">Current salon subscription</p>
-              {ownerBillingLoading ? <p role="status">Loading subscription details…</p>
-                : ownerSubscriptionData.subscription ? <>
-                  <h2>{ownerSubscriptionData.subscription.planName || ownerSubscriptionData.subscription.plan_name || "Plan"}</h2>
-                  <StatusPill status={ownerSubscriptionData.subscription.status || "pending"} />
-                  <p>{ownerSubscriptionData.subscription.endsAt
-                    ? `${ownerSubscriptionData.subscription.cancelAtCycleEnd || ownerSubscriptionData.subscription.cancel_at_cycle_end
-                      ? "Scheduled to end" : ownerSubscriptionData.subscription.autoRenew || ownerSubscriptionData.subscription.auto_renew
-                        ? "Current billing period ends" : "Expires"} ${formatDate(ownerSubscriptionData.subscription.endsAt)}`
-                    : "No auto-renewal is enabled."}</p>
-                  {(ownerSubscriptionData.subscription.autoRenew || ownerSubscriptionData.subscription.auto_renew) && (
-                    <div className="pending-payment-actions">
-                      <button type="button" className="button button-quiet" disabled={busy}
-                        onClick={() => void cancelOwnerRecurringSubscription(true)}>
-                        Stop renewal at period end
-                      </button>
-                      <button type="button" className="button button-quiet" disabled={busy}
-                        onClick={() => void cancelOwnerRecurringSubscription(false)}>
-                        Cancel immediately
-                      </button>
-                    </div>
-                  )}
-                </> : ownerSubscriptions.length ? ownerSubscriptions.map((subscription) => (
-                  <div key={subscription.id}>
-                    <h2>{subscription.plan || subscription.planName || "Recorded plan"}</h2>
-                    <StatusPill status={subscription.status || "recorded"} />
-                    <p>{subscription.expiresAt ? `Recorded expiry ${formatDate(subscription.expiresAt)}` : "No expiry was returned."}</p>
-                  </div>
-                )) : <p>No subscription is active for this salon.</p>}
-              {ownerSubscriptionData.transactions?.length > 0 && (
-                <div className="owner-subscription-history">
-                  <h3>Subscription payment history</h3>
-                  {ownerSubscriptionData.transactions.map((transaction) => (
-                    <p key={transaction.id}>
-                      {formatCurrency(Number(transaction.amountPaise || transaction.amount_paise || 0) / 100)}
-                      {" · "}{transaction.status}{" · "}{formatDate(transaction.createdAt || transaction.created_at)}
-                    </p>
-                  ))}
-                </div>
-              )}
+    if(billingFailure||ownerBillingLoading||loadedBilling!==billingKey)return <section className="bill-page business">
+      <OwnerHeading title={page==="owner-subscription"?"Subscription":"Finance"} back={back}/>
+      {billingFailure?<><p role="alert">{billingFailure}</p><button className="bill-primary" onClick={()=>retryBilling(n=>n+1)}>Retry</button></>:
+        <div className="billing-skeleton" role="status" aria-label="Loading records"/>}
+    </section>;
+    if(page==="owner-subscription")return <Subscription info={ownerSubscriptionData}
+      plans={ownerSubscriptionPlans} receiptId={subscriptionReceipt} dashboard={()=>setPage("owner-home")}
+      help={()=>setPage("owner-help")} start={startSubscriptionCheckout} cancel={cancelOwnerRecurringSubscription}
+      recurring={startRecurringSubscriptionCheckout} consent={recurringConsent} changeConsent={setRecurringConsent}
+      busy={busy||Boolean(ownerPendingPaymentOrder)||Boolean(pendingRecurringSubscription)} feedback={feedback} back={back}>
               {pendingRecurringSubscription && (
                 <div className="pending-payment-actions">
                   <p>Recurring subscription status needs provider reconciliation.</p>
@@ -6051,48 +5877,9 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
                   </button>
                 </div>
               )}
-              <p className="privacy-note">Test Mode only. Recurring billing is optional and requires separate, explicit owner consent. Subscription enforcement remains disabled.</p>
-            </Card>
-            <Card className="owner-plan-card">
-              <p className="eyebrow">Razorpay Route · Test Mode</p>
-              <button className="op-secondary" onClick={()=>setOwnerReportTab("settings")}>Payment settings</button>
-            </Card>
-            <Card className="owner-plan-card">
-              <p className="eyebrow">Available plans</p>
-              {ownerSubscriptionPlans.length ? ownerSubscriptionPlans.map((plan) => (
-                <div className="owner-plan-option" key={plan.id}>
-                  <div><h3>{plan.name}</h3><p>{(plan.betaAvailable || Number(plan.pricePaise || plan.price_paise || 0) === 0)
-                    ? "Beta access"
-                    : `${formatCurrency(Number(plan.pricePaise || plan.price_paise) / 100)} / ${plan.billingInterval || plan.billing_interval}`}</p></div>
-                <div className="owner-plan-actions">
-                  <button type="button" className="button" disabled={busy || Boolean(ownerPendingPaymentOrder)
-                    || Boolean(ownerSubscriptionData.subscription?.autoRenew || ownerSubscriptionData.subscription?.auto_renew)}
-                    onClick={() => void startSubscriptionCheckout(plan)}>
-                    {(plan.betaAvailable || Number(plan.pricePaise || plan.price_paise || 0) === 0) ? "Activate beta" : "Pay once in Test Mode"}
-                  </button>
-                  {(plan.recurringEnabled || plan.recurring_enabled) && (
-                    <>
-                      <label className="recurring-consent">
-                        <input type="checkbox" checked={recurringConsent[plan.id] === true}
-                          onChange={(event) => setRecurringConsent((current) => ({
-                            ...current, [plan.id]: event.target.checked,
-                          }))} />
-                        I authorize automatic {plan.billingInterval || plan.billing_interval} billing for this plan. I can cancel renewal.
-                      </label>
-                      <button type="button" className="button button-secondary"
-                        disabled={busy || !recurringConsent[plan.id] || Boolean(ownerPendingPaymentOrder)
-                          || Boolean(ownerSubscriptionData.subscription?.autoRenew || ownerSubscriptionData.subscription?.auto_renew)}
-                        onClick={() => void startRecurringSubscriptionCheckout(plan)}>
-                        Authorize recurring billing in Test Mode
-                      </button>
-                    </>
-                  )}
-                </div>
-                </div>
-              )) : <p>{ownerBillingLoading ? "Loading plans…" : "No active subscription plans are configured."}</p>}
               {ownerPendingPaymentOrder?.purpose === "subscription" && (
                 <div className="pending-payment-actions">
-                  <button type="button" className="button button-primary" disabled={busy} onClick={retryOwnerSubscriptionOrder}>Retry Test Mode payment</button>
+                  <button type="button" className="button button-primary" disabled={busy||!ownerSubscriptionData.checkoutEnabled} onClick={retryOwnerSubscriptionOrder}>Retry Test Mode payment</button>
                   <button type="button" className="button button-quiet" disabled={busy} onClick={async () => {
                     setBusy(true);
                     try {
@@ -6109,16 +5896,43 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
                   }}>Cancel unpaid order</button>
                 </div>
               )}
-            </Card>
-            <Card className="owner-plan-card">
-              <p className="eyebrow">Recent salon payments</p>
-              {ownerPaymentRecords.length ? ownerPaymentRecords.slice(0, 20).map((payment) => (
-                <div className="owner-plan-option" key={payment.id}>
-                  <div className="owner-payment-record">
-                    <div><strong>{formatCurrency(Number(payment.amountInr || payment.amount_inr || 0))}</strong>
-                      <p>{payment.paymentType || payment.payment_type || payment.paymentMethod || "Payment"} · {formatDate(payment.createdAt || payment.created_at)}</p></div>
-                    <StatusPill status={payment.status || "recorded"} />
-                    {payment.status === "paid" && (payment.paymentMethod || payment.payment_method) === "razorpay" && (
+    </Subscription>;
+    const completedVisits = scopedVisits.filter(inDashboardBranch)
+      .filter((visit) => visit.status === "completed")
+      .sort((left, right) => Number(right.id === paymentVisitId) - Number(left.id === paymentVisitId) || new Date(right.updatedAt || right.createdAt) - new Date(left.updatedAt || left.createdAt));
+    const scopedPayments = (data.payments || []).filter((payment) =>
+      readField(payment, "salonId", "salon_id") === salonId
+      && inDashboardBranch(payment));
+    const branchPicker=branches.length>1 && <SelectField label="Branch" value={selectedBranchId} onChange={e=>setSelectedBranchId(e.target.value)}>{branches.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}</SelectField>;
+    const receipt=completedVisits.find(v=>v.id===paymentVisitId);
+    const records = ownerPaymentSettings ? ownerPaymentRecords.filter(inDashboardBranch) : scopedPayments;
+    const dueAmount = receipt && outstanding(receipt,records,services);
+    if(receipt && dueAmount!==0){
+      const ids=receipt.serviceIds?.length?receipt.serviceIds:[receipt.serviceId].filter(Boolean);
+      const estimate=dueAmount??"";
+      const balanceOnly=records.some(p=>p.visitId===receipt.id && p.status==="paid");
+      return <form className="owner-page tail-page" onSubmit={e=>recordVisitPayment(e,receipt)}>
+        <OwnerHeading title="Record payment" subtitle={visitReference(receipt)+" · "+(receipt.customer||receipt.customerName||"Guest")} back={()=>{if(!busy)setPaymentVisitId("");}}/>
+        <div className="tail-hero"><label>Amount received (₹)<input name="amount" required type="number" inputMode="decimal" defaultValue={estimate} readOnly={balanceOnly} min="0.01" max="9999999999.99" step="0.01"/></label>
+          <small><ServiceName serviceIds={ids} services={services}/> · Completed</small></div>
+        <h2>Choose payment method</h2>
+        {[["cash","Cash","Record cash received"],["upi","UPI","Record external payment"]].map(([key,title,description])=>
+          <button type="button" className="op-row" key={key} aria-pressed={receiptMethod===key} onClick={()=>chooseReceipt(key)}><span>{title}<small>{description}</small></span><b>{receiptMethod===key?"✓":"Select"}</b></button>)}
+        <small>Check the amount and confirm only after receipt. This records a payment without charging the customer.</small>
+        <Feedback error={error}/><button className="op-primary" disabled={busy||!receiptMethod}>{busy?"Saving…":"Confirm payment"}</button>
+      </form>;
+    }
+    if(ownerReportTab==="settings") return ownerPaymentSettings ?
+      <PaymentSettings key={salonId} settings={ownerPaymentSettings} save={saveOwnerPaymentSettings}
+        busy={busy} feedback={feedback} back={()=>setOwnerReportTab("overview")}/> :
+      <section className="bill-page">{feedback}<button onClick={()=>setOwnerReportTab("overview")}>Back to payments</button></section>;
+    const start=financeRange==="Today"?dashboardToday:financeRange==="Month"?dashboardToday.slice(0,8)+"01":
+      dateOffset(dashboardToday,-((new Date(dashboardToday+"T00:00:00Z").getUTCDay()+6)%7));
+    return <Collections records={records} visits={scopedVisits.filter(inDashboardBranch)} services={data.services}
+      reference={visitReference} collect={id=>{chooseReceipt("");setPaymentVisitId(id);window.scrollTo(0,0);}}
+      range={financeRange} changeRange={setFinanceRange} day={dashboardToday} start={start} branch={branchPicker}
+      open={setOwnerReportTab} feedback={feedback} loading={dataLoading||branchesLoading}
+      tab={ownerReportTab} back={back} salon={salon?.name} refund={payment=>(
                       <form className="inline-form owner-refund-form" onSubmit={async (event) => {
                         event.preventDefault();
                         const amount = Number(new FormData(event.currentTarget).get("refundAmount"));
@@ -6149,15 +5963,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
                         </label>
                         <button type="submit" className="button button-quiet" disabled={busy}>Request Test Mode refund</button>
                       </form>
-                    )}
-                  </div>
-                </div>
-              )) : <p>{ownerBillingLoading ? "Loading payment history…" : "No provider-backed payments recorded."}</p>}
-            </Card>
-          </div>
-        )}
-      </section>
-    );
+      )}/>;
   }
 
   return (

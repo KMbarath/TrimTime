@@ -116,7 +116,7 @@ const ownerPageIds = new Set([
   "owner-photos",
   "owner-salons",
   "owner-offers",
-  "owner-reports",
+  "owner-reports","owner-subscription",
   "owner-schedules",
   "owner-customers",
   "owner-qr"
@@ -273,7 +273,7 @@ function App() {
         if (["customer", "owner", "staff"].includes(user.role)) void refreshOffers();
         try {
           if (workspaceMode === "owner" && ["customer", "owner"].includes(user.role)) {
-            const [salons, services, barbers, visits, appointments, payments, reviews, notifications, subscriptions, serviceCategories] = await Promise.all([
+            const [salons, services, barbers, visits, appointments, payments, reviews, notifications, serviceCategories] = await Promise.all([
               request("/api/me/salons"),
               request("/api/services"),
               request("/api/barbers"),
@@ -282,11 +282,10 @@ function App() {
               request("/api/payments"),
               request("/api/reviews"),
               request("/api/notifications"),
-              request("/api/subscriptions"),
               request("/api/service-categories"),
             ]);
             if (scope !== workspaceScope.current) return;
-            setData({ ...emptyData, salons, ownerSalons: salons, services, barbers, visits, appointments, payments, reviews, notifications, subscriptions, serviceCategories });
+            setData({ ...emptyData, salons, ownerSalons: salons, services, barbers, visits, appointments, payments, reviews, notifications, serviceCategories });
           } else if (["customer", "owner"].includes(user.role)) {
             const [salons, services, barbers, visits, appointments, reviews, payments, notifications, savedSalons, complaints, ownerSalons] = await Promise.all([
               request("/api/salons"),
@@ -670,7 +669,7 @@ function App() {
               aria-current={activeNavigationPage === item.id ? "page" : undefined}
             >
               <span className="nav-index">{activeRole === "customer" ? <NavigationIcon id={item.id} /> : String(index + 1).padStart(2, "0")}</span>
-              <span>{activeRole === "customer" ? translate(customerLocale, item.label) : ["owner-setup", "owner-home", "owner-queue", "owner-appointments","owner-team","owner-schedules","owner-photos","owner-salons","owner-qr","owner-reports","owner-more","owner-alerts","owner-branches","owner-help"].includes(currentPage) && item.id === "owner-home" ? "Home" : item.label}</span>
+              <span>{activeRole === "customer" ? translate(customerLocale, item.label) : ["owner-setup", "owner-home", "owner-queue", "owner-appointments","owner-team","owner-schedules","owner-photos","owner-salons","owner-qr","owner-reports","owner-subscription","owner-more","owner-alerts","owner-branches","owner-help"].includes(currentPage) && item.id === "owner-home" ? "Home" : item.label}</span>
             </button>
           ))}
         </nav>
@@ -721,7 +720,7 @@ function App() {
               }}
               aria-current={activeNavigationPage === item.id ? "page" : undefined}
             >
-              <span>{["customer", "owner", "staff"].includes(activeRole) ? <NavigationIcon id={item.id} /> : String(index + 1).padStart(2, "0")}</span>{activeRole === "customer" ? translate(customerLocale, item.label) : ["owner-setup", "owner-home", "owner-queue", "owner-appointments","owner-team","owner-schedules","owner-photos","owner-salons","owner-qr","owner-reports","owner-more","owner-alerts","owner-branches","owner-help"].includes(currentPage) && item.id === "owner-home" ? "Home" : item.label}
+              <span>{["customer", "owner", "staff"].includes(activeRole) ? <NavigationIcon id={item.id} /> : String(index + 1).padStart(2, "0")}</span>{activeRole === "customer" ? translate(customerLocale, item.label) : ["owner-setup", "owner-home", "owner-queue", "owner-appointments","owner-team","owner-schedules","owner-photos","owner-salons","owner-qr","owner-reports","owner-subscription","owner-more","owner-alerts","owner-branches","owner-help"].includes(currentPage) && item.id === "owner-home" ? "Home" : item.label}
             </button>
           </React.Fragment>)}
         </nav>

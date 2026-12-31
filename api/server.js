@@ -2460,7 +2460,15 @@ app.get("/api/salons/:salonId/subscription", get(async (req, res) => {
      FROM subscription_transactions WHERE salon_id=$1 ORDER BY created_at DESC LIMIT 100`,
     [req.params.salonId],
   );
-  res.json({ subscription: apiRow(subscription.rows[0] || null), transactions: apiRows(transactions.rows) });
+  const { rows: [settings] } = await pgRepositories.pool.query(
+    "SELECT beta_access_enabled, subscription_enforcement_enabled FROM platform_payment_settings WHERE id=1",
+  );
+  res.json({
+    subscription: apiRow(subscription.rows[0] || null), transactions: apiRows(transactions.rows),
+    betaAccess: Boolean(settings?.beta_access_enabled),
+    enforcement: Boolean(paymentConfig.subscriptionEnforcementEnabled && settings?.subscription_enforcement_enabled),
+    checkoutEnabled: Boolean(paymentConfig.enabled && paymentConfig.ownerSubscriptionsEnabled),
+  });
 }));
 
 app.post("/api/subscriptions/orders", get(async (req, res) => {
