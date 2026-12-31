@@ -1,3 +1,4 @@
+import {processImage} from "./image-store.js";
 import { reconcile, reconcileSalon } from "./appointment-lifecycle.js";
 import {plan} from "./queue-plan.js";
 import {jsonCapacity,checkJsonVisit} from "./capacity.js";
@@ -38,7 +39,7 @@ import {
   audit,
 } from "./scheduling.js";
 
-import { compress,localPhotos,cleanup, privateBucket, photoRoutes } from "./photos.js";
+import { limitUpload,localPhotos, privateBucket, photoRoutes } from "./photos.js";
 const app = express();
 app.use("/api/webhooks/razorpay", express.raw({
   type: "application/json",
@@ -166,6 +167,7 @@ function apiRow(row) {
   if (!row || typeof row !== "object" || Array.isArray(row)) return row;
   const mapped=Object.fromEntries(Object.entries(row).map(([key,value])=>[camelKey(key),value]));
   delete mapped.contactPhone;
+  delete mapped.avatar;
   if (mapped.customerName !== undefined) mapped.customer=mapped.customerName;
   if (mapped.durationMinutes !== undefined) mapped.duration=mapped.durationMinutes;
   if (mapped.durationMinutes !== undefined && typeof mapped.durationMinutes==="string") mapped.durationMinutes=Number(mapped.durationMinutes);
@@ -194,7 +196,8 @@ async function staffDetails(body){
   let avatar=null;
   if(body.avatar){
     assert(typeof body.avatar==="string"&&/^data:image\/(webp|png);base64,/.test(body.avatar),"Invalid barber photo",400);
-    avatar="data:image/webp;base64,"+(await compress(Buffer.from(body.avatar.split(",")[1],"base64"),150000)).toString("base64");
+    const image=await processImage(Buffer.from(body.avatar.split(",")[1],"base64"),true,150000);
+    avatar=postgresMode?image:"data:image/webp;base64,"+image.data.toString("base64");
   }
   const useBusinessHours=body.useBusinessHours===true;
   const schedules=useBusinessHours?[]:normalizeWeeklySchedule(body.schedules??[]);
@@ -451,7 +454,7 @@ const get = (handler) => async (req, res) => {
     res.status(status).json({ error: status === 503 && req.path === "/api/auth/request-otp"
       ? "Delivery could not be confirmed. Please wait 30 seconds and try again."
       : status === 503 && req.path === "/api/auth/verify-otp" ? "Verification is unavailable. Please try again later."
-      : status >= 500 ? "Internal server error" : error.message });
+      : status >= 500 && status!==507 ? "Internal server error" : error.message });
   }
 };
 
@@ -696,11 +699,6 @@ if (!postgresMode) localPhotos(app,get,{authorizeSalon,mutate,readData,writeData
 if (postgresMode) {
   const store = runtimeConfig.isolated ? null : privateBucket(process.env);
   photoRoutes(app, pgRepositories.pool, get, store, process.env);
-  if (store) {
-    const sweep = () => cleanup(pgRepositories.pool,store).catch(() => console.warn("Photo cleanup pending"));
-    setInterval(sweep, 300000).unref();
-    sweep();
-  }
 }
 
 function refreshCookie(value, expiresAt) {
@@ -1482,7 +1480,7 @@ app.get("/api/me/barber", get(async (req, res) => {
   assert(req.auth.role === "barber", "Forbidden", 403);
   if (postgresMode) {
     const result = await pgRepositories.pool.query(
-      "SELECT * FROM barbers WHERE user_id=$1 AND active=true ORDER BY created_at LIMIT 1",
+      "SELECT id,salon_id,branch_id,user_id,name,active,created_at,updated_at FROM barbers WHERE user_id=$1 AND active=true ORDER BY created_at,id LIMIT 1",
       [req.auth.id],
     );
     if (!result.rowCount) return res.status(404).json({ error: "Barber profile not found" });
@@ -2876,7 +2874,7 @@ if (!postgresMode) {
 } else {
   for (const collection of ["salons","services","barbers"]) {
     const salon=collection==="salons";
-    const columns=collection==="barbers"?"r.id,r.salon_id,r.branch_id,r.name,r.avatar,r.active,r.created_at,r.updated_at,ARRAY(SELECT bs.service_id FROM barber_services bs WHERE bs.barber_id=r.id) AS service_ids":"r.*";
+    const columns=collection==="barbers"?"r.id,r.salon_id,r.branch_id,r.name,COALESCE((SELECT id FROM image_assets WHERE barber_id=r.id),CASE WHEN r.avatar IS NOT NULL THEN r.id END) AS photo_id,r.active,r.created_at,r.updated_at,ARRAY(SELECT bs.service_id FROM barber_services bs WHERE bs.barber_id=r.id) AS service_ids":"r.*";
     const source=salon?"salons r JOIN salons s ON s.id=r.id":
       `${collection} r JOIN salons s ON s.id=r.salon_id LEFT JOIN salon_branches b ON b.id=r.branch_id AND b.salon_id=s.id`;
     app.get("/api/"+collection,get(async(req,res)=>{
@@ -2942,7 +2940,8 @@ if (!postgresMode) {
     await authorizeSalon(req, req.body.salonId, ["owner", "staff"], req.body.branchId || null);
     if (req.body.userId) return res.status(400).json({error:"Barber accounts must be provisioned and linked through the trusted onboarding process"});
     assert(typeof req.body.name==="string" && req.body.name.trim() && Array.isArray(req.body.serviceIds ?? []),"Valid name and skills required",400);
-    const result=await pgRepositories.barbers.create({...req.body,...await staffDetails(req.body),name:req.body.name.trim()});
+    if(req.body.avatar)limitUpload(req.auth.id);
+    const result=await pgRepositories.barbers.create({...req.body,actor:req.auth.id,...await staffDetails(req.body),name:req.body.name.trim()});
     if (!result.rowCount) return res.status(409).json({error:"Duplicate barber"});
     await pgRepositories.pool.query("INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details) VALUES(gen_random_uuid(),$1,$2,'admin_barber_created','barber',$3,'{}')",[req.body.salonId,req.auth.id,result.rows[0].id]);
     await refreshPgSalonReadiness(req.body.salonId);

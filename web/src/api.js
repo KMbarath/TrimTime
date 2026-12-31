@@ -130,5 +130,6 @@ export async function request(path, options = {}, retry = true) {
     if (expected !== generation || !accessToken) throw new Error("Session changed.");
     return request(path, options, false);
   }
+  if(response.ok && response.headers.get("content-type")?.startsWith("image/")) return response.blob();
   return parseResponse(response);
 }

@@ -1,3 +1,4 @@
+import {postgresImages} from "../image-store.js";
 import {lockSalon,enqueue} from "../appointment-lifecycle.js";
 import {pgCapacity,checkPgVisit} from "../capacity.js";
 import {APPOINTMENT_SLOT_INTERVAL_MINUTES,validateTransition} from "../scheduling.js";
@@ -520,7 +521,8 @@ export function createRepositories(databaseUrl, options = {}) {
         }
         if(saved.rowCount){
           const barber=saved.rows[0].id;
-          await client.query("UPDATE barbers SET contact_phone=$2,avatar=$3 WHERE id=$1",[barber,record.contactPhone,record.avatar]);
+          await client.query("UPDATE barbers SET contact_phone=$2 WHERE id=$1",[barber,record.contactPhone]);
+          if(record.avatar)await postgresImages(pool).uploadImage(client,{barber,image:record.avatar,actor:record.actor});
           if(record.useBusinessHours)await client.query("INSERT INTO barber_schedules(barber_id,weekday,starts_at,ends_at) SELECT $1,weekday,opens_at,closes_at FROM salon_working_hours WHERE salon_id=$2 AND branch_id=$3",[barber,record.salonId,record.branchId]);
           else for(const h of record.schedules||[])await client.query("INSERT INTO barber_schedules(barber_id,weekday,starts_at,ends_at) VALUES($1,$2,$3,$4)",[barber,h.weekday,h.startsAt,h.endsAt]);
         }

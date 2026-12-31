@@ -2,9 +2,11 @@ import React, {useEffect,useRef,useState} from "react";
 import {request,API_BASE_URL} from "../api.js";
 
 export const photoUrl=id=>/^[a-f0-9-]{36}$/i.test(id||"") ? API_BASE_URL+"/api/photos/"+id : null;
-export function Cover({src, fallbackLabel="T"}){
+export function Cover({src, fallbackLabel="T", thumbnail=false}){
   const [failed,fail]=useState("");
-  return src && src!==failed ? <img loading="lazy" alt="" src={src} onError={()=>fail(src)}/> : <span className="salon-detail-hero-fallback">{fallbackLabel}</span>;
+  const small=thumbnail && src?.startsWith(API_BASE_URL+"/api/photos/") ? src+"?size=thumb" : null;
+  const url=small && failed!==small ? small : src;
+  return src && src!==failed ? <img loading="lazy" alt="" src={url} onError={()=>fail(url)}/> : <span className="salon-detail-hero-fallback">{fallbackLabel}</span>;
 }
 
 export function PhotoStrip({location,imageUrl}){
@@ -15,7 +17,7 @@ export function PhotoStrip({location,imageUrl}){
   return <div className="salon-detail-hero photo-strip">
     {!photos.length && <Cover fallbackLabel={fallbackLabel}/>}
     {photos.map((src,i)=><button type="button" key={src} aria-label={"View photo "+(i+1)} onClick={()=>{select(src);dialog.current.showModal();}}>
-      <Cover src={src} fallbackLabel={fallbackLabel}/>{photos.length>1&&<small>{i+1} / {photos.length}</small>}</button>)}
+      <Cover thumbnail src={src} fallbackLabel={fallbackLabel}/>{photos.length>1&&<small>{i+1} / {photos.length}</small>}</button>)}
     <dialog ref={dialog} className="photo-preview" aria-label="Salon photo">
       <button className="button" type="button" onClick={()=>dialog.current.close()}>Close</button>
       <Cover src={selected}/>
@@ -27,6 +29,7 @@ export function PhotoManager({salonId,branchId,done}){
   const path="/api/salons/"+salonId+"/photos";
   const url=(suffix="",params={})=>path+suffix+"?"+new URLSearchParams({...params,...(branchId?{branchId}:{})});
   const [config,configure]=useState(null),[items,set]=useState([]),[category,choose]=useState("Other");
+  const [saved,confirmSave]=useState(false);
   const [error,report]=useState(""),[progress,show]=useState(""),[pending,stage]=useState([]);
   const lock=useRef(false),urls=useRef(new Set());
   function load(){
@@ -63,7 +66,7 @@ export function PhotoManager({salonId,branchId,done}){
         set(await request(url("",params),{method:"POST",headers:{"Content-Type":"application/octet-stream"},body:row.file}));
         drop(row);
       }
-      done();
+      confirmSave(true);
     });
   }
   const picker=(text,id,camera=false)=><label className="pick">{text}
@@ -86,11 +89,94 @@ export function PhotoManager({salonId,branchId,done}){
   return <div className="salon-media">
     <h2>Cover photo</h2>{rows.length?tile(rows[0],0):picker("＋ Add cover photo")}
     <small>This photo appears on your Explore listing.</small>
-    <div className="line"><strong>Salon gallery</strong><small>{Math.max(rows.length-1,0)} photos</small></div>
+    <div className="line"><strong>Salon gallery</strong><small>{Math.max(rows.length-1,0)} {rows.length===2?"photo":"photos"}</small></div>
     <div className="gallery">{rows.slice(1).map((r,i)=>tile(r,i+1))}{picker("＋ Add photos")}</div>
     <div className="line">{picker("Camera",null,true)}<label>Category<select value={category} onChange={e=>choose(e.target.value)}>{config?.categories.map(c=><option key={c}>{c}</option>)}</select></label></div>
-    {progress&&<small role="status">{progress}</small>}
+    {progress?<small role="status">{progress}</small>:saved&&!pending.length&&<small role="status">Photos saved</small>}
     {error&&<><p role="alert">{error}</p><button disabled={!!progress} onClick={load}>Reload photos</button></>}
-    <button className="save" disabled={!config||!!progress} onClick={save}>{error&&pending.length?"Retry upload":"Save photos"}</button>
+    <button className="save" disabled={!config||!!progress} onClick={pending.length?save:done}>{error&&pending.length?"Retry upload":pending.length?"Save photos":"Done"}</button>
   </div>
+}
+
+export function PrivatePhoto({id}){
+  const [src,set]=useState("");
+  useEffect(()=>{
+    let active=true,url;
+    set("");
+    request("/api/profile-photos/"+id).then(blob=>{
+      if(active){url=URL.createObjectURL(blob);set(url)}
+    }).catch(()=>{});
+    return ()=>{active=false;if(url)URL.revokeObjectURL(url)};
+  },[id]);
+  return src?<img src={src} alt="Profile"/>:<span>◎</span>;
+}
+
+export function ProfilePhoto(){
+  const [id,set]=useState(),[file,pick]=useState(null),[preview,show]=useState("");
+  const [busy,lock]=useState(false),[error,report]=useState("");
+  const path="/api/me/photo";
+  useEffect(()=>{request(path).then(r=>set(r.id)).catch(e=>report(e.message))},[]);
+  useEffect(()=>{
+    if(!file){show("");return}
+    const url=URL.createObjectURL(file);show(url);
+    return ()=>URL.revokeObjectURL(url);
+  },[file]);
+  async function save(remove){
+    if(busy || (remove&&!window.confirm("Remove your profile photo?")))return;
+    lock(true);report("");
+    try{
+      const result=remove?await request(path+"/"+id,{method:"DELETE"}):
+        await request(path+(id?"?replace="+id:""),{method:"POST",body:file,headers:{"Content-Type":"application/octet-stream"}});
+      set(result.id);pick(null);
+    }catch(e){report(e.message)}finally{lock(false)}
+  }
+  return <fieldset className="image-controls" disabled={busy||id===undefined}>
+    <legend>Profile photo</legend>
+    {preview?<img src={preview} alt="Preview"/>:id&&<PrivatePhoto id={id}/>}
+    <label>{id?"Replace":"Choose photo"}<input type="file" accept="image/jpeg,image/png,image/webp" hidden onChange={e=>{
+      const next=e.target.files[0];e.target.value="";report("");
+      if(next?.size>5242880){pick(null);return report("Maximum size is 5 MB.")}
+      pick(next);
+    }}/></label>
+    {file?<><button type="button" onClick={()=>save(false)}>{busy?"Uploading…":error?"Retry upload":"Save photo"}</button>
+      <button type="button" onClick={()=>pick(null)}>Cancel</button></>:id&&<button type="button" onClick={()=>save(true)}>Remove</button>}
+    {error&&<small role="alert">{error}</small>}
+  </fieldset>;
+}
+
+export function ImageAdmin(){
+  const [stats,set]=useState(),[error,report]=useState("");
+  const path="/api/admin/images";
+  async function load(id){
+    report("");
+    try{
+      if(id && window.confirm("Remove this image permanently? This action is audited."))await request(path+"/"+id,{method:"DELETE"});
+      set(await request(path));
+    }catch(e){report(e.message)}
+  }
+  const owners=new Map();
+  for(const row of stats?.items||[]){
+    const key=row.salon_id||row.user_id||row.barber_id;
+    if(!owners.has(key))owners.set(key,[]);
+    owners.get(key).push(row);
+  }
+  return <details className="image-admin" onToggle={e=>{if(e.target===e.currentTarget&&e.target.open)load()}}>
+    <summary>Image storage & moderation</summary>
+    {error&&<p role="alert">{error}</p>}
+    {stats&&<>
+      <p>{stats.level.toUpperCase()} · Estimated usage {(stats.used/1e6).toFixed(2)} MB
+        {stats.project?" (includes configured Neon project snapshot)":" (application database only, excludes other branches)"}</p>
+      <p>{stats.items.length} PostgreSQL images · {stats.total} bytes · {stats.items.filter(r=>r.invalid).length} invalid</p>
+      {Array.from(owners,([key,rows])=><details key={key}><summary>{rows[0].category} · {key} · {rows.length} images</summary>
+        {rows.map(r=><details key={r.id}><summary>{r.invalid?"Invalid":r.size_bytes+" bytes"} · {r.id}</summary>
+          <ImageReview row={r}/><button onClick={()=>load(r.id)}>Remove image</button>
+        </details>)}</details>)}
+    </>}
+  </details>;
+}
+
+function ImageReview({row}){
+  const [open,set]=useState(false);
+  if(!open)return <button onClick={()=>set(true)}>Review</button>;
+  return row.category==="salon"?<Cover src={photoUrl(row.id)}/>:<PrivatePhoto id={row.id}/>;
 }

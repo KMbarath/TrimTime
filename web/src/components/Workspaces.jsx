@@ -7,7 +7,7 @@ import {ServiceCard,ServiceEditor} from "./ServiceEditor.jsx";
 import {Setup,NewBarber,BranchList,BranchForm} from "./OwnerSetup.jsx";
 import BusinessHours from "./BusinessHours.jsx";
 import SmartServices from "./SmartServices.jsx";
-import { PhotoManager, photoUrl, Cover } from "./Photos.jsx";
+import { ProfilePhoto, PrivatePhoto, ImageAdmin, PhotoManager, photoUrl, Cover } from "./Photos.jsx";
 import SalonWizard from "./SalonWizard.jsx";
 import SignIn from "./SignIn.jsx";
 import React, { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -1705,7 +1705,7 @@ function CustomerWorkspace({
                       <div className={`customer-salon-image ${imageUrl ? "" : "without-photo"}`}>
                         <button type="button" className="customer-salon-image-open" aria-label={`View ${location.name} details`} onClick={() => { setSelectedLocationId(key); setDetailLocationId(key); }}>
                           {imageUrl
-                            ? <Cover src={imageUrl} />
+                            ? <Cover thumbnail src={imageUrl} />
                             : null}
                         </button>
                         <button type="button" className={`customer-save-button ${isSaved ? "saved" : ""}`} aria-label={isSaved ? `Remove ${location.name} from Saved` : `Save ${location.name}`} aria-pressed={isSaved} disabled={busy} onClick={() => toggleSavedSalon(location.salonId)}>
@@ -1937,7 +1937,7 @@ function CustomerWorkspace({
                     }}
                   >
                     <div className={`saved-salon-photo${imageUrl ? "" : " without-photo"}`}>
-                      {imageUrl ? <Cover src={imageUrl} />
+                      {imageUrl ? <Cover thumbnail src={imageUrl} />
                         : <span aria-hidden="true">{(salon.name || "B").trim().slice(0, 1).toUpperCase()}</span>}
                     </div>
                     <div className="saved-salon-details">
@@ -3072,6 +3072,7 @@ function AccountWorkspace({
   return (
     <section className="workspace narrow-workspace profile-workspace">
       <div className="page-intro compact-intro"><div><h1>Profile</h1><p>Personal account</p></div></div>
+      <ProfilePhoto/>
       <Feedback error={profileError} success={profileFeedback} />
       <Feedback success={supportFeedback} />
       <Card className="profile-identity-card">
@@ -4104,6 +4105,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     let active = true;
     setTeamAvailability({});
     const refreshTeam = () => {
+      if(document.hidden || !navigator.onLine)return;
       Promise.all(barbers.map(async (barber) => {
         try {
           const details = page==="owner-schedules" && teamPage==="schedule" && barber.id===selectedScheduleBarberId;
@@ -5839,7 +5841,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
         const skills=item.serviceIds||item.skills||[];
         const photo=item.avatar?.startsWith("data:image/webp;base64,")?item.avatar:safeImageSource(item.photoUrl || item.imageUrl);
         return <button className="op-row staff-row" key={item.id} onClick={()=>{setScheduleBarberId(item.id);setPeriods([]);setShiftTab("Today");change("schedule")}}>
-          {photo?<img src={photo} alt=""/>:<i>{item.name.slice(0,1).toUpperCase()}</i>}
+          {item.photoId?<PrivatePhoto id={item.photoId}/>:photo?<img src={photo} alt=""/>:<i>{item.name.slice(0,1).toUpperCase()}</i>}
           <span>{item.name}<small>{skills.length?services.filter(s=>skills.includes(s.id)).map(s=>s.name).join(", ")||"No active skills":"All services"}</small>
           <em className={teamAvailability[item.id]}>{status(item)}</em></span><b>›</b>
         </button>;
@@ -6194,6 +6196,7 @@ function OwnerVisitDetails({record,delay,call,canCall,visit, reference, source, 
     if (!waiting) return;
     let current = true;
     async function check() {
+      if(document.hidden || !navigator.onLine)return;
       const results = await Promise.all(staff.map(async item => {
         try {
           const result = await request("/api/engine/barbers/" + encodeURIComponent(item.id) + "/availability-now");
@@ -6641,6 +6644,7 @@ function BarberWorkspace({ page, data, user, refresh, setPage, signOut, dataLoad
           <button type="button" role="tab" aria-selected="false" onClick={() => setSignOutConfirmOpen(true)}>Profile</button>
         </div>
         <Feedback error={error || scheduleError} success={success} />
+        <ProfilePhoto/>
         <AccountSecurity/>
         <Card className="barber-calendar-card">
           <div className="barber-calendar-title"><strong>December 2026</strong><div><button type="button" aria-label="Previous month">‹</button><button type="button" aria-label="Next month">›</button></div></div>
@@ -7548,6 +7552,7 @@ function AdminWorkspace({ page, overview, data, refresh, setPage, signOut, dataL
   return (
     <section className="workspace admin-workspace admin-overview">
       {header("Platform administration", "Platform overview & health", "Protected server counts and operational records.")}
+      <ImageAdmin/>
       <div className="admin-overview-grid">
         <Card className="admin-primary-metric"><span>Total salons</span><strong>{salons.length}</strong></Card>
         <Card className="admin-pending-metric"><span>Pending verification</span><strong>{pendingSalons}</strong></Card>

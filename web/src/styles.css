@@ -4756,3 +4756,10 @@ body, .app-shell, .main-column, .main-content { background-color:var(--cream); }
   .appointment-checkout :is(.booking-time-options button, .booking-date-options > button, .booking-date-more, .booking-mode-switch button) { font-size: 16px; }
   .appointment-checkout .booking-payment-choice > label { padding-inline: 12px; }
 }
+.image-controls,.image-admin { min-width:0; padding:12px; background:white; border:1px solid var(--line); border-radius:14px; overflow-wrap:anywhere; }
+.image-controls { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.image-controls img { width:64px; height:64px; border-radius:50%; object-fit:cover; }
+.image-controls :is(button,label),.image-admin button { background:var(--sandal); color:var(--navy); border:0; padding:10px; border-radius:10px; cursor:pointer; }
+.image-controls [role=alert] { color:#b42332; }
+.image-admin summary { cursor:pointer; padding:10px; }
+.image-admin img { display:block; max-width:100%; max-height:240px; }
