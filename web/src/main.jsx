@@ -113,7 +113,7 @@ const ownerPageIds = new Set([
   "owner-team",
   "owner-time-away",
   "owner-policy",
-  "owner-alerts", "owner-branches", "owner-help",
+  "owner-alerts", "owner-branches", "owner-branch-details", "owner-help",
   "owner-photos",
   "owner-salons",
   "owner-offers",
@@ -680,7 +680,7 @@ function App() {
               aria-current={activeNavigationPage === item.id ? "page" : undefined}
             >
               <span className="nav-index">{activeRole === "customer" ? <NavigationIcon id={item.id} /> : String(index + 1).padStart(2, "0")}</span>
-              <span>{activeRole === "customer" ? translate(customerLocale, item.label) : ["owner-setup", "owner-home", "owner-queue", "owner-appointments","owner-team","owner-schedules","owner-photos","owner-salons","owner-qr","owner-reports","owner-subscription","owner-more","owner-alerts","owner-branches","owner-help"].includes(currentPage) && item.id === "owner-home" ? "Home" : item.label}</span>
+              <span>{activeRole === "customer" ? translate(customerLocale, item.label) : ["owner-setup", "owner-home", "owner-queue", "owner-appointments","owner-team","owner-schedules","owner-photos","owner-salons","owner-qr","owner-reports","owner-subscription","owner-more","owner-alerts","owner-branches","owner-branch-details","owner-help"].includes(currentPage) && item.id === "owner-home" ? "Home" : item.label}</span>
             </button>
           ))}
         </nav>
@@ -731,7 +731,7 @@ function App() {
               }}
               aria-current={activeNavigationPage === item.id ? "page" : undefined}
             >
-              <span>{["customer", "owner", "staff"].includes(activeRole) ? <NavigationIcon id={item.id} /> : String(index + 1).padStart(2, "0")}</span>{activeRole === "customer" ? translate(customerLocale, item.label) : ["owner-setup", "owner-home", "owner-queue", "owner-appointments","owner-team","owner-schedules","owner-photos","owner-salons","owner-qr","owner-reports","owner-subscription","owner-more","owner-alerts","owner-branches","owner-help"].includes(currentPage) && item.id === "owner-home" ? "Home" : item.label}
+              <span>{["customer", "owner", "staff"].includes(activeRole) ? <NavigationIcon id={item.id} /> : String(index + 1).padStart(2, "0")}</span>{activeRole === "customer" ? translate(customerLocale, item.label) : ["owner-setup", "owner-home", "owner-queue", "owner-appointments","owner-team","owner-schedules","owner-photos","owner-salons","owner-qr","owner-reports","owner-subscription","owner-more","owner-alerts","owner-branches","owner-branch-details","owner-help"].includes(currentPage) && item.id === "owner-home" ? "Home" : item.label}
             </button>
           </React.Fragment>)}
         </nav>

@@ -134,6 +134,9 @@ test("owner application is customer-submitted and only super-admin approval crea
   const ownerSalons = await api("GET", "/api/me/salons", undefined, customer.body.token);
   assert.equal(ownerSalons.status, 200);
   assert.ok(ownerSalons.body.some((salon) => salon.id === approved.body.salonId));
+  const approvedSalon = ownerSalons.body.find((salon) => salon.id === approved.body.salonId);
+  assert.equal(approvedSalon.businessPhone, application.businessPhone);
+  assert.equal(approvedSalon.businessEmail, application.businessEmail);
 });
 
 test("self-service salon setup persists owner access, preserves pending applications, and activates only when ready", async () => {
@@ -210,6 +213,64 @@ test("self-service salon setup persists owner access, preserves pending applicat
   assert.equal(ownerSalons.body[0].id, created.salon.id);
   assert.equal(ownerSalons.body[0].membershipRole, "owner");
   assert.equal(ownerSalons.body[0].status, "pending");
+
+  const updatedProfile = await api("PATCH", `/api/me/salons/${created.salon.id}/profile`, {
+    name: "  Refreshed Salon Name  ",
+    description: "Careful cuts and everyday grooming.",
+    businessPhone: "+919876543210",
+    businessEmail: "  CONTACT@EXAMPLE.TEST ",
+  }, customer.body.token, { "X-TrimTime-Workspace": "owner" });
+  assert.equal(updatedProfile.status, 200);
+  assert.equal(updatedProfile.body.name, "Refreshed Salon Name");
+  assert.equal(updatedProfile.body.description, "Careful cuts and everyday grooming.");
+  assert.equal(updatedProfile.body.businessPhone, "+919876543210");
+  assert.equal(updatedProfile.body.businessEmail, "contact@example.test");
+  assert.equal((await api("PATCH", `/api/me/salons/${created.salon.id}/profile`, {
+    name: "x", description: "",
+  }, customer.body.token, { "X-TrimTime-Workspace": "owner" })).status, 400);
+  assert.equal((await api("PATCH", `/api/me/salons/${created.salon.id}/profile`, {
+    name: "Valid Name", description: "x".repeat(301),
+  }, customer.body.token, { "X-TrimTime-Workspace": "owner" })).status, 400);
+  assert.equal((await api("PATCH", `/api/me/salons/${created.salon.id}/profile`, {
+    name: "Valid Name", businessPhone: "not a phone",
+  }, customer.body.token, { "X-TrimTime-Workspace": "owner" })).status, 400);
+  assert.equal((await api("PATCH", `/api/me/salons/${created.salon.id}/profile`, {
+    name: "Valid Name", businessEmail: "not-an-email",
+  }, customer.body.token, { "X-TrimTime-Workspace": "owner" })).status, 400);
+  const clearedContact = await api("PATCH", `/api/me/salons/${created.salon.id}/profile`, {
+    name: "Refreshed Salon Name", businessPhone: "", businessEmail: "",
+  }, customer.body.token, { "X-TrimTime-Workspace": "owner" });
+  assert.equal(clearedContact.status, 200);
+  assert.equal(clearedContact.body.businessPhone, null);
+  assert.equal(clearedContact.body.businessEmail, null);
+  const restoredContact = await api("PATCH", `/api/me/salons/${created.salon.id}/profile`, {
+    name: "Refreshed Salon Name",
+    businessPhone: "+919876543210",
+    businessEmail: "contact@example.test",
+  }, customer.body.token, { "X-TrimTime-Workspace": "owner" });
+  assert.equal(restoredContact.status, 200);
+  const outsider = await api("POST", "/api/auth/dev-login", {
+    phone: "+19990000998", role: "customer",
+  });
+  assert.equal((await api("PATCH", `/api/me/salons/${created.salon.id}/profile`, {
+    name: "Unauthorized Name", description: "",
+  }, outsider.body.token, { "X-TrimTime-Workspace": "owner" })).status, 403);
+  const reauthenticated = await api("POST", "/api/auth/dev-login", {
+    phone: customer.body.user.phone, role: "customer",
+  });
+  const persistedProfile = await api("GET", "/api/me/salons", undefined, reauthenticated.body.token, {
+    "X-TrimTime-Workspace": "owner",
+  });
+  assert.equal(persistedProfile.body.find(item => item.id === created.salon.id).name, "Refreshed Salon Name");
+  assert.equal(persistedProfile.body.find(item => item.id === created.salon.id).description,
+    "Careful cuts and everyday grooming.");
+  assert.equal(persistedProfile.body.find(item => item.id === created.salon.id).businessPhone, "+919876543210");
+  assert.equal(persistedProfile.body.find(item => item.id === created.salon.id).businessEmail, "contact@example.test");
+  const salonListing = await api("GET", `/api/salons?salonId=${created.salon.id}`, undefined,
+    reauthenticated.body.token, { "X-TrimTime-Workspace": "owner" });
+  assert.equal(salonListing.status, 200);
+  assert.equal(Object.hasOwn(salonListing.body[0], "businessPhone"), false);
+  assert.equal(Object.hasOwn(salonListing.body[0], "businessEmail"), false);
 
   const forbiddenLocationUpdate = await api("PATCH", `/api/me/salons/${created.salon.id}/location`, {
     latitude: 12.98, longitude: 77.60, branchId: created.branch.id,

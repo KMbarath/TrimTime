@@ -6,7 +6,7 @@ export function Cover({src, fallbackLabel="T", thumbnail=false}){
   const [failed,fail]=useState("");
   const small=thumbnail && src?.startsWith(API_BASE_URL+"/api/photos/") ? src+"?size=thumb" : null;
   const url=small && failed!==small ? small : src;
-  return src && src!==failed ? <img loading="lazy" alt="" src={url} onError={()=>fail(url)}/> : <span className="salon-detail-hero-fallback">{fallbackLabel}</span>;
+  return src && src!==failed ? <img loading="lazy" alt="" src={url} onError={()=>fail(url)}/> : <span className="salon-detail-hero-fallback photo-manager-fallback">{fallbackLabel}</span>;
 }
 
 export function PhotoStrip({location,imageUrl}){
@@ -17,7 +17,7 @@ export function PhotoStrip({location,imageUrl}){
   return <div className="salon-detail-hero photo-strip">
     {!photos.length && <Cover fallbackLabel={fallbackLabel}/>}
     {photos.map((src,i)=><button type="button" key={src} aria-label={"View photo "+(i+1)} onClick={()=>{select(src);dialog.current.showModal();}}>
-      <Cover thumbnail src={src} fallbackLabel={fallbackLabel}/>{photos.length>1&&<small>{i+1} / {photos.length}</small>}</button>)}
+      <Cover src={src} fallbackLabel={fallbackLabel}/>{photos.length>1&&<small>{i+1} / {photos.length}</small>}</button>)}
     <dialog ref={dialog} className="photo-preview" aria-label="Salon photo">
       <button className="button" type="button" onClick={()=>dialog.current.close()}>Close</button>
       <Cover src={selected}/>
@@ -28,7 +28,7 @@ export function PhotoStrip({location,imageUrl}){
 export function PhotoManager({salonId,branchId,done}){
   const path="/api/salons/"+salonId+"/photos";
   const url=(suffix="",params={})=>path+suffix+"?"+new URLSearchParams({...params,...(branchId?{branchId}:{})});
-  const [config,configure]=useState(null),[items,set]=useState([]),[category,choose]=useState("Other");
+  const [config,configure]=useState(null),[items,set]=useState([]);
   const [saved,confirmSave]=useState(false);
   const [error,report]=useState(""),[progress,show]=useState(""),[pending,stage]=useState([]);
   const lock=useRef(false),urls=useRef(new Set());
@@ -48,7 +48,7 @@ export function PhotoManager({salonId,branchId,done}){
     report("");
     if(replace)pending.filter(r=>r.replace===replace).forEach(drop);
     const batch=files.map(file=>{
-      const src=URL.createObjectURL(file);urls.current.add(src);return {src,file,replace,category};
+      const src=URL.createObjectURL(file);urls.current.add(src);return {src,file,replace,category:"Other"};
     });
     stage(rows=>[...rows,...batch]);
   }
@@ -75,23 +75,33 @@ export function PhotoManager({salonId,branchId,done}){
   const rows=[...items.map(item=>({...item,preview:pending.find(r=>r.replace===item.id)})),...pending.filter(r=>!r.replace).map(preview=>({preview}))];
   function tile({id,preview},i){
     const change=position=>run(async()=>set(await request(url("/"+id),position===null?{method:"DELETE"}:{method:"PATCH",body:JSON.stringify({position})})));
-    return <div className="tile" key={id||preview.src}>
+    return <div className={`tile ${i === 0 ? "cover-tile" : "gallery-tile"}`} key={id||preview.src}>
       <Cover src={preview?.src||photoUrl(id)}/>
-      {preview?<button disabled={!!progress} onClick={()=>drop(preview)}>Remove preview</button>:<details><summary>Edit photo</summary>
+      {preview?<button type="button" disabled={!!progress} onClick={()=>drop(preview)}>Remove preview</button>:i===0
+        ? <fieldset className="photo-actions cover-photo-actions" disabled={!!progress}>
+          {picker("Replace",id)}
+          <button type="button" onClick={()=>window.confirm("Delete this saved photo?")&&change(null)}>Remove</button>
+        </fieldset>
+        : <details className="photo-actions"><summary>Edit photo</summary>
       <fieldset disabled={!!progress}>{picker("Replace",id)}
-        {i>0&&<button onClick={()=>change(0)}>Set as cover</button>}
-        {i>1&&<button onClick={()=>change(i-1)}>Earlier</button>}
-        {i<items.length-1&&<button onClick={()=>change(i+1)}>Later</button>}
-        <button onClick={()=>window.confirm("Delete this saved photo?")&&change(null)}>Remove</button>
+        {i>0&&<button type="button" onClick={()=>change(0)}>Set as cover</button>}
+        {i>1&&<button type="button" onClick={()=>change(i-1)}>Earlier</button>}
+        {i<items.length-1&&<button type="button" onClick={()=>change(i+1)}>Later</button>}
+        <button type="button" onClick={()=>window.confirm("Delete this saved photo?")&&change(null)}>Remove</button>
       </fieldset></details>}
     </div>
   }
   return <div className="salon-media">
-    <h2>Cover photo</h2>{rows.length?tile(rows[0],0):picker("＋ Add cover photo")}
-    <small>This photo appears on your Explore listing.</small>
-    <div className="line"><strong>Salon gallery</strong><small>{Math.max(rows.length-1,0)} {rows.length===2?"photo":"photos"}</small></div>
-    <div className="gallery">{rows.slice(1).map((r,i)=>tile(r,i+1))}{picker("＋ Add photos")}</div>
-    <div className="line">{picker("Camera",null,true)}<label>Category<select value={category} onChange={e=>choose(e.target.value)}>{config?.categories.map(c=><option key={c}>{c}</option>)}</select></label></div>
+    <section className="cover-photo-section">
+      <h2>Cover photo</h2>
+      {rows.length?tile(rows[0],0):<div className="cover-empty">{picker("＋ Add cover photo")}</div>}
+      <small>This photo appears on your Explore listing.</small>
+    </section>
+    <section className="salon-gallery-section" aria-label="Salon gallery">
+      <div className="photo-section-heading"><strong>Salon gallery</strong><small>{Math.max(rows.length-1,0)} {rows.length===2?"photo":"photos"}</small></div>
+      <div className="gallery">{rows.slice(1).map((r,i)=>tile(r,i+1))}{picker("＋ Add photos")}</div>
+    </section>
+    <div className="photo-upload-options">{picker("Camera",null,true)}</div>
     {progress?<small role="status">{progress}</small>:saved&&!pending.length&&<small role="status">Photos saved</small>}
     {error&&<><p role="alert">{error}</p><button disabled={!!progress} onClick={load}>Reload photos</button></>}
     <button className="save" disabled={!config||!!progress} onClick={pending.length?save:done}>{error&&pending.length?"Retry upload":pending.length?"Save photos":"Done"}</button>

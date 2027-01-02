@@ -355,6 +355,7 @@ export function buildJsonDiscoveryLocations(data, at = new Date()) {
         salonId: salon.id,
         branchId,
         name: salon.name,
+        description: salon.description || "",
         branchName: branch?.name || salon.name,
         address: branch?.address || salon.address || "",
         locality: branch?.locality || salon.locality || "",

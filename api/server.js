@@ -482,6 +482,44 @@ function normalizeSelfSalonSetup(input) {
   return { name, address, locality: locality || null, city: city || null, pinCode: pinCode || null, ...coordinates };
 }
 
+function normalizeSalonProfile(input) {
+  assert(input && typeof input === "object" && !Array.isArray(input),
+    "Salon profile details are required", 400);
+  assert(typeof input.name === "string", "Salon name is required", 400);
+  const name = input.name.trim();
+  assert(name.length >= 2 && name.length <= 120, "Salon name must be between 2 and 120 characters", 400);
+  let description;
+  if (Object.hasOwn(input, "description")) {
+    assert(input.description === null || typeof input.description === "string",
+      "Salon description must be text", 400);
+    description = (input.description || "").trim();
+    assert(description.length <= 300, "Salon description must be 300 characters or fewer", 400);
+  }
+  let businessPhone;
+  if (Object.hasOwn(input, "businessPhone")) {
+    assert(input.businessPhone === null || typeof input.businessPhone === "string",
+      "Business phone must be text", 400);
+    const rawPhone = (input.businessPhone || "").trim();
+    businessPhone = rawPhone ? normalizePhone(rawPhone, devAuth) : null;
+  }
+  let businessEmail;
+  if (Object.hasOwn(input, "businessEmail")) {
+    assert(input.businessEmail === null || typeof input.businessEmail === "string",
+      "Business email must be text", 400);
+    businessEmail = (input.businessEmail || "").trim().toLowerCase();
+    assert(!businessEmail || (businessEmail.length <= 254
+      && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(businessEmail)),
+    "Business email is invalid", 400);
+    businessEmail ||= null;
+  }
+  return {
+    name,
+    ...(description !== undefined ? { description } : {}),
+    ...(businessPhone !== undefined ? { businessPhone } : {}),
+    ...(businessEmail !== undefined ? { businessEmail } : {}),
+  };
+}
+
 function refreshJsonSalonReadiness(data, salonId) {
   const salon = (data.salons || []).find((item) => item.id === salonId);
   if (!salon || salon.status === "restricted") return;
@@ -551,7 +589,7 @@ async function create(collection, req, res, extra = {}) {
 
 function publicRecord(collection, item) {
   if (collection === "salons") {
-    const { ownerId, ownerUserId, ...safe } = item;
+    const { ownerId, ownerUserId, businessPhone, businessEmail, business_phone, business_email, ...safe } = item;
     return safe;
   }
   if (collection === "barbers") {
@@ -1819,8 +1857,13 @@ app.get("/api/me/salons", get(async (req, res) => {
     return res.json(result.rows.map((row) => {
       const membership = membershipBySalon.get(row.id);
       const branch = branchById.get(membership?.branch_id);
+      const salon = apiRow(row);
+      if (membership?.role !== "owner") {
+        delete salon.businessPhone;
+        delete salon.businessEmail;
+      }
       return {
-        ...apiRow(row),
+        ...salon,
         branchId: membership?.branch_id || null,
         membershipRole: membership?.role || "super_admin",
         branchName: branch?.name || null,
@@ -1843,6 +1886,10 @@ app.get("/api/me/salons", get(async (req, res) => {
     const branch = (data.branches || []).find((item) => item.id === membership?.branch_id);
     return {
       ...publicRecord("salons", salon),
+      ...(membership?.role === "owner" ? {
+        businessPhone: salon.businessPhone || "",
+        businessEmail: salon.businessEmail || "",
+      } : {}),
       branchId: membership?.branch_id || membership?.branchId || null,
       membershipRole: membership?.role || "super_admin",
       branchName: branch?.name || null,
@@ -2779,6 +2826,48 @@ app.post("/api/admin/payment-reconciliation/:id/refund", get(async (req, res) =>
   }));
 }));
 
+app.patch("/api/barbers/:id", get(async (req, res) => {
+  assert(req.auth.role === "owner", "Salon owner access required", 403);
+  assert(req.body?.active === false, "A barber can only be removed from the active team", 400);
+  if (postgresMode) {
+    const found = await pgRepositories.pool.query(
+      "SELECT salon_id,branch_id FROM barbers WHERE id=$1",
+      [req.params.id],
+    );
+    assert(found.rowCount, "Barber not found", 404);
+    await authorizeSalon(req, found.rows[0].salon_id, ["owner"], found.rows[0].branch_id || null);
+    const removed = await pgRepositories.barbers.deactivate(req.params.id, req.auth.id);
+    await refreshPgSalonReadiness(found.rows[0].salon_id);
+    return res.json(apiRow(removed));
+  }
+
+  const removed = await mutate(async () => {
+    const data = await readData();
+    const barber = (data.barbers || []).find(item => item.id === req.params.id);
+    assert(barber, "Barber not found", 404);
+    await authorizeSalon(req, barber.salonId, ["owner"], barber.branchId || null);
+    assert(barber.active !== false, "Barber is already removed from the team", 409);
+    const appointment = (data.appointments || []).find(item =>
+      item.salonId === barber.salonId && item.barberId === barber.id
+      && !TERMINAL_VISIT_STATUSES.includes(item.status)
+      && Date.parse(item.startsAt || item.startAt || item.starts_at) > Date.now());
+    assert(!appointment, "Reassign or cancel this barber's future appointments before removing them", 409);
+    const visit = (data.visits || []).find(item =>
+      item.salonId === barber.salonId && item.assignedBarberId === barber.id
+      && ACTIVE_VISIT_STATUSES.includes(item.status));
+    assert(!visit, "Complete or reassign this barber's active visits before removing them", 409);
+    barber.active = false;
+    barber.updatedAt = now();
+    data.salonMembers = (data.salonMembers || []).filter(item =>
+      !(item.salonId === barber.salonId && item.userId === barber.userId && item.role === "barber"));
+    audit(data, req.auth.id, "barber_removed", "barber", barber.id, { historyPreserved: true });
+    refreshJsonSalonReadiness(data, barber.salonId);
+    await writeData(data);
+    return { id: barber.id, active: false };
+  });
+  res.json(removed);
+}));
+
 if (!postgresMode) {
   for (const collection of ["salons", "services", "barbers"]) {
     app.get(`/api/${collection}`, get(async (req,res)=>{
@@ -2814,6 +2903,26 @@ if (!postgresMode) {
     audit(data, req.auth.id, "admin_salon_created", "salon", item.id, {});
     await writeData(data);
     res.status(201).json(item);
+  }));
+  app.patch("/api/me/salons/:salonId/profile", get(async (req, res) => {
+    assert(req.auth.role === "owner", "Salon owner access required", 403);
+    const updates = normalizeSalonProfile(req.body);
+    await authorizeSalon(req, req.params.salonId, ["owner"]);
+    const updated = await mutate(async () => {
+      const data = await readData();
+      const salon = (data.salons || []).find((item) => item.id === req.params.salonId);
+      assert(salon, "Salon not found", 404);
+      salon.name = updates.name;
+      if (updates.description !== undefined) salon.description = updates.description;
+      if (updates.businessPhone !== undefined) salon.businessPhone = updates.businessPhone;
+      if (updates.businessEmail !== undefined) salon.businessEmail = updates.businessEmail;
+      salon.updatedAt = now();
+      audit(data, req.auth.id, "salon_profile_updated", "salon", salon.id,
+        { changedFields: Object.keys(updates) });
+      await writeData(data);
+      return salon;
+    });
+    res.json(updated);
   }));
   for (const collection of ["services", "barbers"]) {
     app.post(`/api/${collection}`, get(async (req, res) => {
@@ -2948,6 +3057,43 @@ if (!postgresMode) {
     }
     if (!result.rowCount) return res.status(409).json({error:"Duplicate salon"});
     res.status(201).json(apiRow(result.rows[0]));
+  }));
+  app.patch("/api/me/salons/:salonId/profile", get(async (req, res) => {
+    assert(req.auth.role === "owner", "Salon owner access required", 403);
+    const updates = normalizeSalonProfile(req.body);
+    await authorizeSalon(req, req.params.salonId, ["owner"]);
+    const client = await pgRepositories.pool.connect();
+    let updated;
+    try {
+      await client.query("BEGIN");
+      const result = await client.query(
+        `UPDATE salons SET
+           name=$1,
+           description=COALESCE($2,description),
+           business_phone=CASE WHEN $3 THEN $4 ELSE business_phone END,
+           business_email=CASE WHEN $5 THEN $6 ELSE business_email END,
+           updated_at=now()
+         WHERE id=$7 RETURNING *`,
+        [updates.name, updates.description ?? null,
+          Object.hasOwn(updates, "businessPhone"), updates.businessPhone ?? null,
+          Object.hasOwn(updates, "businessEmail"), updates.businessEmail ?? null,
+          req.params.salonId],
+      );
+      assert(result.rowCount, "Salon not found", 404);
+      updated = result.rows[0];
+      await client.query(
+        `INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details)
+         VALUES(gen_random_uuid(),$1,$2,'salon_profile_updated','salon',$1,$3)`,
+        [req.params.salonId, req.auth.id, { changedFields: Object.keys(updates) }],
+      );
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+    res.json(apiRow(updated));
   }));
   app.post("/api/services", get(async (req,res) => {
     await authorizeSalon(req, req.body.salonId, ["owner", "staff"], req.body.branchId || null);
@@ -4707,10 +4853,12 @@ app.patch("/api/admin/onboarding/applications/:id/status", get(async (req, res) 
       let salonId = application.salon_id;
       if (req.body.status === "approved") {
         const salon = await client.query(
-          `INSERT INTO salons(id,name,address,timezone,status,latitude,longitude,locality,city,pin_code,created_at)
-           VALUES(gen_random_uuid(),$1,$2,'Asia/Kolkata','active',$3,$4,$5,$6,$7,now()) RETURNING id`,
+          `INSERT INTO salons(id,name,address,timezone,status,latitude,longitude,locality,city,pin_code,
+                              business_phone,business_email,created_at)
+           VALUES(gen_random_uuid(),$1,$2,'Asia/Kolkata','active',$3,$4,$5,$6,$7,$8,$9,now()) RETURNING id`,
           [application.salon_name, application.address, application.latitude,
-            application.longitude, application.locality, application.city, application.pin_code],
+            application.longitude, application.locality, application.city, application.pin_code,
+            application.business_phone, application.business_email],
         );
         salonId = salon.rows[0].id;
         const branch = await client.query(
@@ -4762,6 +4910,8 @@ app.patch("/api/admin/onboarding/applications/:id/status", get(async (req, res) 
         locality: application.locality,
         city: application.city,
         pinCode: application.pinCode,
+        businessPhone: application.businessPhone || null,
+        businessEmail: application.businessEmail || null,
         latitude: application.latitude,
         longitude: application.longitude,
         timezone: "Asia/Kolkata",

@@ -84,6 +84,9 @@ export function PaymentSettings({ settings, back, save, busy, feedback }) {
 
 const glyphs={
   shop:"M3 10v11h18V10M2 9l3-6h14l3 6q-2 4-5 1-2 3-5 0-3 3-5 0-3 3-5-1M9 21v-6h6v6",
+  pin:"M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z M12 10a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z",
+  clock:"M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20ZM12 6v6l4 2",
+  branch:"M3 3v18M3 6h12l-2-2m2 2-2 2M3 18h12l-2-2m2 2-2 2",
   team:"M14 21a6 6 0 0 0-12 0M12 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M16 4a4 4 0 0 1 0 8m0 3q6 0 6 6",
   offer:"M4 20L20 4M10 7a3 3 0 1 1-6 0 3 3 0 1 1 6 0M20 17a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
   photo:"M3 3h18v18H3zM3 16l6-6 10 11M17 8a1 1 0 1 1-2 0 1 1 0 1 1 2 0",
@@ -103,15 +106,19 @@ function Icon({name}){
 function MenuRow({icon,title,hint,onClick}){
   return <button className="biz-row" onClick={onClick}><i><Icon name={icon}/></i><span>{title}{hint&&<small>{hint}</small>}</span></button>;
 }
-export function OwnerMenu({salon,go,switchMode,signOut}){
+export function OwnerMenu({salon,go,switchMode,signOut,openSettings}){
   const owner=salon?.membershipRole==="owner";
   const groups=[
     ["Business management",[
+      owner&&["shop","Edit salon profile","Name and customer-facing description","salons"],
+      owner&&["pin","Location & address","Update the salon map pin",()=>openSettings("location")],
+      owner&&["clock","Business hours","Set weekly opening hours",()=>openSettings("hours")],
+      owner&&["branch","Branches","Manage salon locations","branches"],
       ["cut","Services","Manage pricing and duration","team"],
       ["team","Team","Barbers and working schedules","schedules"],
       owner&&["offer","Combo offers","Bundles and discounts","offers"],
       owner&&["photo","Salon photos","Cover and gallery","photos"],
-      ["settings","Business settings","Hours, branches and capacity","salons"]]],
+    ]],
     ["Business tools",[
       ["qr","QR & queue display","Walk-ins and live tokens","qr"],
       owner&&["wallet","Finance","Earnings and transactions","reports"],

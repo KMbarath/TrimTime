@@ -131,6 +131,7 @@ test("JSON discovery uses branch coordinates, published hours and live barber sc
     salons: [{
       id: "salon",
       name: "TrimTime",
+      description: "Quality cuts and grooming.",
       status: "active",
       timezone: "Asia/Kolkata",
       imageUrl: "https://images.pexels.com/salon.jpg",
@@ -153,6 +154,7 @@ test("JSON discovery uses branch coordinates, published hours and live barber sc
   };
   const [location] = buildJsonDiscoveryLocations(data, at);
   assert.equal(location.id, "branch");
+  assert.equal(location.description, "Quality cuts and grooming.");
   assert.equal(location.isOpen, false);
   assert.equal(location.availableBarberCount, 1);
   assert.equal(location.waitMinutes, 30);

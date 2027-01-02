@@ -831,3 +831,60 @@ test("owner can call the next visit after it has been assigned",async()=>{
   const saved=JSON.parse(await fs.readFile(dataFile,"utf8")).visits.find(item=>item.id===visit.id);
   assert.ok(saved.calledAt);
 });
+
+test("owner can remove a barber after commitments are resolved while preserving history", async () => {
+  const created = await api("POST", "/api/barbers", {
+    id: "BARBER-LEFT",
+    salonId: "SALON",
+    name: "Departed barber",
+    serviceIds: ["CUT"],
+  }, staff);
+  assert.equal(created.status, 201);
+
+  const data = JSON.parse(await fs.readFile(dataFile, "utf8"));
+  const barber = data.barbers.find(item => item.id === "BARBER-LEFT");
+  barber.userId = "FORMER-BARBER-USER";
+  data.salonMembers ||= [];
+  data.salonMembers.push({ salonId: "SALON", userId: barber.userId, role: "barber" });
+  data.appointments.push({
+    id: "BARBER-FUTURE-APPOINTMENT",
+    salonId: "SALON",
+    barberId: barber.id,
+    startsAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+    status: "requested",
+  });
+  data.visits.push(
+    { id: "BARBER-ACTIVE-VISIT", salonId: "SALON", assignedBarberId: barber.id, status: "waiting" },
+    { id: "BARBER-HISTORY", salonId: "SALON", assignedBarberId: barber.id, status: "completed" },
+  );
+  await fs.writeFile(dataFile, JSON.stringify(data, null, 2));
+
+  const customerLogin = await api("POST", "/api/auth/dev-login", {
+    phone: "+19990000063", role: "customer",
+  }, {});
+  assert.equal(customerLogin.status, 200);
+  assert.equal((await api("PATCH", "/api/barbers/BARBER-LEFT", { active: false }, {
+    authorization: `Bearer ${customerLogin.body.token}`,
+  })).status, 403);
+  assert.equal((await api("PATCH", "/api/barbers/BARBER-LEFT", { active: false }, staff)).status, 409);
+
+  const afterAppointmentCancellation = JSON.parse(await fs.readFile(dataFile, "utf8"));
+  afterAppointmentCancellation.appointments.find(item => item.id === "BARBER-FUTURE-APPOINTMENT").status = "cancelled";
+  await fs.writeFile(dataFile, JSON.stringify(afterAppointmentCancellation, null, 2));
+  assert.equal((await api("PATCH", "/api/barbers/BARBER-LEFT", { active: false }, staff)).status, 409);
+
+  const afterVisitCompletion = JSON.parse(await fs.readFile(dataFile, "utf8"));
+  afterVisitCompletion.visits.find(item => item.id === "BARBER-ACTIVE-VISIT").status = "completed";
+  await fs.writeFile(dataFile, JSON.stringify(afterVisitCompletion, null, 2));
+  const removed = await api("PATCH", "/api/barbers/BARBER-LEFT", { active: false }, staff);
+  assert.equal(removed.status, 200);
+  assert.equal(removed.body.active, false);
+
+  const saved = JSON.parse(await fs.readFile(dataFile, "utf8"));
+  assert.equal(saved.barbers.find(item => item.id === "BARBER-LEFT").active, false);
+  assert.ok(saved.appointments.some(item => item.id === "BARBER-FUTURE-APPOINTMENT" && item.barberId === "BARBER-LEFT"));
+  assert.ok(saved.visits.some(item => item.id === "BARBER-HISTORY" && item.assignedBarberId === "BARBER-LEFT"));
+  assert.equal(saved.salonMembers.some(item => item.userId === "FORMER-BARBER-USER" && item.role === "barber"), false);
+  const publicBarbers = await api("GET", "/api/barbers?salonId=SALON", undefined, {});
+  assert.equal(publicBarbers.body.some(item => item.id === "BARBER-LEFT"), false);
+});

@@ -109,6 +109,7 @@ export default function SalonDetailsSheet({
         <div className="salon-detail-content">
         <div className="salon-detail-summary">
           <h2>{location.name}</h2>
+          {location.description && <p className="salon-detail-description">{location.description}</p>}
           <p>
             <span className="salon-detail-rating">
               {location.rating !== null && location.rating !== undefined

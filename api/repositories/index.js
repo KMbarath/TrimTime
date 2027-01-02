@@ -1,7 +1,7 @@
 import {postgresImages} from "../image-store.js";
 import {lockSalon,enqueue} from "../appointment-lifecycle.js";
 import {pgCapacity,checkPgVisit} from "../capacity.js";
-import {APPOINTMENT_SLOT_INTERVAL_MINUTES,validateTransition} from "../scheduling.js";
+import {ACTIVE_VISIT_STATUSES,APPOINTMENT_SLOT_INTERVAL_MINUTES,validateTransition} from "../scheduling.js";
 import pg from "pg";
 import { databasePoolOptions } from "../config.js";
 
@@ -318,6 +318,7 @@ export function createRepositories(databaseUrl, options = {}) {
         `SELECT s.id::text AS "salonId",
                 b.id::text AS "branchId",
                 s.name,
+                s.description,
                 COALESCE(b.name,s.name) AS "branchName",
                 COALESCE(b.address,s.address) AS address,
                 COALESCE(b.locality,s.locality) AS locality,
@@ -527,6 +528,50 @@ export function createRepositories(databaseUrl, options = {}) {
           else for(const h of record.schedules||[])await client.query("INSERT INTO barber_schedules(barber_id,weekday,starts_at,ends_at) VALUES($1,$2,$3,$4)",[barber,h.weekday,h.startsAt,h.endsAt]);
         }
         return saved;
+      }),
+      deactivate: (barberId, actorId) => transaction(async client => {
+        const found = await client.query("SELECT salon_id FROM barbers WHERE id=$1", [barberId]);
+        if (!found.rowCount) throw Object.assign(new Error("Barber not found"), { status: 404 });
+        const salonId = found.rows[0].salon_id;
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`salon:${salonId}:queue`]);
+        const locked = await client.query(
+          "SELECT id,salon_id,user_id,active FROM barbers WHERE id=$1 FOR UPDATE",
+          [barberId],
+        );
+        if (!locked.rowCount) throw Object.assign(new Error("Barber not found"), { status: 404 });
+        const barber = locked.rows[0];
+        if (!barber.active) throw Object.assign(new Error("Barber is already removed from the team"), { status: 409 });
+        const appointment = await client.query(
+          `SELECT id FROM appointments WHERE barber_id=$1 AND starts_at>now()
+           AND status NOT IN ('completed','cancelled','no_show') LIMIT 1`,
+          [barberId],
+        );
+        if (appointment.rowCount) {
+          throw Object.assign(new Error("Reassign or cancel this barber's future appointments before removing them"), { status: 409 });
+        }
+        const visit = await client.query(
+          "SELECT id FROM visits WHERE assigned_barber_id=$1 AND status=ANY($2::text[]) LIMIT 1",
+          [barberId, ACTIVE_VISIT_STATUSES],
+        );
+        if (visit.rowCount) {
+          throw Object.assign(new Error("Complete or reassign this barber's active visits before removing them"), { status: 409 });
+        }
+        const updated = await client.query(
+          "UPDATE barbers SET active=false,updated_at=now() WHERE id=$1 RETURNING *",
+          [barberId],
+        );
+        if (barber.user_id) {
+          await client.query(
+            "DELETE FROM salon_members WHERE salon_id=$1 AND user_id=$2 AND role='barber'",
+            [salonId, barber.user_id],
+          );
+        }
+        await client.query(
+          `INSERT INTO audit_logs(id,salon_id,actor_id,action,resource_type,resource_id,details)
+           VALUES(gen_random_uuid(),$1,$2,'barber_removed','barber',$3,'{"historyPreserved":true}')`,
+          [salonId, actorId, barberId],
+        );
+        return updated.rows[0];
       }),
     },
     schedules: {

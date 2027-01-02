@@ -1724,6 +1724,7 @@ function CustomerWorkspace({
                               : <small>Not yet rated</small>}
                           </span>
                         </div>
+                        {location.description && <p className="customer-salon-description">{location.description}</p>}
                         {area && <div className="explore-area">
                           <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="2.5"/></svg>
                           <span>{area}</span>
@@ -3072,7 +3073,6 @@ function AccountWorkspace({
   return (
     <section className="workspace narrow-workspace profile-workspace">
       <div className="page-intro compact-intro"><div><h1>Profile</h1><p>Personal account</p></div></div>
-      <ProfilePhoto/>
       <Feedback error={profileError} success={profileFeedback} />
       <Feedback success={supportFeedback} />
       <Card className="profile-identity-card">
@@ -3339,7 +3339,16 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
   }, [page]);
   const [settingsEditor, editSettings] = useState("");
 
-  useEffect(() => { editSettings(""); }, [page,salonId]);
+  useEffect(() => { editSettings(page === "owner-branch-details" ? "profile" : ""); }, [page,salonId]);
+  const [salonProfileDraft, setSalonProfileDraft] = useState({
+    name: "", description: "", businessPhone: "", businessEmail: "",
+  });
+  const [salonProfileSaved, setSalonProfileSaved] = useState(null);
+  const [salonProfileLoading, setSalonProfileLoading] = useState(false);
+  const [salonProfileSaving, setSalonProfileSaving] = useState(false);
+  const [salonProfileError, setSalonProfileError] = useState("");
+  const [salonProfileSuccess, setSalonProfileSuccess] = useState("");
+  const salonProfileSaveLock = useRef(false);
   const [ownerReportTab, setOwnerReportTab] = useState("overview");
   const [financeRange,setFinanceRange] = useState("Month");
   const [ownerPaymentSettings, setOwnerPaymentSettings] = useState(null);
@@ -3428,6 +3437,65 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
 
   const salons = data.salons || [];
   const salon = salons.find((item) => item.id === salonId);
+  const salonProfileDirty = !!salonProfileSaved
+    && (salonProfileDraft.name !== salonProfileSaved.name
+      || salonProfileDraft.description !== salonProfileSaved.description
+      || salonProfileDraft.businessPhone !== salonProfileSaved.businessPhone
+      || salonProfileDraft.businessEmail !== salonProfileSaved.businessEmail);
+  useEffect(() => {
+    if (page !== "owner-salons" || settingsEditor) return undefined;
+    if (!salonId) {
+      setSalonProfileSaved(null);
+      setSalonProfileDraft({ name: "", description: "", businessPhone: "", businessEmail: "" });
+      setSalonProfileError("");
+      return undefined;
+    }
+    let active = true;
+    setSalonProfileLoading(true);
+    setSalonProfileError("");
+    setSalonProfileSuccess("");
+    request("/api/me/salons")
+      .then((items) => {
+        if (!active) return;
+        const current = items.find((item) => item.id === salonId);
+        if (!current) throw new Error("You do not have owner access to this salon.");
+        const saved = {
+          name: current.name || "",
+          description: current.description || "",
+          businessPhone: current.businessPhone || "",
+          businessEmail: current.businessEmail || "",
+        };
+        setSalonProfileSaved(saved);
+        setSalonProfileDraft(saved);
+      })
+      .catch((requestError) => {
+        if (active) setSalonProfileError(requestError.message);
+      })
+      .finally(() => { if (active) setSalonProfileLoading(false); });
+    return () => { active = false; };
+  }, [page, settingsEditor, salonId]);
+  useEffect(() => {
+    if (page !== "owner-salons" || settingsEditor || !salonProfileDirty) return undefined;
+    const warnBeforeUnload = (event) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    const confirmNavigation = (event) => {
+      const target = event.target instanceof Element
+        ? event.target.closest(".mobile-nav, .side-nav, .brand-lockup")
+        : null;
+      if (target && !window.confirm("Discard your unsaved salon profile changes?")) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    };
+    window.addEventListener("beforeunload", warnBeforeUnload);
+    document.addEventListener("click", confirmNavigation, true);
+    return () => {
+      window.removeEventListener("beforeunload", warnBeforeUnload);
+      document.removeEventListener("click", confirmNavigation, true);
+    };
+  }, [page, settingsEditor, salonProfileDirty]);
   const selectedBranch = branches.find((item) => item.id === selectedBranchId && item.salonId===salonId)
     || branches.find((item) => item.id === salon?.branchId)
     || null;
@@ -4256,6 +4324,54 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     salonAddressRequest.current?.abort();setSalonPin(null);setSalonMapAddress({address:"",city:"",locality:"",pinCode:""});
     setSalonAddressSearch("");setSalonAddressStatus("");setError("");editSettings("new");
   }
+  async function saveSalonProfile(event) {
+    event.preventDefault();
+    if (salonProfileSaveLock.current || !salon || !salonProfileDirty) return;
+    const name = salonProfileDraft.name.trim();
+    const description = salonProfileDraft.description.trim();
+    if (name.length < 2 || name.length > 120) {
+      setSalonProfileError("Salon name must be between 2 and 120 characters.");
+      return;
+    }
+    if (description.length > 300) {
+      setSalonProfileError("Description must be 300 characters or fewer.");
+      return;
+    }
+    salonProfileSaveLock.current = true;
+    setSalonProfileSaving(true);
+    setSalonProfileError("");
+    setSalonProfileSuccess("");
+    try {
+      const updated = await request(`/api/me/salons/${encodeURIComponent(salon.id)}/profile`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          name,
+          description,
+          businessPhone: salonProfileDraft.businessPhone.trim(),
+          businessEmail: salonProfileDraft.businessEmail.trim(),
+        }),
+      });
+      const saved = {
+        name: updated.name,
+        description: updated.description || "",
+        businessPhone: updated.businessPhone || "",
+        businessEmail: updated.businessEmail || "",
+      };
+      setSalonProfileDraft(saved);
+      setSalonProfileSaved(saved);
+      await refresh();
+      setSalonProfileSuccess("Salon profile saved.");
+    } catch (requestError) {
+      setSalonProfileError(requestError.message || "Could not save your salon profile. Try again.");
+    } finally {
+      salonProfileSaveLock.current = false;
+      setSalonProfileSaving(false);
+    }
+  }
+  function leaveSalonProfile() {
+    if (salonProfileDirty && !window.confirm("Discard your unsaved salon profile changes?")) return;
+    setPage("owner-more");
+  }
   async function createBranch(body){
     if(!salonPin)return setError("Confirm the branch location on the map.");
     if(await runAction(async()=>{
@@ -4697,6 +4813,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
       case "service":
         setOwnerCategorySheetOpen(false);setEditingServiceId("");setServiceToast("");setOwnerServiceSheetOpen(true);break;
       case "hours": editSettings("hours");break;
+      case "location": editSettings("location");break;
       case "branch": startBranch();break;
       case "chair": editSettings("chairs");break;
       case "barber": setTeamPage("add");setTimeAway("");break;
@@ -4709,7 +4826,8 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
     window.scrollTo(0,0);
   },[page,quickAction,clearQuickAction,user.role,salon?.timezone]);
 
-  if (salonId && (branchesLoading || branches.some(b=>b.salonId!==salonId)) && page!=="owner-account") return <section className="owner-page" role="status">Loading branches…</section>;
+  if (salonId && (branchesLoading || branches.some(b=>b.salonId!==salonId))
+    && page!=="owner-account" && !(page==="owner-salons"&&!settingsEditor)) return <section className="owner-page" role="status">Loading branches…</section>;
   if(page==="owner-alerts"){
     const rows=onlyUnread?unreadNotifications:dashboardAlerts;
     async function mark(items){
@@ -4742,7 +4860,8 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
   if(page==="owner-branches"&&settingsEditor!=="new")return <BranchList branches={branches} data={data} back={()=>setPage("owner-home")}
     add={salon?.membershipRole==="owner"&&!salon.branchId?startBranch:null} choose={(b,manage)=>{
       setSelectedBranchId(b.id);setQueue([]);setOwnerSnapshot(null);setSelectedVisitId("");setSelectedAppointmentId("");
-      setScheduleBarberId("");setOwnerAppointmentSlot(null);setVisitMode(null);setPage(manage?"owner-salons":"owner-home");void refresh();
+      setScheduleBarberId("");setOwnerAppointmentSlot(null);setVisitMode(null);
+      setPage(manage?"owner-branch-details":"owner-home");void refresh();
     }}/>;
   if(page==="owner-help")return <OwnerHelp key={salonId} salon={salon} back={()=>setPage("owner-more")}/>;
   if (page === "owner-account") {
@@ -4899,6 +5018,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
   }
 
   if(page==="owner-more")return <OwnerMenu salon={salon} go={setPage}
+    openSettings={setting=>{clearQuickAction({page:"owner-salons",id:setting});setPage("owner-salons");}}
     switchMode={onSwitchWorkspace} signOut={signOut}/>;
 
 
@@ -5087,7 +5207,80 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
       {salon?.membershipRole === "owner" ? <PhotoManager key={sharedPhotos?"shared":activeBranch} branchId={sharedPhotos&&!salon.branchId?null:activeBranch} salonId={salonId} done={done}/> : <p>Salon owner access required.</p>}
     </Setup>;
   }
-  if (page === "owner-salons" || page==="owner-branches") {
+  if (page === "owner-salons" || page==="owner-branches" || page==="owner-branch-details") {
+    if (page === "owner-salons" && !settingsEditor) return <section className="owner-page salon-profile-page">
+      <header className="salon-profile-header">
+        <OwnerHeading title="Edit salon profile" subtitle="Update what customers see on BYS." back={leaveSalonProfile}/>
+      </header>
+      {salonProfileError && <p className="salon-profile-feedback error" role="alert">{salonProfileError}</p>}
+      {salonProfileSuccess && <p className="salon-profile-feedback success" role="status">{salonProfileSuccess}</p>}
+      {salonProfileLoading || dataLoading
+        ? <p className="salon-profile-loading" role="status">Loading salon profile…</p>
+        : !salon || salon.membershipRole !== "owner"
+          ? <p className="salon-profile-feedback error" role="alert">Salon owner access is required to edit this profile.</p>
+          : <form className="salon-profile-form" onSubmit={saveSalonProfile}>
+            <section className="salon-profile-fields" aria-label="Salon profile details">
+              <label htmlFor="salon-profile-name">Salon name</label>
+              <input id="salon-profile-name" name="name" autoComplete="organization" required minLength={2}
+                maxLength={120} value={salonProfileDraft.name}
+                onChange={event => {
+                  setSalonProfileDraft(current => ({ ...current, name: event.target.value }));
+                  setSalonProfileError("");setSalonProfileSuccess("");
+                }}/>
+              <div className="salon-profile-description-label">
+                <label htmlFor="salon-profile-description">Description <span>Optional</span></label>
+                <span>{salonProfileDraft.description.length}/300</span>
+              </div>
+              <textarea id="salon-profile-description" name="description" rows={4} maxLength={300}
+                placeholder="Tell customers what makes your salon special."
+                value={salonProfileDraft.description}
+                onChange={event => {
+                  setSalonProfileDraft(current => ({ ...current, description: event.target.value }));
+                  setSalonProfileError("");setSalonProfileSuccess("");
+                }}/>
+              <section className="salon-profile-contact" aria-label="Salon contact details">
+                <div className="salon-profile-contact-heading">
+                  <h2>Business contact</h2>
+                  <p>Only visible to you as the salon owner.</p>
+                </div>
+                <label htmlFor="salon-profile-phone">Business phone</label>
+                <input id="salon-profile-phone" name="businessPhone" type="tel" autoComplete="tel"
+                  maxLength={32} placeholder="+91 9876543210" value={salonProfileDraft.businessPhone}
+                  onChange={event => {
+                    setSalonProfileDraft(current => ({ ...current, businessPhone: event.target.value }));
+                    setSalonProfileError("");setSalonProfileSuccess("");
+                  }}/>
+                <label htmlFor="salon-profile-email">Business email</label>
+                <input id="salon-profile-email" name="businessEmail" type="email" autoComplete="email"
+                  maxLength={254} placeholder="hello@example.com" value={salonProfileDraft.businessEmail}
+                  onChange={event => {
+                    setSalonProfileDraft(current => ({ ...current, businessEmail: event.target.value }));
+                    setSalonProfileError("");setSalonProfileSuccess("");
+                  }}/>
+              </section>
+            </section>
+            <section className="salon-profile-preview" aria-live="polite">
+              <h2>Customer preview</h2>
+              <div className="salon-profile-preview-card">
+                <span className="salon-profile-mark" aria-hidden="true">
+                  <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.6">
+                    <circle cx="12" cy="12" r="5"/><circle cx="12" cy="36" r="5"/>
+                    <path d="m16 15 22 21M16 33 38 12"/>
+                  </svg>
+                </span>
+                <div>
+                  <strong>{salonProfileDraft.name.trim() || "Your salon name"}</strong>
+                  <p>{salonProfileDraft.description.trim() || "Your salon description will appear here for customers."}</p>
+                </div>
+              </div>
+            </section>
+            <button type="submit" className="salon-profile-save"
+              disabled={salonProfileSaving || !salonProfileDirty}>
+              {salonProfileSaving ? "Saving changes…" : "Save changes"}
+            </button>
+            <p className="salon-profile-note">Changes appear on your salon profile.</p>
+          </form>}
+    </section>;
     const locationRecord = salon ? [{
       id: selectedBranch?.id || salon.id,
       salonId: salon.id,
@@ -5125,36 +5318,12 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
         <Feedback error={error} success={success}/>
       </>;
     }
-    const groups=[];
-    for(const day of [1,2,3,4,5,6,0]){
-      const label=["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"][day];
-      const hours=branchHoursDraft.filter(period=>Number(period.weekday)===day)
-        .map(period=>`${formatScheduleTime(period.opensAt)} – ${formatScheduleTime(period.closesAt)}`).join(", ") || "Closed";
-      if(groups.at(-1)?.hours===hours) groups.at(-1).end=label;
-      else groups.push({start:label,hours});
-    }
-    if(!settingsEditor) return <section className="owner-page business-overview">
-      <OwnerHeading title="Business settings" subtitle={selectedBranch?.name||salon?.name} back={()=>setPage("owner-more")}/>
-      <Feedback error={error} success={success}/>
-      {salons.length>1 && <SalonSelect salons={salons} value={salonId} onChange={e=>setSalonId(e.target.value)}/>}
-      {branches.length>1 && <SelectField label="Branch" value={selectedBranchId} onChange={e=>setSelectedBranchId(e.target.value)}>{branches.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}</SelectField>}
-      {canManageBranches&&selectedBranch&&<button className="op-row" onClick={()=>editSettings("chairs")}>Manage chairs</button>}
-      <button className="op-row" onClick={()=>editSettings("profile")}><span>Shop profile<small>{salon?.name} · Branch details</small></span><b>Edit</b></button>
-      <button className="op-row" onClick={()=>editSettings("location")}><span>Location<small>{selectedBranch?.address||salon?.address||"Set map pin"}</small></span><b>Edit</b></button>
-      <div className="op-title"><h2>Opening hours</h2>{canManageBranches&&selectedBranch&&<button className="op-link" onClick={()=>editSettings("hours")}>Edit</button>}</div>
-      {branchesLoading||branchHoursLoading ? <small>Loading hours…</small> : selectedBranch&&!error && groups.map(g=><div className="op-row" key={g.start}><span>{g.start}{g.end&&" – "+g.end}<small>{g.hours}</small></span></div>)}
-      <h2>Service capacity</h2>
-      <button className="op-row" onClick={()=>setPage("owner-schedules")}>Active barbers<b>{barbers.filter(b=>b.active!==false&&(!b.branchId||b.branchId===selectedBranchId)).length} ›</b></button>
-      {canManageBranches && <button className="op-secondary" onClick={()=>setPage("owner-photos")}>Salon photos</button>}
-      <button className="op-primary" onClick={()=>setPage("owner-more")}>Done</button>
-    </section>;
     return (
       <section className="workspace">
-        <OwnerHeading title={{profile:"Shop profile",hours:"Opening hours",location:"Location"}[settingsEditor]} subtitle={salon?.name} back={()=>editSettings("")}/>
+        <OwnerHeading title={{profile:"Branch details",hours:"Opening hours",location:"Location"}[settingsEditor]} subtitle={salon?.name} back={()=>settingsEditor==="profile"?setPage("owner-branches"):editSettings("")}/>
         <Feedback error={error} success={success} />
         {salons.length > 0 && <div className="owner-location-selector"><SalonSelect salons={salons} value={salonId} onChange={(event) => setSalonId(event.target.value)} /></div>}
 
-        {canManageBranches && <button className="op-secondary" onClick={()=>setPage("owner-photos")}>Salon photos</button>}
         {salon && settingsEditor!=="location" && <Card className="branch-management-card">
           <div className="section-kicker">Branch management</div>
           <h2>Locations & opening hours</h2>
@@ -5777,6 +5946,23 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
         const saved=await runAction(async()=>{await request("/api/engine/barbers/"+staff.id+"/unavailability",{method:"POST",body:JSON.stringify(body)})},body.action?"Break ended.":"Time away saved.");
         if(saved)setTimeAway("");
       }
+      async function removeBarber() {
+        if (busy || !window.confirm(
+          `Remove ${staff.name} from the active team? They will no longer receive new bookings. Appointment and visit history will be preserved. Reassign future appointments and complete active visits first.`,
+        )) return;
+        const saved = await runAction(async () => {
+          await request(`/api/barbers/${encodeURIComponent(staff.id)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ active: false }),
+          });
+        }, `${staff.name} was removed from the active team.`);
+        if (saved) {
+          setTeamPage("list");
+          setTimeAway("");
+          setScheduleBarberId("");
+          setTeamFilter("All");
+        }
+      }
       return <section className="owner-page shift-page">
         <OwnerHeading title="Staff schedule" subtitle={staff.name+" · "+status(staff)} back={()=>change("list")}/>
         <div className="op-tabs">{["Today","Week","Leave"].map(t=><button key={t} aria-pressed={shiftTab===t} onClick={()=>{setShiftTab(t);setTimeAway(t==="Leave"?"Leave":"")}}>{t}</button>)}</div>
@@ -5811,6 +5997,7 @@ function OwnerWorkspace({ ownerContext,quickAction,clearQuickAction,page, data, 
           <button className="op-secondary" disabled={busy || (!resume && status(staff)!=="Available")} onClick={()=>savePeriod(resume?{action:"resume"}:{reason:"Break",start:new Date().toISOString(),end:new Date(Date.now()+900000).toISOString()})}>{resume?"Resume":"Take break now · 15 min"}</button>
           <button className="op-secondary" onClick={()=>{setShiftTab("Leave");setTimeAway("Leave")}}>Set leave</button>
           <small>Staff availability affects assignments and appointment slots.</small>
+          {user.role==="owner" && <button className="op-secondary op-danger" disabled={busy} onClick={removeBarber}>Remove from team</button>}
           <button className="op-primary" onClick={()=>setShiftTab("Week")}>Edit weekly schedule</button>
         </>}
       </section>;

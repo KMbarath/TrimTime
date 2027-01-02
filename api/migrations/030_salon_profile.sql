@@ -1,0 +1,2 @@
+ALTER TABLE salons
+  ADD COLUMN IF NOT EXISTS description text NOT NULL DEFAULT '';
